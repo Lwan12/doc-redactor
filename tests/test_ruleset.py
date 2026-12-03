@@ -116,7 +116,7 @@ def test_undo_expires_after_ten_minutes():
 def test_common_library_seven_items_five_checked():
     items = common_library()
     mains = library_main_items(items)
-    assert len(mains) == 7
+    assert len(mains) == 10
     assert [item.name for item in mains] == [
         "项目号",
         PROTOCOL_LIST_NAME,
@@ -125,15 +125,30 @@ def test_common_library_seven_items_five_checked():
         "NCT 试验登记号",
         "邮箱",
         "手机号（中国大陆）",
+        "身份证号",
+        "二维码",
+        "证件照",
     ]
     checked = [item.name for item in mains if item.default_checked]
-    assert checked == ["项目号", PROTOCOL_LIST_NAME, "申办方", "药名", "NCT 试验登记号"]
+    assert checked == [
+        "项目号",
+        PROTOCOL_LIST_NAME,
+        "申办方",
+        "药名",
+        "NCT 试验登记号",
+        "身份证号",
+        "二维码",
+        "证件照",
+    ]
     sub = [item for item in items if item.is_subitem]
-    assert len(sub) == 1
+    assert len(sub) == 2
     assert sub[0].name == LETTER_DIGIT_NAME
     assert sub[0].default_checked is False
     assert sub[0].parent_name == PROTOCOL_LIST_NAME
     assert sub[0].hint == HINT_LETTER_DIGIT
+    assert sub[1].name == "15 位旧身份证号"
+    assert sub[1].default_checked is False
+    assert sub[1].parent_name == "身份证号"
     kinds = {item.name: item.kind for item in items}
     assert kinds[PROTOCOL_LIST_NAME] == KIND_WORDLIST
     assert kinds["申办方"] == KIND_WORDLIST
@@ -141,7 +156,7 @@ def test_common_library_seven_items_five_checked():
     rules = RuleSet()
     flags = [item.default_checked for item in items]
     added = rules.add_from_library(items, flags)
-    assert added == 5
+    assert added == 8
     names = [rule.name for rule in rules.rules]
     assert PROTOCOL_LIST_NAME in names
     assert LETTER_DIGIT_NAME not in names

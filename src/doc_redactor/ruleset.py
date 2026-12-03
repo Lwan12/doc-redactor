@@ -22,6 +22,7 @@ from doc_redactor.pattern_guess import (
 
 KIND_PATTERN = "pattern"
 KIND_WORDLIST = "wordlist"
+KIND_DETECTOR = "detector"
 UNDO_TTL_SECONDS = 10 * 60
 DUP_SKIP = "跳过"
 DUP_RENAME = "改名后导入"
@@ -31,6 +32,27 @@ PROTOCOL_LIST_NAME = "方案号清单"
 LETTER_DIGIT_NAME = "字母加数字"
 MSG_PLAN_EMPTY = "还没有词，去导入"
 HINT_LETTER_DIGIT = "这条抓不全，也可能误伤"
+
+ID18_NAME = "身份证号"
+ID15_NAME = "15 位旧身份证号"
+QR_NAME = "二维码"
+PHOTO_NAME = "证件照"
+MANUAL_NAME = "手动涂黑"
+HINT_ID15 = "默认不勾；身份证号没勾时不可勾"
+HINT_ID15_CELL = "⚠ 可能误伤 · [ID NUMBER]"
+# v1.0.6 library names. Missing names in an old settings file stay unchecked
+# unless they were added in a later release (see NEW_LIBRARY_NAMES).
+LEGACY_LIBRARY_NAMES = frozenset({
+    "项目号",
+    PROTOCOL_LIST_NAME,
+    LETTER_DIGIT_NAME,
+    "申办方",
+    "药名",
+    "NCT 试验登记号",
+    "邮箱",
+    "手机号（中国大陆）",
+})
+NEW_LIBRARY_NAMES = frozenset({ID18_NAME, ID15_NAME, QR_NAME, PHOTO_NAME})
 # ≥2 letters + 3–4 digits, optional hyphen and suffix (fictional examples: AAA0000, AA-K0000)
 LETTER_DIGIT_INNER = r"[A-Za-z]{2,}(?:-[A-Za-z]+)?-?\d{3,4}(?:[-/][A-Za-z0-9]+)?"
 
@@ -63,7 +85,11 @@ class Rule:
     source_path: str | None = None
 
     def display_kind(self) -> str:
-        return "词表" if self.kind == KIND_WORDLIST else "例子"
+        if self.kind == KIND_WORDLIST:
+            return "词表"
+        if self.kind == KIND_DETECTOR:
+            return "检测"
+        return "例子"
 
     def display_example(self) -> str:
         if self.kind == KIND_WORDLIST:
@@ -150,6 +176,18 @@ class ImportPreview:
         return n
 
 
+def _id18_pattern() -> str:
+    from doc_redactor.idcard import ID18_PATTERN
+
+    return ID18_PATTERN
+
+
+def _id15_pattern() -> str:
+    from doc_redactor.idcard import ID15_PATTERN
+
+    return ID15_PATTERN
+
+
 def common_library() -> list[LibraryItem]:
     project = guess_from_placeholder("AAA-####-###")
     nct = guess_from_placeholder("NCT########")
@@ -225,6 +263,39 @@ def common_library() -> list[LibraryItem]:
             pattern=wrap_pattern(phone_inner),
             replacement=redaction_label("手机号（中国大陆）"),
         ),
+        LibraryItem(
+            name=ID18_NAME,
+            kind=KIND_PATTERN,
+            example="11010119900101XXXX",
+            default_checked=True,
+            pattern=_id18_pattern(),
+            replacement=redaction_label(ID18_NAME),
+        ),
+        LibraryItem(
+            name=ID15_NAME,
+            kind=KIND_PATTERN,
+            example="110101900101XXX",
+            default_checked=False,
+            pattern=_id15_pattern(),
+            is_subitem=True,
+            parent_name=ID18_NAME,
+            hint=HINT_ID15,
+            replacement=redaction_label(ID15_NAME),
+        ),
+        LibraryItem(
+            name=QR_NAME,
+            kind=KIND_DETECTOR,
+            example="证书页上的码",
+            default_checked=True,
+            replacement="",
+        ),
+        LibraryItem(
+            name=PHOTO_NAME,
+            kind=KIND_DETECTOR,
+            example="证书上的免冠照",
+            default_checked=True,
+            replacement="",
+        ),
     ]
 
 
@@ -287,7 +358,15 @@ def default_library_checked() -> list[bool]:
 
 
 def library_item_to_rule(item: LibraryItem, *, enabled: bool = True) -> Rule:
-    replacement = item.replacement.strip() or redaction_label(item.name)
+    replacement = item.replacement.strip() or ("" if item.kind == KIND_DETECTOR else redaction_label(item.name))
+    if item.kind == KIND_DETECTOR:
+        return Rule(
+            name=item.name,
+            kind=KIND_DETECTOR,
+            enabled=enabled,
+            examples=[item.example] if item.example else [],
+            replacement=replacement,
+        )
     if item.kind == KIND_WORDLIST:
         return Rule(
             name=item.name,
@@ -454,7 +533,11 @@ class RuleSet:
     def to_engine(self) -> RedactionEngine:
         regex_rules: list[RegexRule] = []
         wordlists: list[WordlistRule] = []
+        detectors: list[str] = []
         for rule in self.enabled_rules():
+            if rule.kind == KIND_DETECTOR:
+                detectors.append(rule.name)
+                continue
             if rule.kind == KIND_WORDLIST:
                 wordlists.append(
                     WordlistRule(
@@ -484,6 +567,10 @@ class RuleSet:
                 )
             )
         engine = build_engine(regex_rules, wordlists)
+        engine.detectors = set(detectors)
+        for name in detectors:
+            if name not in engine.category_order:
+                engine.category_order.append(name)
         # Disabled rules still take a number so [R1] does not move when one is off.
         engine.category_order = [rule.name for rule in self.rules]
         return engine
@@ -594,7 +681,14 @@ def _unique_name(base: str, existing: list[str]) -> str:
 def rules_to_mapping(rules: list[Rule]) -> dict:
     regex_nodes: list[dict] = []
     wordlist_nodes: list[dict] = []
+    detector_nodes: list[dict] = []
     for rule in rules:
+        if rule.kind == KIND_DETECTOR:
+            node = {"name": rule.name, "enabled": bool(rule.enabled)}
+            if rule.examples:
+                node["example"] = rule.examples[0]
+            detector_nodes.append(node)
+            continue
         if rule.kind == KIND_WORDLIST:
             node = {
                 "category": rule.name,
@@ -628,7 +722,10 @@ def rules_to_mapping(rules: list[Rule]) -> dict:
         if rule.replacement:
             node["replacement"] = rule.replacement
         regex_nodes.append(node)
-    return {"regex": regex_nodes, "wordlists": wordlist_nodes}
+    payload = {"regex": regex_nodes, "wordlists": wordlist_nodes}
+    if detector_nodes:
+        payload["detectors"] = detector_nodes
+    return payload
 
 
 def load_rules_file(path: str | Path) -> list[tuple[Rule | None, str]]:
@@ -659,6 +756,17 @@ def load_rules_file(path: str | Path) -> list[tuple[Rule | None, str]]:
             if isinstance(node, dict) and isinstance(node.get("category"), str):
                 name = node.get("category") or ""
             result.append((Rule(name=name or "（没有名字）", kind=KIND_WORDLIST), str(exc)))
+    detector_nodes = raw.get("detectors", []) or []
+    if not isinstance(detector_nodes, list):
+        raise ValueError("detectors 必须是列表")
+    for index, node in enumerate(detector_nodes, start=1):
+        try:
+            result.append((_parse_detector_rule(node, index), ""))
+        except ValueError as exc:
+            name = ""
+            if isinstance(node, dict) and isinstance(node.get("name"), str):
+                name = node.get("name") or ""
+            result.append((Rule(name=name or "（没有名字）", kind=KIND_DETECTOR), str(exc)))
     if not result:
         # empty file is valid
         return []
@@ -753,10 +861,27 @@ def _parse_wordlist_rule(node: object, index: int, base_dir: Path) -> Rule:
     )
 
 
+def _parse_detector_rule(node: object, index: int) -> Rule:
+    if not isinstance(node, dict):
+        raise ValueError(f"第 {index} 条检测规则必须是映射")
+    name = node.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"第 {index} 条检测规则缺少名称")
+    example = node.get("example") if isinstance(node.get("example"), str) else ""
+    enabled = bool(node.get("enabled", True))
+    return Rule(
+        name=name.strip(),
+        kind=KIND_DETECTOR,
+        enabled=enabled,
+        examples=[example] if example.strip() else [],
+    )
+
+
 # silence unused import if compile_pattern is useful to callers
 __all__ = [
     "KIND_PATTERN",
     "KIND_WORDLIST",
+    "KIND_DETECTOR",
     "UNDO_TTL_SECONDS",
     "DUP_SKIP",
     "DUP_RENAME",

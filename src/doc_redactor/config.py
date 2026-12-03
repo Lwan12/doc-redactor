@@ -49,7 +49,24 @@ def load_rules(path: str | Path) -> RedactionEngine:
         _parse_wordlist(node, index, rules_path.parent)
         for index, node in enumerate(wordlist_nodes, start=1)
     ]
-    return build_engine(regex_rules, wordlists)
+    detector_nodes = raw.get("detectors", []) or []
+    if not isinstance(detector_nodes, list):
+        raise ValueError("detectors 必须是列表")
+    detectors = []
+    for index, node in enumerate(detector_nodes, start=1):
+        if not isinstance(node, dict):
+            raise ValueError(f"第 {index} 条检测规则必须是映射")
+        name = node.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"第 {index} 条检测规则缺少名称")
+        if node.get("enabled", True):
+            detectors.append(name.strip())
+    engine = build_engine(regex_rules, wordlists)
+    engine.detectors = set(detectors)
+    for name in detectors:
+        if name not in engine.category_order:
+            engine.category_order.append(name)
+    return engine
 
 
 def parse_flags(value: object) -> int:

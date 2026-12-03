@@ -249,6 +249,8 @@ class FileScan:
     hf_lines: dict = field(default_factory=dict, repr=False)
     hf_line_sources: dict = field(default_factory=dict, repr=False)
     sheets: tuple[SheetView, ...] = ()
+    # PDF pages that should default to the page-canvas preview (scan-like or visual hits).
+    visual_pages: tuple[int, ...] = ()
 
     def hf_has(self, source: str) -> bool:
         return hf.has_source(self.hf_plan, source)
@@ -497,6 +499,7 @@ def write_scans(
     overwrite: bool = False,
     sequence: bool = False,
     engine: RedactionEngine | None = None,
+    add_watermark: bool = False,
 ) -> list[WriteResult]:
     destination = Path(outdir)
     try:
@@ -554,7 +557,7 @@ def write_scans(
                 )
                 continue
         try:
-            counts = write_scan(scan, dest, replacements=mapping, engine=engine)
+            counts = write_scan(scan, dest, replacements=mapping, engine=engine, add_watermark=add_watermark)
         except Exception as exc:
             # A failed write must not leave a half file that a retry would
             # mistake for "already written".
@@ -665,6 +668,7 @@ def write_scan(
     *,
     replacements: dict[str, str] | None = None,
     engine: RedactionEngine | None = None,
+    add_watermark: bool = False,
 ) -> dict[str, int]:
     if scan.unlocated_count > 0:
         raise UnlocatedText(scan.unlocated_count)
@@ -681,9 +685,9 @@ def write_scan(
     if scan.kind == KIND_WORD:
         return _write_docx(scan, dest, label, engine)
     if scan.kind == KIND_PDF:
-        return _write_pdf(scan, dest, label, engine)
+        return _write_pdf(scan, dest, label, engine, add_watermark=add_watermark)
     if scan.kind == KIND_IMAGE:
-        return _write_image(scan, dest)
+        return _write_image(scan, dest, add_watermark=add_watermark)
     if scan.kind == KIND_SHEET:
         from doc_redactor.sheet import write_sheet
 
@@ -882,7 +886,13 @@ def _scan_pdf(path: Path, engine: RedactionEngine, ids: IdGen, scan: FileScan, r
                 _scan_pdf_images(document, engine, ids, scan)
             except Exception as exc:
                 scan.blocked_reason = _blocked_message(exc)
-                scan.hits = [hit for hit in scan.hits if not hit.unit.startswith(("pdfimg:", "pdfinline:"))]
+                scan.hits = [hit for hit in scan.hits if not hit.unit.startswith(("pdfimg:", "pdfinline:", "pdfpage:"))]
+            else:
+                try:
+                    _scan_pdf_visual_pages(document, engine, ids, scan)
+                except Exception:
+                    # Visual detectors are best-effort and must not block text/OCR results.
+                    pass
     finally:
         document.close()
     return _finish(scan)
@@ -972,9 +982,60 @@ def _scan_pdf_images(document, engine: RedactionEngine, ids: IdGen, scan: FileSc
                 )
 
 
+def _scan_pdf_visual_pages(document, engine: RedactionEngine, ids: IdGen, scan: FileScan) -> None:
+    """Find QR codes and ID photos on each upright page pixmap."""
+    from PIL import Image as _Image
+
+    from doc_redactor.detectors import PHOTO_NAME, QR_NAME
+    from doc_redactor.geometry import PREVIEW_DPI, pixmap_box_to_pdf_rect, render_page_pixmap
+    from doc_redactor.image_redactor import visual_entities
+
+    visual_pages: list[int] = []
+    detectors = getattr(engine, "detectors", set()) or set()
+    want = QR_NAME in detectors or PHOTO_NAME in detectors
+    for page in document:
+        page_index = page.number
+        text = ""
+        if page_index < len(scan.pages):
+            text = "\n".join(scan.pages[page_index])
+        images = page.get_images(full=True) or []
+        scan_like = bool(images) and len(text.strip()) < 80
+        if scan_like:
+            visual_pages.append(page_index)
+        if not want:
+            continue
+        pix = render_page_pixmap(page, PREVIEW_DPI)
+        image = _Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        entities = visual_entities(image, engine, page=page_index + 1)
+        if entities and page_index not in visual_pages:
+            visual_pages.append(page_index)
+        for entity in entities:
+            boxes = list(entity["boxes"])
+            rects = [pixmap_box_to_pdf_rect(page, box, PREVIEW_DPI) for box in boxes]
+            scan.hits.append(
+                LocatedHit(
+                    hit_id=ids.next(),
+                    category=entity["category"],
+                    text=entity["text"],
+                    location=entity["text"],
+                    unit=f"pdfpage:{page_index}",
+                    boxes=boxes,
+                    rects=rects,
+                    page=page_index,
+                )
+            )
+    scan.visual_pages = tuple(visual_pages)
+
+
 def _ocr_entities(image, engine: RedactionEngine, page_no: int, index: int) -> list[dict]:
     """OCR one PDF image. An OCR error names the image instead of calling it unopenable."""
-    return checked_pdf_image_entities(image, engine, page_no, index, analyze=analyze_image_entities)
+    def _analyze(img, eng):
+        try:
+            return analyze_image_entities(img, eng, visual=False)
+        except TypeError:
+            return analyze_image_entities(img, eng)
+
+    return checked_pdf_image_entities(image, engine, page_no, index, analyze=_analyze)
 
 
 def _blocked_message(exc: Exception) -> str:
@@ -1086,7 +1147,9 @@ def _write_docx_media(dest: Path, by_unit: dict[str, list[LocatedHit]]) -> dict[
     return counts
 
 
-def _write_pdf(scan: FileScan, dest: Path, label, engine: RedactionEngine | None) -> RedactionCounts:
+def _write_pdf(
+    scan: FileScan, dest: Path, label, engine: RedactionEngine | None, *, add_watermark: bool = False
+) -> RedactionCounts:
     document = pymupdf.open(scan.path)
     try:
         if document.is_encrypted:
@@ -1141,9 +1204,14 @@ def _write_pdf(scan: FileScan, dest: Path, label, engine: RedactionEngine | None
                     info, image = found[index]
                     jobs.append((info, image.size, [box for hit in hits for box in hit.boxes]))
                 paint_inline_images(page, jobs, protected_rects=skipped_image_rects(page, scan.skipped_images))
+        _paint_pdf_page_hits(document, scan)
         if stats.used:
             append_legend(document, legend_lines(stats.used))
         clear_pdf_hidden(document)
+        if add_watermark:
+            from doc_redactor.watermark import apply_pdf_watermark
+
+            apply_pdf_watermark(document)
         mkdir_output(dest.parent)
         document.save(dest, garbage=4, clean=True)
     finally:
@@ -1156,13 +1224,40 @@ def _write_pdf(scan: FileScan, dest: Path, label, engine: RedactionEngine | None
     )
 
 
-def _write_image(scan: FileScan, dest: Path) -> dict[str, int]:
+def _paint_pdf_page_hits(document, scan: FileScan) -> None:
+    """Black-box page-level hits (QR, photo, manual) in redaction space."""
+    import pymupdf
+
+    from doc_redactor.detectors import PHOTO_NAME, QR_NAME
+    from doc_redactor.ruleset import MANUAL_NAME
+
+    paint_cats = {QR_NAME, PHOTO_NAME, MANUAL_NAME}
+    by_page: dict[int, list[tuple[float, float, float, float]]] = {}
+    for hit in scan.enabled_hits:
+        if not hit.rects:
+            continue
+        if hit.unit.startswith("pdfpage:") or hit.category in paint_cats:
+            by_page.setdefault(hit.page, []).extend(hit.rects)
+    for page_index, rects in by_page.items():
+        if page_index < 0 or page_index >= document.page_count:
+            continue
+        page = document[page_index]
+        for rect in rects:
+            page.add_redact_annot(pymupdf.Rect(rect), fill=(0, 0, 0), cross_out=False)
+        page.apply_redactions()
+
+
+def _write_image(scan: FileScan, dest: Path, *, add_watermark: bool = False) -> dict[str, int]:
     boxes: list[tuple[int, int, int, int]] = []
     for hit in scan.enabled_hits:
         boxes.extend(hit.boxes)
     with Image.open(scan.path) as opened:
         opened.load()
         painted = paint_image_boxes(opened, boxes)
+    if add_watermark:
+        from doc_redactor.watermark import apply_image_watermark
+
+        painted = apply_image_watermark(painted)
     suffix = dest.suffix.lower()
     if suffix in {".jpg", ".jpeg"}:
         painted.save(dest, format="JPEG", quality=95)

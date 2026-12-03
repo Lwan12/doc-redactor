@@ -89,6 +89,8 @@ DEFAULT_REPLACEMENTS = {
     "PHONE": "[PHONE]",
     "手机号": "[PHONE]",
     "手机号（中国大陆）": "[PHONE]",
+    "身份证号": "[ID NUMBER]",
+    "15 位旧身份证号": "[ID NUMBER]",
 }
 
 
@@ -338,6 +340,7 @@ class RedactionEngine:
         self.analyzer = analyzer
         self.replacements = dict(replacements or {})
         self.category_order = list(category_order or [])
+        self.detectors: set[str] = set()
         self._ocr: RedactionEngine | None = None
         self._ocr_rules: tuple[list[RegexRule], list[WordlistRule]] | None = None
 
@@ -347,6 +350,7 @@ class RedactionEngine:
             if self._ocr_rules is None:
                 return self
             self._ocr = build_engine(*self._ocr_rules, ocr=True)
+            self._ocr.detectors = set(self.detectors)
         return self._ocr
 
     def is_approximate_ocr_match(self, text: str) -> bool:
@@ -384,7 +388,7 @@ class RedactionEngine:
                 continue
             chosen.append(item)
         chosen.sort(key=lambda item: item.start)
-        return [
+        hits = [
             Hit(
                 start=item.start,
                 end=item.end,
@@ -393,6 +397,9 @@ class RedactionEngine:
             )
             for item in chosen
         ]
+        from doc_redactor.idcard import filter_id_hits
+
+        return filter_id_hits(hits, text)
 
 
 def counts_from_categories(categories: list[str]) -> dict[str, int]:

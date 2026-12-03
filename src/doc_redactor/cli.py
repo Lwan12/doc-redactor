@@ -24,6 +24,8 @@ def redact_paths(
     inputs: list[str | Path],
     rules_path: str | Path,
     outdir: str | Path,
+    *,
+    add_watermark: bool = False,
 ) -> tuple[list[tuple[str, dict[str, int]]], list[str]]:
     """Redact each file. A file with unlocatable text is skipped, not written.
 
@@ -40,7 +42,7 @@ def redact_paths(
     for raw in inputs:
         src = Path(raw)
         try:
-            counts = redact_path(src, destination, engine)
+            counts = redact_path(src, destination, engine, add_watermark=add_watermark)
         except (UnlocatedText, LeftoverText, LeakedText, NoHits, WriteBlocked) as exc:
             line = f"{src.name}: {exc}"
             if isinstance(exc, WriteBlocked) and blocked_advice(str(exc)) == MSG_NO_OCR_FIX:
@@ -51,7 +53,7 @@ def redact_paths(
     return summaries, blocked
 
 
-def redact_path(src: Path, outdir: Path, engine: RedactionEngine) -> dict[str, int]:
+def redact_path(src: Path, outdir: Path, engine: RedactionEngine, *, add_watermark: bool = False) -> dict[str, int]:
     if not src.is_file():
         raise FileNotFoundError(f"输入文件不存在: {src}")
     kind = file_kind(src)
@@ -65,9 +67,9 @@ def redact_path(src: Path, outdir: Path, engine: RedactionEngine) -> dict[str, i
     if suffix == ".docx":
         counts = redact_docx(src, redacted, engine)
     elif suffix == ".pdf":
-        counts = redact_pdf(src, redacted, engine)
+        counts = redact_pdf(src, redacted, engine, add_watermark=add_watermark)
     elif is_raster_suffix(suffix):
-        counts = redact_image_file(src, redacted, engine)
+        counts = redact_image_file(src, redacted, engine, add_watermark=add_watermark)
     else:
         raise ValueError(MSG_UNSUPPORTED)
     if not counts:
@@ -148,8 +150,7 @@ def _utf8_stdio() -> None:
                 pass
 
 
-def main(argv: list[str] | None = None) -> int:
-    _utf8_stdio()
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="doc-redactor",
         description="按规则离线脱敏 docx、pdf、png/jpg/jpeg 和 xlsx/xls/csv。不覆盖原文件。",
@@ -157,9 +158,31 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("inputs", nargs="+", help="输入文件")
     parser.add_argument("-r", "--rules", required=True, help="规则文件 rules.yaml")
     parser.add_argument("-o", "--output", required=True, help="输出目录")
+    water = parser.add_mutually_exclusive_group()
+    water.add_argument(
+        "--watermark",
+        action="store_true",
+        dest="add_watermark",
+        help="给写出的 PDF 和图片添加「已脱敏」水印（默认关闭）",
+    )
+    water.add_argument(
+        "--no-watermark",
+        action="store_false",
+        dest="add_watermark",
+        help="不添加「已脱敏」水印（默认）",
+    )
+    parser.set_defaults(add_watermark=False)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    _utf8_stdio()
+    parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        summaries, blocked = redact_paths(args.inputs, args.rules, args.output)
+        summaries, blocked = redact_paths(
+            args.inputs, args.rules, args.output, add_watermark=args.add_watermark
+        )
     except Exception as exc:
         print(f"错误: {exc}", file=sys.stderr)
         return 1

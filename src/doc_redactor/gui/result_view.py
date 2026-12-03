@@ -7,7 +7,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk
 
-from PIL import ImageTk
+from PIL import Image, ImageTk
 
 from doc_redactor.backpath import (
     MSG_CLEARED_TOP,
@@ -27,6 +27,7 @@ from doc_redactor.gui.steps import StepBar
 
 HF_GREY = "#e4e6e8"
 HF_INK = "#5d6066"
+from doc_redactor.gui.dialogs import confirm_dialog
 from doc_redactor.gui.theme import (
     BG_INSET,
     BG_PAGE,
@@ -57,6 +58,9 @@ from doc_redactor.pdf_redactor import (
     placeholder_rect,
 )
 from doc_redactor.leak_check import MSG_NO_HITS, MSG_NO_HITS_LINE
+from doc_redactor.geometry import PREVIEW_DPI, pixmap_box_to_pdf_rect, render_page_pixmap
+from doc_redactor.ruleset import MANUAL_NAME
+from doc_redactor.detectors import PHOTO_NAME, QR_NAME
 from doc_redactor.scan import (
     KIND_IMAGE,
     KIND_PDF,
@@ -72,6 +76,33 @@ from doc_redactor.scan import (
 
 # Left is the previous page, right is the next page.
 PDF_PAGER = (("‹", -1), ("›", 1))
+
+ZOOM_CHOICES = ("适应窗口", "100%", "150%", "200%")
+ZOOM_FACTORS = {"适应窗口": None, "100%": 1.0, "150%": 1.5, "200%": 2.0}
+MIN_MANUAL_BOX = 8
+CANVAS_LEGEND = (
+    "实线框 + ① = 自动命中　　虚线框 +「手」= 手动涂黑　　黄框 = 当前选中　　浅灰框 = 已取消，写出时不涂"
+)
+
+
+def _can_show_canvas(scan: FileScan) -> bool:
+    return scan.status != "fail" and scan.kind in {KIND_IMAGE, KIND_PDF}
+
+
+def _uses_page_canvas(app, scan: FileScan) -> bool:
+    if scan.kind != KIND_PDF or scan.status == "fail":
+        return False
+    mode = getattr(app, "pdf_view", "auto")
+    if mode == "text":
+        return False
+    if mode == "canvas":
+        return True
+    if getattr(scan, "visual_pages", ()):
+        return True
+    visual = {QR_NAME, PHOTO_NAME, MANUAL_NAME}
+    return any(hit.category in visual for hit in scan.hits)
+
+
 
 
 def clamp_page(index: int, delta: int, count: int) -> int:
@@ -152,6 +183,7 @@ def _line_box(text: tk.Text, index: str):
 
 # Under the preview; ends with 「。」 so a clipped line is easy to spot (#28 r3 m11).
 LOCATE_HINT = "点任一处高亮或右边的位置，可以定位。"
+
 
 
 class ResultView:
@@ -326,11 +358,9 @@ class ResultView:
         else:
             # 960px: file names and hit text keep their columns. The middle
             # column is what remains, wide enough for 「方案号清单」 on one line.
-            body.columnconfigure(0, minsize=280, weight=0)
-            body.columnconfigure(1, weight=1, minsize=200)
-            # The hit list's own column widths set this pane. A smaller minimum
-            # leaves the middle column enough width that a PDF page still fits.
-            body.columnconfigure(2, minsize=300, weight=0)
+            body.columnconfigure(0, minsize=300, weight=0)
+            body.columnconfigure(1, weight=1, minsize=560)
+            body.columnconfigure(2, minsize=360, weight=0)
             body.rowconfigure(0, weight=1)
             left = tk.Frame(body, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
             left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
@@ -657,7 +687,11 @@ class ResultView:
             title_row, text=_type_name(scan.kind), bg=BG_INSET, fg=INK2, font=fonts["small"], relief="solid", bd=1
         ).pack(side="left", pady=(4, 0))
         blocked = _blocked_reason(scan)
-        has_prev = scan.status != "fail" and bool(scan.hits or _has_skipped_images(scan)) and not blocked
+        has_prev = (
+            scan.status != "fail"
+            and not blocked
+            and bool(scan.hits or _has_skipped_images(scan) or _can_show_canvas(scan))
+        )
         # Keep the detailed image list scrollable, so a long PDF cannot push
         # the document preview and export controls out of the window.
         partial_notice = _partial_file_notice(scan, self.app) if not blocked else ""
@@ -700,12 +734,27 @@ class ResultView:
                     controls, text="涂黑后", value="after", variable=mode, command=lambda: self._set_mode(mode.get())
                 ).pack(side="left")
             else:
-                ttk.Radiobutton(
-                    controls, text="原文高亮", value="orig", variable=mode, command=lambda: self._set_mode(mode.get())
-                ).pack(side="left", padx=(8, 0))
-                ttk.Radiobutton(
-                    controls, text="替换后", value="after", variable=mode, command=lambda: self._set_mode(mode.get())
-                ).pack(side="left")
+                if _uses_page_canvas(self.app, scan):
+                    ttk.Radiobutton(
+                        controls, text="页面图版", value="orig", variable=mode, command=lambda: self._set_mode(mode.get())
+                    ).pack(side="left", padx=(8, 0))
+                    ttk.Radiobutton(
+                        controls, text="涂黑后", value="after", variable=mode, command=lambda: self._set_mode(mode.get())
+                    ).pack(side="left")
+                else:
+                    ttk.Radiobutton(
+                        controls, text="原文高亮", value="orig", variable=mode, command=lambda: self._set_mode(mode.get())
+                    ).pack(side="left", padx=(8, 0))
+                    ttk.Radiobutton(
+                        controls, text="替换后", value="after", variable=mode, command=lambda: self._set_mode(mode.get())
+                    ).pack(side="left")
+                if scan.kind == KIND_PDF:
+                    view = tk.StringVar(value="canvas" if _uses_page_canvas(self.app, scan) else "text")
+                    ttk.Button(
+                        controls,
+                        text="页面图版" if view.get() != "canvas" else "原文高亮",
+                        command=lambda: self.app.set_pdf_view("text" if _uses_page_canvas(self.app, scan) else "canvas"),
+                    ).pack(side="left", padx=8)
             if scan.kind == KIND_SHEET:
                 tk.Label(controls, text="公式未改", bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(side="left", padx=8)
         if scan.kind == KIND_PDF and has_prev and scan.pages:
@@ -725,6 +774,35 @@ class ResultView:
                         fg=INK,
                         font=fonts["mono_font"],
                     ).pack(side="left", padx=4)
+
+        if has_prev and _can_show_canvas(scan) and (scan.kind == KIND_IMAGE or _uses_page_canvas(self.app, scan)):
+            tools = tk.Frame(head, bg=BG_INSET)
+            tools.pack(fill="x", pady=(2, 0))
+            draw_label = "完成补框" if self.app.draw_mode else "手动补框"
+            draw_btn = ttk.Button(tools, text=draw_label, command=self.app.toggle_draw_mode, padding=(12, 6))
+            if self.app.written:
+                draw_btn.state(["disabled"])
+            draw_btn.pack(side="left", padx=(8, 4))
+            ttk.Button(
+                tools,
+                text="删除此框",
+                command=self.app.delete_current_manual,
+                padding=(12, 6),
+            ).pack(side="left", padx=2)
+            ttk.Button(
+                tools,
+                text="清空本页手框",
+                command=lambda s=scan: self._confirm_clear_manual(s),
+                padding=(12, 6),
+            ).pack(side="left", padx=2)
+            zoom = ttk.Combobox(tools, values=list(ZOOM_CHOICES), state="readonly", width=10)
+            zoom.set(self.app.zoom_mode)
+            zoom.bind("<<ComboboxSelected>>", lambda e: self.app.set_zoom_mode(zoom.get()))
+            zoom.pack(side="right", padx=(0, 8))
+            tk.Label(tools, text="缩放", bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(side="right")
+            tk.Label(head, text=CANVAS_LEGEND, bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(
+                fill="x", padx=8, pady=(0, 2)
+            )
 
         body = tk.Frame(parent, bg=BG_SURFACE)
         if scan.status == "fail":
@@ -776,15 +854,27 @@ class ResultView:
                     fonts,
                 )
                 return
-            _empty_state(
+            if self.app.written or not _can_show_canvas(scan):
+                _empty_state(
+                    body,
+                    "—",
+                    "没有找到要遮的内容",
+                    f"所选规则在这个文件里都没有命中。{MSG_NO_HITS_LINE}。可以检查规则里的例子，或看看这个文件是不是扫描件。",
+                    [("去看规则", self.app.leave_to_rules, False)],
+                    fonts,
+                )
+                return
+            # Before a write, canvas-capable files still show the page so the user can add manual boxes.
+            tk.Label(
                 body,
-                "—",
-                "没有找到要遮的内容",
-                f"所选规则在这个文件里都没有命中。{MSG_NO_HITS_LINE}。可以检查规则里的例子，或看看这个文件是不是扫描件。",
-                [("去看规则", self.app.leave_to_rules, False)],
-                fonts,
-            )
-            return
+                text=f"所选规则在这个文件里都没有命中。{MSG_NO_HITS_LINE}。可以在图版上手动补框后再写出。",
+                bg=BG_SURFACE,
+                fg=INK2,
+                font=fonts["small"],
+                wraplength=520,
+                justify="left",
+                anchor="w",
+            ).pack(fill="x", padx=8, pady=(4, 0))
         # Pack the locator under the preview before the expanding body, or the
         # 960px middle column clips it.
         foot = tk.Frame(parent, bg=BG_INSET)
@@ -801,6 +891,8 @@ class ResultView:
             self._image_canvas(body, scan)
         elif scan.kind == KIND_SHEET:
             self._sheet_preview(body, scan, fonts)
+        elif scan.kind == KIND_PDF and _uses_page_canvas(self.app, scan):
+            self._page_canvas(body, scan)
         else:
             self._text_preview(body, scan, fonts)
 
@@ -1222,25 +1314,103 @@ class ResultView:
         shown = "▇" * min(len(hit.text), 8) if hide else hit.text
         return shown, ("cur" if cur else "hit",)
 
+
     def _image_canvas(self, parent, scan: FileScan) -> None:
-        canvas = tk.Canvas(parent, bg=BG_PAGE, highlightthickness=0)
+        self._bind_page_canvas(
+            parent,
+            scan,
+            image=scan.image,
+            page=0,
+            unit="image",
+            pdf_page=None,
+        )
+
+    def _page_canvas(self, parent, scan: FileScan) -> None:
+        page = self.app.pdf_page
+        image = None
+        pdf_page = None
+        try:
+            import fitz
+
+            doc = fitz.open(scan.path)
+            try:
+                if 0 <= page < doc.page_count:
+                    pdf_page = doc[page]
+                    pix = render_page_pixmap(pdf_page, dpi=PREVIEW_DPI)
+                    mode = "RGBA" if pix.alpha else "RGB"
+                    image = Image.frombytes(mode, (pix.width, pix.height), pix.samples)
+                    # Keep the document open until after box conversion on mouse-up
+                    # by stashing a copy of the page via a closed-over doc? We only
+                    # need the page at click time, so reopen then.
+            finally:
+                if image is not None:
+                    doc.close()
+                    pdf_page = None
+                else:
+                    doc.close()
+        except Exception:
+            image = None
+        if image is None:
+            tk.Label(parent, text="这一页没法打开图版预览。可以改看原文高亮。", bg=BG_SURFACE, fg=INK2).pack(
+                anchor="w", padx=12, pady=12
+            )
+            return
+        self._bind_page_canvas(
+            parent,
+            scan,
+            image=image,
+            page=page,
+            unit=f"pdfpage:{page}",
+            pdf_page=None,
+        )
+
+    def _confirm_clear_manual(self, scan: FileScan) -> None:
+        from doc_redactor.ruleset import MANUAL_NAME
+
+        page = self.app.pdf_page if scan.kind == KIND_PDF else 0
+        n = sum(1 for hit in scan.hits if hit.category == MANUAL_NAME and hit.page == page)
+        if n == 0 or self.app.written:
+            return
+        result = confirm_dialog(
+            self.app.root,
+            "清空本页手框",
+            f"要清空这一页上的 {n} 个手动涂黑框吗？自动命中的框不会动。",
+            [("取消", "cancel", False), ("清空", "ok", True)],
+        )
+        if result == "ok":
+            self.app.clear_page_manual(scan, page)
+
+    def _bind_page_canvas(self, parent, scan: FileScan, *, image, page: int, unit: str, pdf_page) -> None:
+        frame = tk.Frame(parent, bg=BG_PAGE)
+        frame.pack(fill="both", expand=True)
+        canvas = tk.Canvas(frame, bg=BG_PAGE, highlightthickness=0, cursor="plus" if self.app.draw_mode else "arrow")
+        xscroll = ttk.Scrollbar(frame, orient="horizontal", command=canvas.xview)
+        yscroll = ttk.Scrollbar(frame, orient="vertical", command=canvas.yview)
+        canvas.configure(xscrollcommand=xscroll.set, yscrollcommand=yscroll.set)
+        yscroll.pack(side="right", fill="y")
+        xscroll.pack(side="bottom", fill="x")
         canvas.pack(fill="both", expand=True)
-        image = scan.image
-        # Scale to the pane. A fixed 520px preview is wider than the middle
-        # column once the file list and hit list are wide enough at 960px.
+        if image is None:
+            return
         placed = {"scale": 1.0, "x0": 8, "y0": 8}
+        drag = {"x0": None, "y0": None, "item": None}
+
+        def factor(pane_w: int, pane_h: int) -> float:
+            w, h = image.size
+            chosen = ZOOM_FACTORS.get(self.app.zoom_mode)
+            if chosen is None:
+                max_w = max(40, pane_w - 16)
+                max_h = max(40, pane_h - 16)
+                return min(max_w / w, max_h / h, 1.0)
+            return chosen
 
         def draw(_event=None) -> None:
-            if image is None:
-                return
             pane_w = canvas.winfo_width()
             pane_h = canvas.winfo_height()
             if pane_w < 30 or pane_h < 30:
                 return
-            max_w = max(40, pane_w - 16)
-            max_h = max(40, pane_h - 16)
+            scale = factor(pane_w, pane_h)
             w, h = image.size
-            scale = min(max_w / w, max_h / h, 1.0)
             show = image.resize((max(1, int(w * scale)), max(1, int(h * scale))))
             if self.app.hide_text:
                 show = show.point(lambda p: 230)
@@ -1251,43 +1421,104 @@ class ResultView:
             placed["y0"] = y0
             canvas.delete("all")
             canvas.create_image(x0, y0, anchor="nw", image=self._photo)
-            dashes = {0: None, 1: (6, 3), 2: (2, 3)}
-            cats = {cat: i for i, cat in enumerate(self.app.category_order())}
+            canvas.configure(scrollregion=(0, 0, show.width + 16, show.height + 16))
             for hit in scan.hits:
+                if hit.unit and hit.unit != unit:
+                    continue
+                if scan.kind == KIND_PDF and hit.page not in (-1, page) and not hit.unit.startswith("pdfpage:"):
+                    if hit.page != page:
+                        continue
                 for box in hit.boxes:
-                    left, top, width, height = box
-                    x1, y1 = x0 + left * scale, y0 + top * scale
-                    x2, y2 = x1 + width * scale, y1 + height * scale
-                    fill = ""
-                    if hit.enabled and (self.app.preview_mode == "after" or self.app.hide_text):
-                        fill = "#000000"
-                    outline = "#ffd84d" if self.app.current_hit == hit.hit_id else (INK if hit.enabled else PLACE)
-                    width_px = 3 if self.app.current_hit == hit.hit_id else 2
-                    dash = dashes.get(cats.get(hit.category, 0) % 3)
-                    kwargs = {"outline": outline, "width": width_px, "fill": fill}
-                    if dash:
-                        kwargs["dash"] = dash
-                    canvas.create_rectangle(x1, y1, x2, y2, **kwargs)
-                    if hit.enabled:
-                        canvas.create_text(
-                            x2 - 2,
-                            y1 - 2,
-                            text=marker_for(cats.get(hit.category, 0)),
-                            anchor="se",
-                            fill=INK,
-                        )
+                    self._paint_hit_box(canvas, hit, box, scale, x0, y0)
+
+        def event_xy(event):
+            return canvas.canvasx(event.x), canvas.canvasy(event.y)
+
+        def on_press(event):
+            x, y = event_xy(event)
+            if self.app.draw_mode and not self.app.written:
+                drag["x0"], drag["y0"] = x, y
+                drag["item"] = canvas.create_rectangle(x, y, x, y, outline=HL2, width=2, dash=(4, 3))
+                return
+            self._maybe_pick_box(event, scan, placed["scale"], placed["x0"], placed["y0"], canvas=canvas, unit=unit)
+
+        def on_move(event):
+            if drag["item"] is None:
+                return
+            x, y = event_xy(event)
+            canvas.coords(drag["item"], drag["x0"], drag["y0"], x, y)
+
+        def on_release(event):
+            if drag["item"] is None:
+                return
+            x, y = event_xy(event)
+            x0, y0 = drag["x0"], drag["y0"]
+            canvas.delete(drag["item"])
+            drag["item"] = None
+            scale = placed["scale"] or 1.0
+            left = (min(x0, x) - placed["x0"]) / scale
+            top = (min(y0, y) - placed["y0"]) / scale
+            width = abs(x - x0) / scale
+            height = abs(y - y0) / scale
+            if width < MIN_MANUAL_BOX or height < MIN_MANUAL_BOX:
+                return
+            box = (left, top, width, height)
+            rects = []
+            if scan.kind == KIND_PDF:
+                try:
+                    import fitz
+
+                    doc = fitz.open(scan.path)
+                    try:
+                        rects = [pixmap_box_to_pdf_rect(doc[page], box, PREVIEW_DPI)]
+                    finally:
+                        doc.close()
+                except Exception:
+                    rects = []
+            self.app.add_manual_hit(scan, page=page, boxes=[box], rects=rects, unit=unit)
 
         canvas.bind("<Configure>", draw)
-        canvas.bind(
-            "<Button-1>",
-            lambda e: self._maybe_pick_box(e, scan, placed["scale"], placed["x0"], placed["y0"]),
-        )
+        canvas.bind("<ButtonPress-1>", on_press)
+        canvas.bind("<B1-Motion>", on_move)
+        canvas.bind("<ButtonRelease-1>", on_release)
         canvas.after_idle(draw)
 
-    def _maybe_pick_box(self, event, scan, scale, x0, y0) -> None:
-        px = (event.x - x0) / scale
-        py = (event.y - y0) / scale
+    def _paint_hit_box(self, canvas, hit, box, scale, x0, y0) -> None:
+        left, top, width, height = box
+        x1, y1 = x0 + left * scale, y0 + top * scale
+        x2, y2 = x1 + width * scale, y1 + height * scale
+        fill = ""
+        if hit.enabled and (self.app.preview_mode == "after" or self.app.hide_text):
+            fill = "#000000"
+        selected = self.app.current_hit == hit.hit_id
+        if not hit.enabled:
+            outline, width_px, dash = PLACE, 2, None
+        elif selected:
+            outline, width_px, dash = HL2, 3, None
+        elif hit.category == MANUAL_NAME:
+            outline, width_px, dash = INK, 2, (4, 3)
+        else:
+            outline, width_px, dash = INK, 2, None
+        kwargs = {"outline": outline, "width": width_px, "fill": fill}
+        if dash:
+            kwargs["dash"] = dash
+        canvas.create_rectangle(x1, y1, x2, y2, **kwargs)
+        if hit.enabled:
+            label = "手" if hit.category == MANUAL_NAME else marker_for(
+                {cat: i for i, cat in enumerate(self.app.category_order())}.get(hit.category, 0)
+            )
+            canvas.create_text(x2 - 2, y1 - 2, text=label, anchor="se", fill=INK)
+
+    def _maybe_pick_box(self, event, scan, scale, x0, y0, canvas=None, unit: str | None = None) -> None:
+        if canvas is not None:
+            px = (canvas.canvasx(event.x) - x0) / scale
+            py = (canvas.canvasy(event.y) - y0) / scale
+        else:
+            px = (event.x - x0) / scale
+            py = (event.y - y0) / scale
         for hit in scan.hits:
+            if unit and hit.unit and hit.unit != unit:
+                continue
             for left, top, width, height in hit.boxes:
                 if left <= px <= left + width and top <= py <= top + height:
                     self.app.current_hit = hit.hit_id
@@ -1576,7 +1807,7 @@ class ResultView:
         except tk.TclError:
             pass
         tk.Label(tip, text=text, bg="#1f2124", fg="#ffffff", font=self.app.fonts["small"], justify="left", padx=8, pady=4,
-                 wraplength=max(200, loc.winfo_toplevel().winfo_width() - 40)).pack()
+                 wraplength=400).pack()
         def on_tip_leave(_event):
             # Leave also fires on the label and when the tip is mapped; close only
             # when the pointer really is outside both the tip and the table.
@@ -1610,6 +1841,12 @@ class ResultView:
                 tip.after(25, lambda: place(tries + 1))
                 return
             box = box or (0, 0, 0, 0)
+            pane = max(200, loc.winfo_width() or 360)
+            for child in tip.winfo_children():
+                try:
+                    child.configure(wraplength=min(pane, root.winfo_width() - 40))
+                except tk.TclError:
+                    pass
             tip.update_idletasks()
             # s5: keep the tip inside the window's right edge.
             right = root.winfo_rootx() + root.winfo_width() - 4

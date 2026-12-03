@@ -27,8 +27,17 @@ if not os.path.isfile(MANIFEST):
 def _collected():
     datas = [(TESSERACT, "tesseract")]
     binaries = []
+    model = os.path.join(ROOT, "src", "doc_redactor", "models", "face_detection_yunet_2023mar.onnx")
+    if os.path.isfile(model):
+        datas.append((model, os.path.join("doc_redactor", "models")))
     hidden = [
         "pytesseract",
+        "zxingcpp",
+        "doc_redactor.detectors",
+        "doc_redactor.idcard",
+        "doc_redactor.watermark",
+        "doc_redactor.geometry",
+        "doc_redactor.resources",
         "yaml",
         "docx",
         "regex",
