@@ -55,7 +55,7 @@ MSG_OUTPUT_MISSING = (
 )
 MSG_OUTPUT_UNWRITABLE = "✕ 这个文件夹不能写入（没有权限，或磁盘已满）。请点「更改…」换一个，例如桌面。"
 
-ALLOWED_TOP = frozenset({"version", "output_dir", "library_checked", "known_library_items", "rules", "remove_header_footer", "add_watermark"})
+ALLOWED_TOP = frozenset({"version", "output_dir", "library_checked", "known_library_items", "rules", "remove_header_footer", "add_watermark", "output_prefix"})
 ALLOWED_RULE = frozenset(
     {
         "name",
@@ -84,6 +84,8 @@ class Session:
     remove_hf: bool = True
     # 「添加「已脱敏」水印」: off by default; a missing key stays off.
     add_watermark: bool = False
+    # Custom export filename prefix. Missing, empty, or blank means no prefix.
+    output_prefix: str = ""
 
 
 @dataclass
@@ -310,7 +312,11 @@ def session_payload(
     *,
     remove_hf: bool = True,
     add_watermark: bool = False,
+    output_prefix: str = "",
 ) -> dict:
+    from doc_redactor.output_names import sanitize_output_prefix
+
+    cleaned, _ = sanitize_output_prefix(output_prefix)
     return {
         "version": SETTINGS_VERSION,
         "output_dir": output_dir,
@@ -318,6 +324,7 @@ def session_payload(
         "known_library_items": known_library_names(),
         "remove_header_footer": bool(remove_hf),
         "add_watermark": bool(add_watermark),
+        "output_prefix": cleaned,
         "rules": [rule_to_dict(rule) for rule in rules],
     }
 
@@ -341,6 +348,23 @@ def parse_add_watermark(raw: str) -> bool:
         return False
     value = data.get("add_watermark", False)
     return value is True
+
+
+def parse_output_prefix(raw: str) -> str:
+    """Missing, empty, blank, or non-string: no prefix. The file is not marked corrupt."""
+    from doc_redactor.output_names import sanitize_output_prefix
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    value = data.get("output_prefix", "")
+    if not isinstance(value, str):
+        return ""
+    cleaned, _ = sanitize_output_prefix(value)
+    return cleaned
 
 
 def payload_text(payload: dict) -> str:
@@ -402,10 +426,16 @@ def save_session(
     path: Path | None = None,
     remove_hf: bool = True,
     add_watermark: bool = False,
+    output_prefix: str = "",
 ) -> bool:
     target = path if path is not None else settings_path()
     payload = session_payload(
-        rules, library_checked, output_dir, remove_hf=remove_hf, add_watermark=add_watermark
+        rules,
+        library_checked,
+        output_dir,
+        remove_hf=remove_hf,
+        add_watermark=add_watermark,
+        output_prefix=output_prefix,
     )
     try:
         atomic_write(target, payload_text(payload))
@@ -447,12 +477,14 @@ def load_session(
         rules, checked, output_dir = parse_payload(raw)
         remove_hf = parse_remove_hf(raw)
         add_watermark = parse_add_watermark(raw)
+        output_prefix = parse_output_prefix(raw)
         return Session(
             rules=rules,
             library_checked=checked,
             output_dir=output_dir,
             remove_hf=remove_hf,
             add_watermark=add_watermark,
+            output_prefix=output_prefix,
         )
     except (OSError, ValueError, json.JSONDecodeError, TypeError):
         backup = unique_backup_path(target.parent, now)

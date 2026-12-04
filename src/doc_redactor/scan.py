@@ -26,6 +26,7 @@ from doc_redactor.docx_redactor import (
 from doc_redactor import header_footer as hf
 from doc_redactor.engine import Hit, RedactionEngine, counts_from_categories, merge_counts, redaction_label
 from doc_redactor.leak_check import MSG_NO_HITS, LeakedText, gate_output
+from doc_redactor.output_names import destination_for, report_for, sanitize_output_prefix
 from doc_redactor.image_redactor import (
     WriteBlocked,
     _format_for_suffix,
@@ -473,15 +474,6 @@ def scan_paths(
     return results
 
 
-def destination_for(path: Path, outdir: Path, *, partial: bool = False) -> Path:
-    marker = "partial-redacted" if partial else "redacted"
-    return Path(outdir) / f"{path.stem}.{marker}{path.suffix}"
-
-
-def report_for(path: Path, outdir: Path) -> Path:
-    return Path(outdir) / f"{path.stem}.report.json"
-
-
 def sequenced_path(path: Path) -> Path:
     n = 2
     while True:
@@ -500,8 +492,10 @@ def write_scans(
     sequence: bool = False,
     engine: RedactionEngine | None = None,
     add_watermark: bool = False,
+    prefix: str | None = None,
 ) -> list[WriteResult]:
     destination = Path(outdir)
+    cleaned_prefix, _ = sanitize_output_prefix(prefix)
     try:
         mkdir_output(destination)
     except ValueError as exc:
@@ -536,14 +530,16 @@ def write_scans(
             note = MSG_NO_HITS if not scan.hits else None
             written.append(WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, note=note))
             continue
-        dest = destination_for(scan.path, destination, partial=bool(scan.skipped_images))
+        standard = destination_for(
+            scan.path, destination, partial=bool(scan.skipped_images), prefix=cleaned_prefix
+        )
+        dest = standard
         if dest.exists() and not overwrite:
             if sequence:
                 dest = sequenced_path(dest)
             else:
-                report_path = (
-                    dest.with_name(f"{dest.stem}.report.json")
-                    if scan.skipped_images else report_for(scan.path, destination)
+                report_path = report_for(
+                    scan.path, destination, partial=bool(scan.skipped_images), prefix=cleaned_prefix
                 )
                 written.append(
                     WriteResult(
@@ -596,8 +592,10 @@ def write_scans(
             except LeakedText as exc:
                 written.append(WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, error=str(exc)))
                 continue
-        if dest.stem == f"{scan.path.stem}.redacted":
-            report_path = destination / f"{scan.path.stem}.report.json"
+        if dest == standard:
+            report_path = report_for(
+                scan.path, destination, partial=bool(scan.skipped_images), prefix=cleaned_prefix
+            )
         else:
             report_path = dest.with_name(f"{dest.stem}.report.json")
         try:
