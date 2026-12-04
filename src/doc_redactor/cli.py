@@ -45,6 +45,11 @@ def redact_paths(
         src = Path(raw)
         try:
             counts = redact_path(src, destination, engine, add_watermark=add_watermark, prefix=prefix)
+        except OSError as exc:
+            from doc_redactor.scan import write_os_error_message
+
+            blocked.append(f"{src.name}: {write_os_error_message(exc)}")
+            continue
         except (UnlocatedText, LeftoverText, LeakedText, NoHits, WriteBlocked) as exc:
             line = f"{src.name}: {exc}"
             if isinstance(exc, WriteBlocked) and blocked_advice(str(exc)) == MSG_NO_OCR_FIX:

@@ -473,19 +473,24 @@ class App:
         set_file_hf_confirmed(scan, not scan.hf_confirmed, written=self.written)
         self.refresh()
 
-    def apply_prefix_input(self) -> str:
-        """Sanitize the prefix field, update the box, and maybe set a short notice."""
+    def apply_prefix_input(self, *, update_notice: bool = True) -> str:
+        """Sanitize the prefix field, update the box, and maybe set a short notice.
+
+        ``persist_now`` calls this with ``update_notice=False`` so a just-shown
+        「已去掉…」 tip is not cleared by a second sanitize of the already-clean value.
+        """
         raw = self.output_prefix_var.get()
         cleaned, removed = sanitize_output_prefix(raw)
         if cleaned != raw:
             self.output_prefix_var.set(cleaned)
-        self.prefix_notice = MSG_PREFIX_CLEANED if removed else None
+        if update_notice:
+            self.prefix_notice = MSG_PREFIX_CLEANED if removed else None
         return cleaned
 
     def persist_now(self) -> None:
         if self.shoot:
             return
-        prefix = self.apply_prefix_input()
+        prefix = self.apply_prefix_input(update_notice=False)
         ok = save_session(
             self.ruleset.rules,
             self.lib_checked,

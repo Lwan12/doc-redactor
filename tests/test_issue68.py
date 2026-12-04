@@ -9,8 +9,11 @@ from docx import Document
 
 from doc_redactor.cli import main
 from doc_redactor.engine import RegexRule, build_engine
+from doc_redactor.image_redactor import skipped_pdf_image
 from doc_redactor.output_names import (
     EXAMPLE_PREFIX,
+    MAX_FILENAME_CHARS,
+    MSG_PREFIX_CLEANED,
     compose_output_name,
     destination_for,
     report_for,
@@ -92,6 +95,26 @@ def test_long_filename_truncates_only_the_prefix():
     assert name.startswith("前")
     reserved = f"{stem}{tail}"
     assert name == f"{'前' * (255 - 1 - len(reserved))} {reserved}"
+
+
+def test_long_prefix_shared_budget_keeps_sidecars_within_255(tmp_path: Path):
+    """B1: main / report / warnings / .writing / .tmp all stay ≤ 255 under one prefix budget."""
+    source = Path("document.pdf")
+    prefix = "x" * 300
+    dest = destination_for(source, tmp_path, partial=True, prefix=prefix)
+    report = report_for(source, tmp_path, partial=True, prefix=prefix)
+    warnings = dest.with_suffix(".warnings.json")
+    writing = tmp_path / f".{dest.name}.writing"
+    tmp_name = dest.with_suffix(dest.suffix + ".tmp")
+    for path in (dest, report, warnings, writing, tmp_name):
+        assert len(path.name) <= MAX_FILENAME_CHARS, (path.name, len(path.name))
+    # Same clipped prefix segment on main, report, and warnings.
+    assert dest.name.endswith(" document.partial-redacted.pdf")
+    assert report.name.endswith(" document.partial-redacted.report.json")
+    assert warnings.name.endswith(" document.partial-redacted.warnings.json")
+    clipped = dest.name[: -len(" document.partial-redacted.pdf")]
+    assert report.name.startswith(clipped + " ")
+    assert warnings.name.startswith(clipped + " ")
 
 
 def test_prefix_cannot_escape_output_directory(tmp_path: Path):
@@ -229,3 +252,69 @@ def test_settings_prefix_roundtrip_and_clear_stays_empty(tmp_path: Path, monkeyp
     missing = load_session(path=path)
     assert missing.output_prefix == ""
     assert missing.output_prefix != EXAMPLE_PREFIX
+
+
+def test_partial_long_prefix_write_scans_keeps_main_and_warnings(tmp_path: Path):
+    """B1 behavior: partial + long prefix still writes warnings; main file stays on disk."""
+    source = tmp_path / "document.docx"
+    _docx(source, "Project ABC-2026-001")
+    out = tmp_path / "out"
+    out.mkdir()
+    scan = scan_path(source, _engine())
+    assert scan.status != "fail" and scan.hits
+    scan.skipped_images = [skipped_pdf_image(1, 1, "pdfinline:0:1")]
+    results = write_scans([scan], out, prefix="x" * 300)
+    item = results[0]
+    assert item.skipped is False, item.error
+    assert item.dest is not None and item.dest.is_file()
+    assert item.report is not None and item.report.is_file()
+    warnings = item.dest.with_suffix(".warnings.json")
+    assert warnings.is_file()
+    assert len(item.dest.name) <= MAX_FILENAME_CHARS
+    assert len(item.report.name) <= MAX_FILENAME_CHARS
+    assert len(warnings.name) <= MAX_FILENAME_CHARS
+    assert "输出文件夹不能写入" not in (item.error or "")
+    # Directory still holds the successful export; nothing was wiped after a sidecar failure.
+    names = {p.name for p in out.iterdir()}
+    assert item.dest.name in names
+    assert warnings.name in names
+
+
+def test_illegal_prefix_notice_survives_persist_now(tmp_path: Path, monkeypatch):
+    """次项 1: normal GUI path (apply then persist_now) still shows the cleaned-char tip."""
+    import os
+    import sys
+
+    import pytest
+
+    pytest.importorskip("tkinter")
+    if sys.platform == "win32" and not os.environ.get("DOC_REDACTOR_GUI_TESTS"):
+        pytest.skip("needs a display")
+
+    from doc_redactor.gui.app import App, create_root
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("DOC_REDACTOR_HOME", str(home))
+    out = tmp_path / "out"
+    out.mkdir()
+    try:
+        root, dnd = create_root()
+    except Exception as exc:
+        pytest.skip(f"no display: {exc}")
+    app = App(root, dnd, shoot=False)
+    try:
+        app.output_var.set(str(out))
+        app.output_prefix_var.set(PREFIX + "<>#%")
+        app.apply_prefix_input()
+        assert app.output_prefix_var.get() == PREFIX
+        assert app.prefix_notice == MSG_PREFIX_CLEANED
+        app.persist_now()
+        assert app.prefix_notice == MSG_PREFIX_CLEANED
+        saved = json.loads((home / "settings.json").read_text(encoding="utf-8"))
+        assert saved.get("output_prefix") == PREFIX
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass

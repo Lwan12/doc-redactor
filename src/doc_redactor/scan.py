@@ -93,9 +93,26 @@ MSG_OPEN_FAIL = "打不开这个文件。请确认文件没有损坏，再试一
 MSG_ALREADY_WRITTEN = "这个文件之前已写出，已跳过"
 
 
+MSG_FILENAME_TOO_LONG = "文件名太长，没法写出。请缩短输出前缀后再试。"
+
+
+def is_filename_too_long(exc: BaseException) -> bool:
+    err = getattr(exc, "errno", None)
+    return err in {errno.ENAMETOOLONG, getattr(errno, "ENAMETOOLONG", 36)}
+
+
+def write_os_error_message(exc: OSError) -> str:
+    """Safe message for a failed write. Filename-too-long is not a folder problem."""
+    if is_filename_too_long(exc):
+        return MSG_FILENAME_TOO_LONG
+    return output_dir_unwritable(exc)
+
+
 def output_dir_unwritable(exc: OSError) -> str:
     """Friendly write-folder reason. No exception text, path, or source text."""
     err = getattr(exc, "errno", None)
+    if is_filename_too_long(exc):
+        return MSG_FILENAME_TOO_LONG
     if isinstance(exc, PermissionError) or err in {errno.EACCES, errno.EPERM}:
         why = "没有权限"
     elif err in {errno.ENOSPC, errno.EDQUOT}:
@@ -603,11 +620,12 @@ def write_scans(
             write_partial_warning(dest, scan.skipped_images)
         except OSError as exc:
             # Never advertise a partial export whose required warning was not saved.
+            # Filename-too-long is not a folder problem; say so instead of "无法创建".
             dest.unlink(missing_ok=True)
             report_path.unlink(missing_ok=True)
             written.append(WriteResult(
                 path=scan.path, dest=None, report=None, counts={}, skipped=True,
-                error=output_dir_unwritable(exc),
+                error=write_os_error_message(exc),
             ))
             continue
         written.append(
