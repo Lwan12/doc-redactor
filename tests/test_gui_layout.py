@@ -2061,3 +2061,89 @@ def test_tip_touches_its_row_so_pointer_can_reach_it(gui):
     x, y, w, h = tree.bbox("1")
     row_bottom = tree.winfo_rooty() + y + h
     assert tip.winfo_rooty() <= row_bottom
+
+
+def test_output_prefix_footer_is_visible_at_1440x900(gui):
+    """#68: 选文件页页脚「输出前缀」在 1440×900 下不被下一步按钮挡住。"""
+    from tkinter import ttk
+
+    from doc_redactor.output_names import EXAMPLE_PREFIX, MSG_PREFIX_HINT
+
+    app = gui
+    app.root.geometry("1440x900+0+0")
+    _settle(app)
+    app.apply_shoot_state("main-files")
+    _settle(app)
+    _settle(app)
+    assert app.root.winfo_width() == 1440
+    assert app.root.winfo_height() == 900
+    labels = [w for w in _walk(app.root) if w.winfo_class() == "Label" and str(w.cget("text")) == "输出前缀"]
+    assert len(labels) == 1
+    prefix_label = labels[0]
+    assert _inside(prefix_label, app.root)
+    entries = [
+        w
+        for w in _walk(app.root)
+        if w.winfo_class() == "Entry" and str(w.cget("textvariable")) == str(app.output_prefix_var)
+    ]
+    assert len(entries) == 1
+    prefix_entry = entries[0]
+    assert prefix_entry.get() == ""
+    assert EXAMPLE_PREFIX not in prefix_entry.get()
+    hints = [w for w in _walk(app.root) if w.winfo_class() == "Label" and MSG_PREFIX_HINT in str(w.cget("text"))]
+    assert len(hints) == 1
+    hint = hints[0]
+    assert "留空则保持现在的文件名" in hint.cget("text")
+    assert EXAMPLE_PREFIX in hint.cget("text")
+    out_labels = [w for w in _walk(app.root) if w.winfo_class() == "Label" and str(w.cget("text")) == "输出到"]
+    assert len(out_labels) == 1
+    assert _inside(out_labels[0], app.root)
+    dir_hints = [
+        w
+        for w in _walk(app.root)
+        if w.winfo_class() == "Label" and "不会盖掉上一次" in str(w.cget("text"))
+    ]
+    assert dir_hints
+    buttons = [
+        w for w in _walk(app.root) if isinstance(w, ttk.Button) and str(w.cget("text")).startswith("下一步")
+    ]
+    assert len(buttons) == 1
+    next_btn = buttons[0]
+    # The prefix row and both hints stay fully visible and are not covered by the button.
+    for widget in (prefix_label, prefix_entry, hint, out_labels[0], dir_hints[0]):
+        assert _inside(widget, app.root), widget
+        horizontally_overlap = not (
+            widget.winfo_rootx() + widget.winfo_width() <= next_btn.winfo_rootx()
+            or widget.winfo_rootx() >= next_btn.winfo_rootx() + next_btn.winfo_width()
+        )
+        vertically_overlap = not (
+            widget.winfo_rooty() + widget.winfo_height() <= next_btn.winfo_rooty()
+            or widget.winfo_rooty() >= next_btn.winfo_rooty() + next_btn.winfo_height()
+        )
+        assert not (horizontally_overlap and vertically_overlap), (
+            widget.cget("text") if widget.winfo_class() == "Label" else widget,
+            widget.winfo_rootx(),
+            widget.winfo_rooty(),
+            widget.winfo_width(),
+            widget.winfo_height(),
+            next_btn.winfo_rootx(),
+            next_btn.winfo_rooty(),
+            next_btn.winfo_width(),
+            next_btn.winfo_height(),
+        )
+
+
+def test_export_hit_list_keeps_user_filename_without_prefix(gui, tmp_path, monkeypatch):
+    """命中清单另存仍用手填文件名，不加前缀。"""
+    from tkinter import filedialog
+
+    app = gui
+    app.apply_shoot_state("res-pdf")
+    app.output_prefix_var.set("[已处理-非敏感]")
+    chosen = tmp_path / "custom-hits.json"
+    monkeypatch.setattr(filedialog, "asksaveasfilename", lambda **_kwargs: str(chosen))
+    app.export_hit_list()
+    assert chosen.is_file()
+    assert not (tmp_path / "[已处理-非敏感] custom-hits.json").exists()
+    payload = chosen.read_text(encoding="utf-8")
+    assert "ABC-2026-001" not in payload

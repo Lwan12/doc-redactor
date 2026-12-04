@@ -16,6 +16,7 @@ from doc_redactor.backpath import (
     rescan_hint,
 )
 from doc_redactor.persist import MSG_FIRST, MSG_OUTPUT_REMEMBER
+from doc_redactor.output_names import MSG_PREFIX_HINT
 from doc_redactor.gui.steps import StepBar
 from doc_redactor.gui import hf_text
 from doc_redactor.gui.theme import (
@@ -202,11 +203,23 @@ class MainView:
         foot.pack(fill="x")
         inner = tk.Frame(foot, bg=BG_SURFACE)
         inner.pack(fill="x", padx=12, pady=8)
+        actions = tk.Frame(inner, bg=BG_SURFACE)
+        actions.pack(side="right", anchor="n", padx=(12, 0))
+        can_next = bool(app.files) and not app.output_error
+        ttk.Button(
+            actions,
+            text="下一步：选规则",
+            style="Primary.TButton",
+            command=app.go_rules_step,
+            state=("normal" if can_next else "disabled"),
+        ).pack(anchor="e")
+        if not app.files:
+            tk.Label(actions, text="先添加文件", bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(anchor="e", pady=(4, 0))
         left = tk.Frame(inner, bg=BG_SURFACE)
         left.pack(side="left", fill="x", expand=True)
         row = tk.Frame(left, bg=BG_SURFACE)
         row.pack(fill="x")
-        tk.Label(row, text="输出到", bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(side="left")
+        tk.Label(row, text="输出到", bg=BG_SURFACE, fg=INK2, font=fonts["small"], width=8, anchor="w").pack(side="left")
         entry = tk.Entry(
             row,
             textvariable=app.output_var,
@@ -219,6 +232,30 @@ class MainView:
         )
         entry.pack(side="left", fill="x", expand=True, padx=8)
         ttk.Button(row, text="更改…", command=app.browse_output).pack(side="left")
+        prefix_row = tk.Frame(left, bg=BG_SURFACE)
+        prefix_row.pack(fill="x", pady=(6, 0))
+        tk.Label(prefix_row, text="输出前缀", bg=BG_SURFACE, fg=INK2, font=fonts["small"], width=8, anchor="w").pack(side="left")
+        prefix_entry = tk.Entry(
+            prefix_row,
+            textvariable=app.output_prefix_var,
+            font=fonts["mono_font"],
+            relief="solid",
+            bd=1,
+            highlightthickness=1,
+            highlightbackground=BD,
+            highlightcolor=BD,
+        )
+        prefix_entry.pack(side="left", fill="x", expand=True, padx=8)
+
+        def on_prefix_focus_out(_event=None):
+            notice = app.prefix_notice
+            app.apply_prefix_input()
+            if not app.shoot:
+                app.persist_now()
+            if app.prefix_notice != notice:
+                app.refresh()
+
+        prefix_entry.bind("<FocusOut>", on_prefix_focus_out)
         if app.output_error:
             tk.Label(left, text=app.output_error, bg=BG_SURFACE, fg="#cb2f39", font=fonts["small"], anchor="w").pack(
                 fill="x", pady=(4, 0)
@@ -232,16 +269,17 @@ class MainView:
                 font=fonts["small"],
                 anchor="w",
             ).pack(fill="x", pady=(2, 0))
-        can_next = bool(app.files) and not app.output_error
-        ttk.Button(
-            inner,
-            text="下一步：选规则",
-            style="Primary.TButton",
-            command=app.go_rules_step,
-            state=("normal" if can_next else "disabled"),
-        ).pack(side="right", padx=(12, 0))
-        if not app.files:
-            tk.Label(inner, text="先添加文件", bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(side="right", padx=8)
+        prefix_msg = app.prefix_notice or MSG_PREFIX_HINT
+        prefix_color = "#cb2f39" if app.prefix_notice else INK2
+        hint = tk.Label(
+            left,
+            text=prefix_msg,
+            bg=BG_SURFACE,
+            fg=prefix_color,
+            font=fonts["small"],
+            anchor="w",
+        )
+        hint.pack(fill="x", pady=(2, 0))
 
     def _build_rules(self, parent) -> None:
         app = self.app
