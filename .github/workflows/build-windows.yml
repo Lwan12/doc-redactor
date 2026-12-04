@@ -93,7 +93,18 @@ jobs:
           $vs = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vs) { throw "Visual Studio C++ tools not found" }
           $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
-          Rename-Item -LiteralPath "build\tesseract\tesseract.exe" -NewName "tesseract-bin.exe"
+          # Cache may restore a post-wrap tree (both tesseract.exe launcher and tesseract-bin.exe).
+          # Rename-Item cannot replace an existing target even with -Force; only rename when needed.
+          $bin = "build\tesseract\tesseract-bin.exe"
+          $exe = "build\tesseract\tesseract.exe"
+          if (-not (Test-Path -LiteralPath $bin)) {
+            if (-not (Test-Path -LiteralPath $exe)) { throw "missing $exe before wrap" }
+            Rename-Item -LiteralPath $exe -NewName "tesseract-bin.exe"
+          } elseif (-not (Test-Path -LiteralPath $exe)) {
+            throw "tesseract-bin.exe present but tesseract.exe missing"
+          } else {
+            Write-Host "tesseract-bin.exe already present; skip Rename-Item"
+          }
           & cmd.exe /d /c "call `"$vcvars`" && cl /nologo /O1 /MT /W3 /DUNICODE /D_UNICODE /Fobuild\tesseract_launch.obj tools\tesseract_launch.c /Febuild\tesseract\tesseract.exe /link /INCREMENTAL:NO /SUBSYSTEM:CONSOLE"
           if ($LASTEXITCODE -ne 0) { throw "tesseract launcher compile failed" }
           foreach ($path in @("build\tesseract\tesseract.exe", "build\tesseract\tesseract-bin.exe")) {

@@ -65,6 +65,7 @@ from doc_redactor.persist import (
     save_session,
     settings_dir,
 )
+from doc_redactor.output_names import MSG_PREFIX_CLEANED, sanitize_output_prefix
 from doc_redactor.ruleset import (
     KIND_PATTERN,
     KIND_WORDLIST,
@@ -165,15 +166,19 @@ class App:
         if shoot:
             self.ruleset.seed_defaults()
             shown_output = r"D:\脱敏输出"
+            shown_prefix = ""
         else:
             loaded = load_session(default_output=str(default_output_dir()))
             self.ruleset = RuleSet(loaded.rules)
             self.lib_checked = loaded.library_checked
             shown_output = loaded.output_dir
+            shown_prefix = loaded.output_prefix
             self.first_run_hint = loaded.first_run
             self.save_failed = loaded.save_failed
             self.corrupt_name = loaded.corrupt_name
         self.output_var = tk.StringVar(value=shown_output)
+        self.output_prefix_var = tk.StringVar(value=shown_prefix)
+        self.prefix_notice: str | None = None
         self.remove_hf = loaded.remove_hf if not shoot else True
         self.remove_hf_var = tk.BooleanVar(value=self.remove_hf)
         self.add_watermark = loaded.add_watermark if not shoot else False
@@ -308,6 +313,8 @@ class App:
     def go_rules_step(self) -> None:
         if not self.files or self.output_error:
             return
+        self.apply_prefix_input()
+        self.persist_now()
         self.main_step = 1
         self.cancelled = False
         self.show("main")
@@ -466,15 +473,31 @@ class App:
         set_file_hf_confirmed(scan, not scan.hf_confirmed, written=self.written)
         self.refresh()
 
+    def apply_prefix_input(self, *, update_notice: bool = True) -> str:
+        """Sanitize the prefix field, update the box, and maybe set a short notice.
+
+        ``persist_now`` calls this with ``update_notice=False`` so a just-shown
+        「已去掉…」 tip is not cleared by a second sanitize of the already-clean value.
+        """
+        raw = self.output_prefix_var.get()
+        cleaned, removed = sanitize_output_prefix(raw)
+        if cleaned != raw:
+            self.output_prefix_var.set(cleaned)
+        if update_notice:
+            self.prefix_notice = MSG_PREFIX_CLEANED if removed else None
+        return cleaned
+
     def persist_now(self) -> None:
         if self.shoot:
             return
+        prefix = self.apply_prefix_input(update_notice=False)
         ok = save_session(
             self.ruleset.rules,
             self.lib_checked,
             self.output_var.get().strip() or str(default_output_dir()),
             remove_hf=self.remove_hf,
             add_watermark=self.add_watermark,
+            output_prefix=prefix,
         )
         self.save_failed = not ok
 
@@ -1253,6 +1276,7 @@ class App:
                 sequence=False,
                 engine=self.ruleset.to_engine(),
                 add_watermark=self.add_watermark,
+                prefix=self.apply_prefix_input() if hasattr(self, "output_prefix_var") else "",
             )
         except OSError as exc:
             results = blocked_write_results(targets, output_dir_unwritable(exc))
@@ -1393,6 +1417,8 @@ class App:
         self.output_display = None
         self.file_selected = set()
         self.output_var.set(r"D:\脱敏输出")
+        self.output_prefix_var.set("")
+        self.prefix_notice = None
         self.drop_step_tip()
         self.files = demo_files()
         self.file_sizes = ["86 KB", "1.2 MB", "2.4 MB", "640 KB", "41 KB"]

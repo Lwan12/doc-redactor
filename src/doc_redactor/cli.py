@@ -16,6 +16,7 @@ from doc_redactor.image_redactor import (
 )
 from doc_redactor.leak_check import LeakedText, NoHits, gate_output
 from doc_redactor.pdf_redactor import UnlocatedText, redact_pdf
+from doc_redactor.output_names import MSG_PREFIX_CLEANED, destination_for, report_for, sanitize_output_prefix
 from doc_redactor.scan import KIND_SHEET, MSG_OPEN_FAIL, MSG_UNSUPPORTED, file_kind, scan_path, write_scans
 from doc_redactor.verify_output import LeftoverText, check_written, count_leftovers, original_hit_texts
 
@@ -26,6 +27,7 @@ def redact_paths(
     outdir: str | Path,
     *,
     add_watermark: bool = False,
+    prefix: str | None = None,
 ) -> tuple[list[tuple[str, dict[str, int]]], list[str]]:
     """Redact each file. A file with unlocatable text is skipped, not written.
 
@@ -42,7 +44,12 @@ def redact_paths(
     for raw in inputs:
         src = Path(raw)
         try:
-            counts = redact_path(src, destination, engine, add_watermark=add_watermark)
+            counts = redact_path(src, destination, engine, add_watermark=add_watermark, prefix=prefix)
+        except OSError as exc:
+            from doc_redactor.scan import write_os_error_message
+
+            blocked.append(f"{src.name}: {write_os_error_message(exc)}")
+            continue
         except (UnlocatedText, LeftoverText, LeakedText, NoHits, WriteBlocked) as exc:
             line = f"{src.name}: {exc}"
             if isinstance(exc, WriteBlocked) and blocked_advice(str(exc)) == MSG_NO_OCR_FIX:
@@ -53,17 +60,18 @@ def redact_paths(
     return summaries, blocked
 
 
-def redact_path(src: Path, outdir: Path, engine: RedactionEngine, *, add_watermark: bool = False) -> dict[str, int]:
+def redact_path(src: Path, outdir: Path, engine: RedactionEngine, *, add_watermark: bool = False, prefix: str | None = None) -> dict[str, int]:
     if not src.is_file():
         raise FileNotFoundError(f"输入文件不存在: {src}")
     kind = file_kind(src)
     if kind is None:
         raise ValueError(MSG_UNSUPPORTED)
+    cleaned, _ = sanitize_output_prefix(prefix)
     if kind == KIND_SHEET:
-        return _redact_sheet(src, outdir, engine)
+        return _redact_sheet(src, outdir, engine, prefix=cleaned)
     suffix = src.suffix.lower()
-    redacted = outdir / f"{src.stem}.redacted{src.suffix}"
-    report = outdir / f"{src.stem}.report.json"
+    redacted = destination_for(src, outdir, prefix=cleaned)
+    report = report_for(src, outdir, prefix=cleaned)
     if suffix == ".docx":
         counts = redact_docx(src, redacted, engine)
     elif suffix == ".pdf":
@@ -94,10 +102,10 @@ def redact_path(src: Path, outdir: Path, engine: RedactionEngine, *, add_waterma
     skipped_images = getattr(counts, "skipped_images", [])
     try:
         if skipped_images:
-            partial = outdir / f"{src.stem}.partial-redacted{src.suffix}"
+            partial = destination_for(src, outdir, partial=True, prefix=cleaned)
             redacted.replace(partial)
             redacted = partial
-            report = redacted.with_name(f"{redacted.stem}.report.json")
+            report = report_for(src, outdir, partial=True, prefix=cleaned)
         report.write_text(
             json.dumps(counts, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
@@ -110,12 +118,12 @@ def redact_path(src: Path, outdir: Path, engine: RedactionEngine, *, add_waterma
     return counts
 
 
-def _redact_sheet(src: Path, outdir: Path, engine: RedactionEngine) -> dict[str, int]:
+def _redact_sheet(src: Path, outdir: Path, engine: RedactionEngine, *, prefix: str = "") -> dict[str, int]:
     scan = scan_path(src, engine)
     if scan.status == "fail":
         raise WriteBlocked(scan.error or MSG_OPEN_FAIL)
     result = write_scans(
-        [scan], outdir, replacements=engine.replacements, engine=engine, overwrite=True
+        [scan], outdir, replacements=engine.replacements, engine=engine, overwrite=True, prefix=prefix
     )[0]
     if result.error:
         if "写出后仍可见" in result.error or "写出后复核" in result.error:
@@ -158,6 +166,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("inputs", nargs="+", help="输入文件")
     parser.add_argument("-r", "--rules", required=True, help="规则文件 rules.yaml")
     parser.add_argument("-o", "--output", required=True, help="输出目录")
+    parser.add_argument(
+        "--prefix",
+        default=None,
+        help="给写出的脱敏件和自动旁路文件加上文件名前缀，便于筛选。不传或留空则保持现在的文件名",
+    )
     water = parser.add_mutually_exclusive_group()
     water.add_argument(
         "--watermark",
@@ -179,9 +192,16 @@ def main(argv: list[str] | None = None) -> int:
     _utf8_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
+    cleaned_prefix, removed = sanitize_output_prefix(args.prefix)
+    if removed:
+        print(MSG_PREFIX_CLEANED, file=sys.stderr)
     try:
         summaries, blocked = redact_paths(
-            args.inputs, args.rules, args.output, add_watermark=args.add_watermark
+            args.inputs,
+            args.rules,
+            args.output,
+            add_watermark=args.add_watermark,
+            prefix=cleaned_prefix,
         )
     except Exception as exc:
         print(f"错误: {exc}", file=sys.stderr)

@@ -26,6 +26,7 @@ from doc_redactor.docx_redactor import (
 from doc_redactor import header_footer as hf
 from doc_redactor.engine import Hit, RedactionEngine, counts_from_categories, merge_counts, redaction_label
 from doc_redactor.leak_check import MSG_NO_HITS, LeakedText, gate_output
+from doc_redactor.output_names import destination_for, report_for, sanitize_output_prefix
 from doc_redactor.image_redactor import (
     WriteBlocked,
     _format_for_suffix,
@@ -92,9 +93,26 @@ MSG_OPEN_FAIL = "打不开这个文件。请确认文件没有损坏，再试一
 MSG_ALREADY_WRITTEN = "这个文件之前已写出，已跳过"
 
 
+MSG_FILENAME_TOO_LONG = "文件名太长，没法写出。请缩短输出前缀后再试。"
+
+
+def is_filename_too_long(exc: BaseException) -> bool:
+    err = getattr(exc, "errno", None)
+    return err in {errno.ENAMETOOLONG, getattr(errno, "ENAMETOOLONG", 36)}
+
+
+def write_os_error_message(exc: OSError) -> str:
+    """Safe message for a failed write. Filename-too-long is not a folder problem."""
+    if is_filename_too_long(exc):
+        return MSG_FILENAME_TOO_LONG
+    return output_dir_unwritable(exc)
+
+
 def output_dir_unwritable(exc: OSError) -> str:
     """Friendly write-folder reason. No exception text, path, or source text."""
     err = getattr(exc, "errno", None)
+    if is_filename_too_long(exc):
+        return MSG_FILENAME_TOO_LONG
     if isinstance(exc, PermissionError) or err in {errno.EACCES, errno.EPERM}:
         why = "没有权限"
     elif err in {errno.ENOSPC, errno.EDQUOT}:
@@ -473,15 +491,6 @@ def scan_paths(
     return results
 
 
-def destination_for(path: Path, outdir: Path, *, partial: bool = False) -> Path:
-    marker = "partial-redacted" if partial else "redacted"
-    return Path(outdir) / f"{path.stem}.{marker}{path.suffix}"
-
-
-def report_for(path: Path, outdir: Path) -> Path:
-    return Path(outdir) / f"{path.stem}.report.json"
-
-
 def sequenced_path(path: Path) -> Path:
     n = 2
     while True:
@@ -500,8 +509,10 @@ def write_scans(
     sequence: bool = False,
     engine: RedactionEngine | None = None,
     add_watermark: bool = False,
+    prefix: str | None = None,
 ) -> list[WriteResult]:
     destination = Path(outdir)
+    cleaned_prefix, _ = sanitize_output_prefix(prefix)
     try:
         mkdir_output(destination)
     except ValueError as exc:
@@ -536,14 +547,16 @@ def write_scans(
             note = MSG_NO_HITS if not scan.hits else None
             written.append(WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, note=note))
             continue
-        dest = destination_for(scan.path, destination, partial=bool(scan.skipped_images))
+        standard = destination_for(
+            scan.path, destination, partial=bool(scan.skipped_images), prefix=cleaned_prefix
+        )
+        dest = standard
         if dest.exists() and not overwrite:
             if sequence:
                 dest = sequenced_path(dest)
             else:
-                report_path = (
-                    dest.with_name(f"{dest.stem}.report.json")
-                    if scan.skipped_images else report_for(scan.path, destination)
+                report_path = report_for(
+                    scan.path, destination, partial=bool(scan.skipped_images), prefix=cleaned_prefix
                 )
                 written.append(
                     WriteResult(
@@ -596,8 +609,10 @@ def write_scans(
             except LeakedText as exc:
                 written.append(WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, error=str(exc)))
                 continue
-        if dest.stem == f"{scan.path.stem}.redacted":
-            report_path = destination / f"{scan.path.stem}.report.json"
+        if dest == standard:
+            report_path = report_for(
+                scan.path, destination, partial=bool(scan.skipped_images), prefix=cleaned_prefix
+            )
         else:
             report_path = dest.with_name(f"{dest.stem}.report.json")
         try:
@@ -605,11 +620,12 @@ def write_scans(
             write_partial_warning(dest, scan.skipped_images)
         except OSError as exc:
             # Never advertise a partial export whose required warning was not saved.
+            # Filename-too-long is not a folder problem; say so instead of "无法创建".
             dest.unlink(missing_ok=True)
             report_path.unlink(missing_ok=True)
             written.append(WriteResult(
                 path=scan.path, dest=None, report=None, counts={}, skipped=True,
-                error=output_dir_unwritable(exc),
+                error=write_os_error_message(exc),
             ))
             continue
         written.append(
