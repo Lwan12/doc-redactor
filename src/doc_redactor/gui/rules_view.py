@@ -39,7 +39,8 @@ from doc_redactor.ruleset import (
     DUP_RENAME,
     DUP_SKIP,
     HINT_LETTER_DIGIT,
-    KIND_WORDLIST,
+    HINT_ID15,
+    KIND_DETECTOR, KIND_WORDLIST,
     LETTER_DIGIT_NAME,
     MSG_IMPORT_FAIL,
     MSG_PLAN_EMPTY,
@@ -829,7 +830,7 @@ class RulesView:
                 values=(
                     mark,
                     display,
-                    "词表" if item.kind == KIND_WORDLIST else "规则",
+                    "词表" if item.kind == KIND_WORDLIST else ("检测" if item.kind == "detector" else "规则"),
                     item.example,
                     note,
                 ),
@@ -843,6 +844,13 @@ class RulesView:
             fg="#c04700",
             font=fonts["small"],
         ).pack(fill="x", pady=(6, 0))
+        fit_label(
+            body,
+            f"15 位旧身份证号：⚠ {HINT_ID15}。",
+            bg=BG_PAGE,
+            fg="#c04700",
+            font=fonts["small"],
+        ).pack(fill="x", pady=(2, 0))
 
         def toggle(event):
             row = tree.identify_row(event.y)

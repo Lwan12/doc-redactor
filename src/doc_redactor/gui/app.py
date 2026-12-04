@@ -82,6 +82,7 @@ from doc_redactor.ruleset import (
 )
 from doc_redactor.scan import (
     KIND_BY_SUFFIX,
+    LocatedHit,
     MSG_ALREADY_WRITTEN,
     CellPlace,
     FileScan,
@@ -118,10 +119,23 @@ class App:
         self.shoot = shoot
         self.fonts = setup_style(root)
         root.title("文档脱敏工具")
-        root.minsize(960, 640)
-        root.geometry("960x640")
+        root.minsize(1440, 900)
+        root.geometry("1440x900")
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.bind("<Configure>", self._on_configure)
+        root.bind("<Left>", self._on_preview_key)
+        root.bind("<Right>", self._on_preview_key)
+        root.bind("<Prior>", self._on_preview_key)
+        root.bind("<Next>", self._on_preview_key)
+        root.bind("<Home>", self._on_preview_key)
+        root.bind("<End>", self._on_preview_key)
+        root.bind("<Escape>", self._on_preview_key)
+        root.bind("<Delete>", self._on_preview_key)
+        root.bind("<BackSpace>", self._on_preview_key)
+        root.bind("<Control-z>", self._on_preview_key)
+        root.bind("<Control-Z>", self._on_preview_key)
+        root.bind("<Control-y>", self._on_preview_key)
+        root.bind("<Control-Y>", self._on_preview_key)
 
         self.files: list[Path] = []
         self.file_sizes: list[str] = []
@@ -162,6 +176,8 @@ class App:
         self.output_var = tk.StringVar(value=shown_output)
         self.remove_hf = loaded.remove_hf if not shoot else True
         self.remove_hf_var = tk.BooleanVar(value=self.remove_hf)
+        self.add_watermark = loaded.add_watermark if not shoot else False
+        self.add_watermark_var = tk.BooleanVar(value=self.add_watermark)
         self.output_error: str | None = None
         self.running = False
         self.cancelled = False
@@ -174,6 +190,11 @@ class App:
         self.current_hit: int | None = None
         self.pdf_page = 0
         self.sheet_tab = 0
+        self.pdf_view = "auto"
+        self.zoom_mode = "适应窗口"
+        self.draw_mode = False
+        self._manual_undo: list = []
+        self._manual_redo: list = []
         self.narrow = False
         self.screen = "main"
         self.rules_page = "list"
@@ -427,6 +448,11 @@ class App:
         self.persist_now()
         self.refresh()
 
+    def set_add_watermark(self, value: bool) -> None:
+        self.add_watermark = bool(value)
+        self.persist_now()
+        self.refresh()
+
     def toggle_file_hf(self, scan) -> None:  # noqa: D401
         """Per-file box on the result page. Not remembered, and not a rule change."""
         if self.written or not scan.hf_found:
@@ -448,6 +474,7 @@ class App:
             self.lib_checked,
             self.output_var.get().strip() or str(default_output_dir()),
             remove_hf=self.remove_hf,
+            add_watermark=self.add_watermark,
         )
         self.save_failed = not ok
 
@@ -925,6 +952,11 @@ class App:
         self.current_hit = None
         self.pdf_page = 0
         self.sheet_tab = 0
+        self.pdf_view = "auto"
+        self.zoom_mode = "适应窗口"
+        self.draw_mode = False
+        self._manual_undo: list = []
+        self._manual_redo: list = []
         self.written = False
         self.write_errors = {}
         self.write_notes = {}
@@ -988,6 +1020,162 @@ class App:
                     if hit.place is not None:
                         self.sheet_tab = hit.place.sheet
                     return
+
+
+    def _focus_is_entry(self) -> bool:
+        widget = self.root.focus_get()
+        if widget is None:
+            return False
+        return isinstance(widget, (tk.Entry, tk.Text, ttk.Entry, ttk.Combobox, ttk.Spinbox))
+
+    def _on_preview_key(self, event) -> str | None:
+        if self.screen != "result" or self._focus_is_entry():
+            return None
+        key = event.keysym
+        if key in {"Left", "Prior"}:
+            self.turn_page(-1)
+            return "break"
+        if key in {"Right", "Next"}:
+            self.turn_page(1)
+            return "break"
+        if key == "Home":
+            self.pdf_page = 0
+            self.refresh()
+            return "break"
+        if key == "End":
+            scan = self.current_scan()
+            if scan is not None and scan.pages:
+                self.pdf_page = len(scan.pages) - 1
+                self.refresh()
+            return "break"
+        if key == "Escape":
+            if self.draw_mode:
+                self.draw_mode = False
+                self.refresh()
+            return "break"
+        if key in {"Delete", "BackSpace"}:
+            self.delete_current_manual()
+            return "break"
+        if event.state & 0x4 and key.lower() == "z":
+            self.undo_manual()
+            return "break"
+        if event.state & 0x4 and key.lower() == "y":
+            self.redo_manual()
+            return "break"
+        return None
+
+    def current_scan(self):
+        if isinstance(self.selected, int) and 0 <= self.selected < len(self.scans):
+            return self.scans[self.selected]
+        if self.scans and self.selected == 0:
+            return self.scans[0]
+        return None
+
+    def turn_page(self, delta: int) -> None:
+        scan = self.current_scan()
+        if scan is None or not scan.pages:
+            return
+        nxt = max(0, min(len(scan.pages) - 1, self.pdf_page + delta))
+        if nxt != self.pdf_page:
+            self.pdf_page = nxt
+            self.refresh()
+
+    def toggle_draw_mode(self) -> None:
+        if self.written:
+            return
+        self.draw_mode = not self.draw_mode
+        self.refresh()
+
+    def set_zoom_mode(self, value: str) -> None:
+        self.zoom_mode = value
+        self.refresh()
+
+    def set_pdf_view(self, value: str) -> None:
+        self.pdf_view = value
+        self.refresh()
+
+    def _push_manual(self, scan, before: list) -> None:
+        self._manual_undo.append((scan, before, list(scan.hits)))
+        if len(self._manual_undo) > 30:
+            self._manual_undo.pop(0)
+        self._manual_redo.clear()
+
+    def _next_hit_id(self) -> int:
+        used = [hit.hit_id for scan in self.scans for hit in scan.hits]
+        return max(used, default=0) + 1
+
+    def add_manual_hit(self, scan, *, page: int, boxes, rects, unit: str) -> None:
+        if self.written:
+            return
+        from doc_redactor.ruleset import MANUAL_NAME
+
+        before = list(scan.hits)
+        used = [hit for hit in scan.hits if hit.category == MANUAL_NAME]
+        index = len(used) + 1
+        next_id = self._next_hit_id()
+        hit = LocatedHit(
+            hit_id=next_id,
+            category=MANUAL_NAME,
+            text=f"{MANUAL_NAME} #{index}",
+            location=f"第 {page + 1} 页 · 手动涂黑 #{index}",
+            unit=unit,
+            boxes=list(boxes),
+            rects=list(rects),
+            page=page,
+        )
+        scan.hits.append(hit)
+        self._push_manual(scan, before)
+        self.current_hit = hit.hit_id
+        self.refresh()
+
+    def delete_current_manual(self) -> None:
+        if self.written or self.current_hit is None:
+            return
+        from doc_redactor.ruleset import MANUAL_NAME
+
+        for scan in self.scans:
+            for hit in list(scan.hits):
+                if hit.hit_id == self.current_hit and hit.category == MANUAL_NAME:
+                    before = list(scan.hits)
+                    scan.hits.remove(hit)
+                    self._push_manual(scan, before)
+                    self.current_hit = None
+                    self.refresh()
+                    return
+
+    def clear_page_manual(self, scan, page: int) -> None:
+        if self.written:
+            return
+        from doc_redactor.ruleset import MANUAL_NAME
+
+        before = list(scan.hits)
+        remain = [hit for hit in scan.hits if not (hit.category == MANUAL_NAME and hit.page == page)]
+        if len(remain) == len(scan.hits):
+            return
+        scan.hits[:] = remain
+        self._push_manual(scan, before)
+        self.refresh()
+
+    def undo_manual(self) -> None:
+        if self.written or not self._manual_undo:
+            return
+        scan, before, after = self._manual_undo.pop()
+        self._manual_redo.append((scan, before, after))
+        scan.hits[:] = list(before)
+        self.refresh()
+
+    def redo_manual(self) -> None:
+        if self.written or not self._manual_redo:
+            return
+        scan, before, after = self._manual_redo.pop()
+        self._manual_undo.append((scan, before, after))
+        scan.hits[:] = list(after)
+        self.refresh()
+
+    def clear_manual_history(self) -> None:
+        self._manual_undo.clear()
+        self._manual_redo.clear()
+        self.draw_mode = False
 
     def remove_scan(self, scan: FileScan) -> None:
         if scan in self.scans:
@@ -1064,6 +1252,7 @@ class App:
                 overwrite=False,
                 sequence=False,
                 engine=self.ruleset.to_engine(),
+                add_watermark=self.add_watermark,
             )
         except OSError as exc:
             results = blocked_write_results(targets, output_dir_unwritable(exc))
@@ -1100,6 +1289,8 @@ class App:
         self.batch_dir = batch
         self.output_display = None
         self.written = decide_written(self.written, results)
+        if self.written:
+            self.clear_manual_history()
         self.refresh()
 
     def export_hit_list(self) -> None:
@@ -1174,6 +1365,11 @@ class App:
         self.current_hit = None
         self.pdf_page = 0
         self.sheet_tab = 0
+        self.pdf_view = "auto"
+        self.zoom_mode = "适应窗口"
+        self.draw_mode = False
+        self._manual_undo: list = []
+        self._manual_redo: list = []
         self.output_error = None
         self.first_run_hint = False
         self.save_failed = False

@@ -50,6 +50,9 @@ def _app(scans, *, written=False, notes=None, errors=None):
     app.write_notes = notes or {}
     app.write_errors = errors or {}
     app.remove_hf = False
+    app.add_watermark = False
+    app._manual_undo = []
+    app._manual_redo = []
     return app
 
 

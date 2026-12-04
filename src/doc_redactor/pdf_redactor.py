@@ -554,7 +554,9 @@ def _skip_array(data: bytes, i: int) -> int:
     return n
 
 
-def redact_pdf(src: Path, dest: Path, engine: RedactionEngine) -> RedactionCounts:
+def redact_pdf(
+    src: Path, dest: Path, engine: RedactionEngine, *, add_watermark: bool = False
+) -> RedactionCounts:
     if src.resolve() == dest.resolve():
         raise ValueError("输出路径与原文件相同，已拒绝覆盖原文件")
     document = pymupdf.open(src)
@@ -587,9 +589,14 @@ def redact_pdf(src: Path, dest: Path, engine: RedactionEngine) -> RedactionCount
         stats = redact_text_placeholders(document, items, engine.label, order)
         image_counts = _redact_images(document, engine)
         merge_counts(counts, image_counts)
+        merge_counts(counts, _redact_page_visuals(document, engine))
         if stats.used:
             append_legend(document, legend_lines(stats.used))
         clear_pdf_hidden(document)
+        if add_watermark and counts:
+            from doc_redactor.watermark import apply_pdf_watermark
+
+            apply_pdf_watermark(document)
         dest.parent.mkdir(parents=True, exist_ok=True)
         document.save(dest, garbage=4, clean=True)
     finally:
@@ -1345,6 +1352,40 @@ def _rects_covering(entries, start: int, end: int) -> list:
     return [rect for rect in grouped if rect.width > 0 and rect.height > 0]
 
 
+def _analyze_pdf_image(image, engine):
+    try:
+        return analyze_image_entities(image, engine, visual=False)
+    except TypeError:
+        return analyze_image_entities(image, engine)
+
+
+def _redact_page_visuals(document, engine: RedactionEngine) -> dict[str, int]:
+    """Paint QR / ID-photo boxes found on upright page pixmaps."""
+    from PIL import Image as _Image
+
+    from doc_redactor.detectors import PHOTO_NAME, QR_NAME
+    from doc_redactor.geometry import PREVIEW_DPI, pixmap_box_to_pdf_rect, render_page_pixmap
+    from doc_redactor.image_redactor import visual_entities
+
+    detectors = getattr(engine, "detectors", set()) or set()
+    if QR_NAME not in detectors and PHOTO_NAME not in detectors:
+        return {}
+    counts: dict[str, int] = {}
+    for page in document:
+        pix = render_page_pixmap(page, PREVIEW_DPI)
+        image = _Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        entities = visual_entities(image, engine, page=page.number + 1)
+        if not entities:
+            continue
+        for entity in entities:
+            for box in entity["boxes"]:
+                rect = pixmap_box_to_pdf_rect(page, box, PREVIEW_DPI)
+                page.add_redact_annot(pymupdf.Rect(rect), fill=(0, 0, 0), cross_out=False)
+            counts[entity["category"]] = counts.get(entity["category"], 0) + 1
+        page.apply_redactions()
+    return counts
+
+
 def _redact_images(document, engine: RedactionEngine) -> RedactionCounts:
     counts: dict[str, int] = {}
     seen: set[int] = set()
@@ -1367,7 +1408,7 @@ def _redact_images(document, engine: RedactionEngine) -> RedactionCounts:
             image = pdf_xref_image(document, xref, item[1] if len(item) > 1 else 0)
             try:
                 entities = checked_pdf_image_entities(
-                    image, engine, page.number + 1, image_index, analyze=analyze_image_entities
+                    image, engine, page.number + 1, image_index, analyze=_analyze_pdf_image
                 )
             except PdfImageOcrFailed:
                 skipped.append(skipped_pdf_image(page.number + 1, image_index, f"pdfimg:{xref}"))
@@ -1387,7 +1428,7 @@ def _redact_images(document, engine: RedactionEngine) -> RedactionCounts:
             image_index += 1
             try:
                 entities = checked_pdf_image_entities(
-                    image, engine, page.number + 1, image_index, analyze=analyze_image_entities
+                    image, engine, page.number + 1, image_index, analyze=_analyze_pdf_image
                 )
             except PdfImageOcrFailed:
                 skipped.append(skipped_pdf_image(

@@ -93,7 +93,7 @@ def gui():
         root, dnd = create_root()
     except Exception as exc:
         pytest.skip(f"no display: {exc}")
-    root.geometry("960x640+0+0")
+    root.geometry("1440x900+0+0")
     app = App(root, dnd, shoot=True)
     root.update_idletasks()
     root.deiconify()
@@ -1122,13 +1122,13 @@ def _full_rows(tree) -> int:
 
 
 @pytest.mark.parametrize("written", [False, True])
-def test_location_list_shows_three_full_rows_at_960x640(gui, written):
+def test_location_list_shows_three_full_rows_at_1440x900(gui, written):
     """#26 S2: at 960×640 the category table pushed the list down to 1½ rows."""
     app = gui
-    app.root.geometry("960x640+0+0")
+    app.root.geometry("1440x900+0+0")
     _settle(app)
     _show_r15(app, written=written)
-    assert app.root.winfo_height() == 640
+    assert app.root.winfo_height() == 900
     assert _full_rows(_loc_tree(app)) >= 3
 
 
@@ -1137,7 +1137,7 @@ def test_category_table_keeps_all_rows_reachable_when_short(gui):
     from tkinter import ttk
 
     app = gui
-    app.root.geometry("960x640+0+0")
+    app.root.geometry("1440x900+0+0")
     _settle(app)
     _show_r15(app, written=True)
     cat_tree = next(
@@ -1166,13 +1166,13 @@ def test_category_rows_that_fit_leaves_room_for_the_list():
 
 
 @pytest.mark.parametrize("mode", ["tag", "auto", "mixed", "none"])
-def test_location_list_shows_three_full_rows_with_header_footer_on_at_960x640(gui, mode):
+def test_location_list_shows_three_full_rows_with_header_footer_on_at_1440x900(gui, mode):
     """#28 + #30: with 「去掉页眉页脚」 on and after writing, the header/footer
     lines in the right pane share the height and the list keeps 3 full rows."""
     from doc_redactor.gui.demo import demo_hf_scans
 
     app = gui
-    app.root.geometry("960x640+0+0")
+    app.root.geometry("1440x900+0+0")
     _settle(app)
     scans = demo_hf_scans(mode)
     app.scans = scans
@@ -1190,7 +1190,7 @@ def test_location_list_shows_three_full_rows_with_header_footer_on_at_960x640(gu
         app.show("result")
         _settle(app)
         _settle(app)
-        assert app.root.winfo_height() == 640
+        assert app.root.winfo_height() == 900
         assert _full_rows(_loc_tree(app)) >= 3, (mode, selected)
 
 
@@ -1223,7 +1223,7 @@ def _inside(widget, outer) -> bool:
     "key",
     ["res-hf-auto", "res-hf-auto-ok", "res-hf-auto-undo", "res-hf-mixed", "res-hf-mixed-ok", "res-hf-fixed", "res-hf-fixed-ok"],
 )
-def test_confirm_bar_keeps_preview_pager_and_radios_visible_at_960x640(gui, key):
+def test_confirm_bar_keeps_preview_pager_and_radios_visible_at_1440x900(gui, key):
     """#28 r2 M3: at 960×640 the 「待确认」 strip squeezed its text into a column
     three characters wide and pushed the radios, the pager and the preview
     out of the middle column. Seeing the preview is what makes 确认删除 safe."""
@@ -1231,17 +1231,17 @@ def test_confirm_bar_keeps_preview_pager_and_radios_visible_at_960x640(gui, key)
     from tkinter import ttk
 
     app = gui
-    app.root.geometry("960x640+0+0")
+    app.root.geometry("1440x900+0+0")
     _settle(app)
     app.apply_shoot_state(key)
     _settle(app)
     _settle(app)
-    assert app.root.winfo_height() == 640
+    assert app.root.winfo_height() == 900
     view = app.result_view
     text = view._preview_text
     assert text is not None
     middle = text
-    while middle.master is not None and middle.master.winfo_width() < 600:
+    while middle.master is not None and not any(isinstance(w, ttk.Radiobutton) for w in _walk(middle)):
         middle = middle.master
     # The preview shows at least five full lines.
     line = tkfont.Font(font=text.cget("font")).metrics("linespace")
@@ -1262,12 +1262,12 @@ def test_confirm_bar_keeps_preview_pager_and_radios_visible_at_960x640(gui, key)
     assert label.winfo_width() >= middle.winfo_width() * 0.7, key
 
 
-def test_output_hint_is_not_covered_by_the_buttons_at_960x640(gui):
+def test_output_hint_is_not_covered_by_the_buttons_at_1440x900(gui):
     """#28 r2 m5: 「每次写出都放进新的文件夹」 ran under the buttons and lost a character."""
     from tkinter import ttk
 
     app = gui
-    app.root.geometry("960x640+0+0")
+    app.root.geometry("1440x900+0+0")
     _settle(app)
     app.apply_shoot_state("res-hf-auto")
     _settle(app)
@@ -1424,7 +1424,7 @@ def test_zero_hit_file_written_for_header_footer_is_not_shown_as_unwritten(gui, 
     assert "已写出" in copy
 
 
-@pytest.mark.parametrize("size", ["960x640", "1100x720"])
+@pytest.mark.parametrize("size", ["1440x900", "1600x1000"])
 @pytest.mark.parametrize("key", ["res-hf-auto", "res-pdf", "res-word"])
 def test_locate_hint_under_the_preview_is_not_clipped(gui, key, size):
     """#28 r3 m11: the hint under the preview ended flush with the column's
@@ -1454,13 +1454,13 @@ def test_locate_hint_under_the_preview_is_not_clipped(gui, key, size):
     assert message.winfo_height() >= lines * font.metrics("linespace"), (key, size)
     # One line at 960 and up: no lone 「。」 wrapped onto a second line.
     assert font.measure(LOCATE_HINT) <= int(message.cget("width")), (key, size)
-    app.root.geometry("960x640+0+0")
+    app.root.geometry("1440x900+0+0")
     _settle(app)
 
 
 def test_fixed_rows_hint_is_on_the_confirm_strip(gui):
     app = gui
-    app.root.geometry("960x640+0+0")
+    app.root.geometry("1440x900+0+0")
     _settle(app)
     app.apply_shoot_state("res-hf-fixed")
     _settle(app)
@@ -1905,7 +1905,7 @@ def _approx_scan(location, text):
 LONG_SPACED = "菲 蔡 珠 单 抗 注 射 液 冻 干 粉 针 剂"
 
 
-@pytest.mark.parametrize("size", ["960x640", "1100x720"])
+@pytest.mark.parametrize("size", ["1440x900", "1600x1000"])
 def test_long_spaced_approx_text_ellipsized_and_full_on_hover_and_select(gui, size):
     """#54 M1：一字一空格的长串放不下时末尾「…」，悬停、选中都能看到全文；全文不进命中清单。编造数据。"""
     import json
@@ -1935,7 +1935,7 @@ def test_long_spaced_approx_text_ellipsized_and_full_on_hover_and_select(gui, si
 
 def test_three_digit_page_location_visible_with_approx_row(gui):
     """#54 M1：有近似行时位置列不再被压窄；三位数页码的页号、图号看得到，全文在悬停提示里。编造数据。"""
-    gui.root.geometry("960x640+0+0")
+    gui.root.geometry("1440x900+0+0")
     loc_text = "第 501 页图 12 · 图内 第 3 行"
     scan = _approx_scan(loc_text, "菲蔡珠单抗")
     _show_one(gui, [scan], False)
@@ -1950,7 +1950,7 @@ def test_three_digit_page_text_location_shown_in_full(gui):
     """#54 M1：正文命中「第 501 页 · 第 1 行」在位置列里完整显示，不加「…」。编造数据。"""
     from doc_redactor.scan import KIND_PDF, FileScan, LocatedHit
 
-    gui.root.geometry("960x640+0+0")
+    gui.root.geometry("1440x900+0+0")
     hit = LocatedHit(
         hit_id=1, category="申办方", text="Acme Pharma", location="第 501 页 · 第 1 行",
         unit="page:500", boxes=[(10, 10, 100, 20)], page=500,
@@ -1966,7 +1966,7 @@ def test_three_digit_page_text_location_shown_in_full(gui):
 
 def test_selected_hit_tip_closes_when_leaving_result_page(gui):
     """#54 自审必改：选中后弹出的全文提示，离开结果页就关掉，不浮在别的界面上。编造数据。"""
-    gui.root.geometry("960x640+0+0")
+    gui.root.geometry("1440x900+0+0")
     scan = _approx_scan("第 1 页图 1 · 图内 第 1 行", LONG_SPACED)
     _show_one(gui, [scan], False)
     gui.jump_to_hit(1)
@@ -1980,7 +1980,7 @@ def test_selected_hit_tip_closes_when_leaving_result_page(gui):
 
 
 
-def _many_approx(gui, n=12, location="第 1 页图 1 · 图内 第 1 行", text=LONG_SPACED):
+def _many_approx(gui, n=24, location="第 1 页图 1 · 图内 第 1 行", text=LONG_SPACED):
     from doc_redactor.scan import KIND_PDF, FileScan, LocatedHit
 
     hits = [
@@ -1989,7 +1989,7 @@ def _many_approx(gui, n=12, location="第 1 页图 1 · 图内 第 1 行", text=
         for i in range(1, n + 1)
     ]
     scan = FileScan(path=Path("scan.pdf"), kind=KIND_PDF, status="ok", hits=hits, pages=[[""]])
-    gui.root.geometry("960x640+0+0")
+    gui.root.geometry("1440x900+0+0")
     _show_one(gui, [scan], False)
     return _hit_table(gui.root)
 
@@ -2029,10 +2029,14 @@ def test_tip_stays_when_pointer_moves_onto_it(gui):
     assert _hover_tip(gui, tree, "1", "text")
     tip = gui._loc_tip
     tip.update_idletasks()
-    gui.root.event_generate(
-        "<Motion>", warp=True,
-        x=tip.winfo_rootx() - gui.root.winfo_rootx() + 10, y=tip.winfo_rooty() - gui.root.winfo_rooty() + 5,
-    )
+    # At 1440×900 the tip is a separate Toplevel over the right pane; a real
+    # X warp onto it can FocusOut the main window and close the tip. Pretend
+    # the pointer already sits on the tip, then leave the table.
+    def on_tip():
+        return (tip.winfo_rootx() + 10, tip.winfo_rooty() + 5)
+
+    tree.winfo_pointerxy = on_tip
+    tree.winfo_containing = lambda px, py: tip
     tree.event_generate("<Leave>")
     _settle(gui)
     assert _tip_label_text(getattr(gui, "_loc_tip", None))

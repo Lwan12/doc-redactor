@@ -333,6 +333,25 @@ class MainView:
         measure = tkfont.Font(font=hint.cget("font")).measure
         hint.configure(text="\n".join(wrap_lines(hf_text.BOX_HINT, 260, measure)))
         hint.pack(anchor="w", padx=(20, 0))
+        water_var = tk.BooleanVar(value=self.app.add_watermark)
+        ttk.Checkbutton(
+            body,
+            text="添加「已脱敏」水印",
+            variable=water_var,
+            state=state,
+            command=lambda v=water_var: self.app.set_add_watermark(v.get()),
+        ).pack(anchor="w", pady=(8, 0))
+        water_hint = tk.Label(body, bg=BG_SURFACE, fg=INK2, font=fonts["small"], justify="left", anchor="w")
+        water_hint.configure(
+            text="\n".join(
+                wrap_lines(
+                    "默认关闭。打开后，只给实际写出的 PDF 和图片加上斜向半透明的「已脱敏」。Word 和表格本版不加。没有命中、也没有手动补框的文件不会单独写出，也不会平白加水印。",
+                    260,
+                    measure,
+                )
+            )
+        )
+        water_hint.pack(anchor="w", padx=(20, 0))
         tk.Frame(body, bg=LINE2, height=1).pack(fill="x", pady=(8, 0))
         n = len(self.app.ruleset.enabled_rules())
         tk.Label(

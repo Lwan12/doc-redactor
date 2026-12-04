@@ -24,17 +24,23 @@ _PAD = 4
 _SMALL_LOGO_MAX_SIDE = 800
 
 
-def redact_image_file(src: Path, dest: Path, engine: RedactionEngine) -> dict[str, int]:
+def redact_image_file(
+    src: Path, dest: Path, engine: RedactionEngine, *, add_watermark: bool = False
+) -> dict[str, int]:
     _refuse_same_path(src, dest)
     with Image.open(src) as opened:
         opened.load()
-        redacted, counts = redact_image(opened, engine)
+        redacted, counts = redact_image(opened, engine, add_watermark=add_watermark)
+    if not counts:
+        return counts
     dest.parent.mkdir(parents=True, exist_ok=True)
     _save_image(redacted, dest)
     return counts
 
 
-def analyze_image_entities(image: Image.Image, engine: RedactionEngine) -> list[dict]:
+def analyze_image_entities(
+    image: Image.Image, engine: RedactionEngine, *, visual: bool = True
+) -> list[dict]:
     """Return unique entities with OCR snippet and bounding boxes.
 
     Each item: category, text, start, end, boxes (list of left, top, width, height).
@@ -42,15 +48,65 @@ def analyze_image_entities(image: Image.Image, engine: RedactionEngine) -> list[
     require_tesseract()
     prepared = _to_rgb(image)
     entities, ocr_text = _ocr_entities(prepared, engine)
-    if entities or ocr_text.strip() or max(prepared.size) > _SMALL_LOGO_MAX_SIDE:
-        return entities
-    scaled = prepared.resize(
-        (prepared.width * 2, prepared.height * 2),
-        Image.Resampling.LANCZOS,
-    )
-    entities, _ = _ocr_entities(scaled, engine, config="--psm 6")
+    if not (entities or ocr_text.strip() or max(prepared.size) > _SMALL_LOGO_MAX_SIDE):
+        scaled = prepared.resize(
+            (prepared.width * 2, prepared.height * 2),
+            Image.Resampling.LANCZOS,
+        )
+        entities, _ = _ocr_entities(scaled, engine, config="--psm 6")
+        for item in entities:
+            item["boxes"] = [_halve_box(box) for box in item["boxes"]]
+    entities = _filter_id_entities(entities)
+    if visual:
+        entities.extend(visual_entities(prepared, engine))
+    return entities
+
+
+def _filter_id_entities(entities: list[dict]) -> list[dict]:
+    from doc_redactor.idcard import ID15_NAME, ID18_NAME, is_id15, is_valid_id18, valid_id18_spans
+
+    text = ""
+    # Reconstructing full OCR text is unnecessary: validate each entity's own text.
+    kept = []
     for item in entities:
-        item["boxes"] = [_halve_box(box) for box in item["boxes"]]
+        category = item.get("category")
+        snippet = item.get("text") or ""
+        if category == ID18_NAME:
+            if is_valid_id18(snippet):
+                kept.append(item)
+            continue
+        if category == ID15_NAME:
+            if is_id15(snippet):
+                kept.append(item)
+            continue
+        kept.append(item)
+    return kept
+
+
+def visual_entities(image: Image.Image, engine: RedactionEngine, *, page: int = 1) -> list[dict]:
+    from doc_redactor.detectors import PHOTO_NAME, QR_NAME, detect_visual_boxes, photo_location_text, qr_location_text
+
+    detectors = getattr(engine, "detectors", set()) or set()
+    found = detect_visual_boxes(image, find_qr=QR_NAME in detectors, find_photo=PHOTO_NAME in detectors)
+    entities = []
+    qr_i = 0
+    photo_i = 0
+    for item in found:
+        if item.category == QR_NAME:
+            qr_i += 1
+            label = qr_location_text(page, qr_i)
+        else:
+            photo_i += 1
+            label = photo_location_text(page, photo_i)
+        entities.append(
+            {
+                "category": item.category,
+                "text": label,
+                "start": 0,
+                "end": 0,
+                "boxes": [item.box],
+            }
+        )
     return entities
 
 
@@ -144,27 +200,32 @@ def _ocr_crop(image: Image.Image, box: tuple[int, int, int, int]) -> str:
     return (pytesseract.image_to_string(region, lang=_OCR_LANG) or "").strip()
 
 
-def redact_image(image: Image.Image, engine: RedactionEngine) -> tuple[Image.Image, dict[str, int]]:
+def redact_image(
+    image: Image.Image, engine: RedactionEngine, *, add_watermark: bool = False
+) -> tuple[Image.Image, dict[str, int]]:
     require_tesseract()
     prepared = _to_rgb(image)
-    redactor = _build_redactor(engine)
-    redacted, boxes = redactor.redact_and_return_bbox(
-        prepared,
-        fill=(0, 0, 0),
-        ocr_kwargs={"lang": _OCR_LANG},
-        language="en",
-    )
-    if not boxes and max(prepared.size) <= _SMALL_LOGO_MAX_SIDE:
-        entities = analyze_image_entities(prepared, engine)
-        if entities:
-            rects = [box for entity in entities for box in entity["boxes"]]
-            redacted = paint_image_boxes(prepared, rects)
-            counts: dict[str, int] = {}
-            for entity in entities:
-                counts[entity["category"]] = counts.get(entity["category"], 0) + 1
-            return redacted, counts
-    _paint_padding(redacted, boxes, _PAD)
-    return redacted, _counts_from_boxes(boxes)
+    # Same analysis + ID checksum filter as the GUI scan path, then paint
+    # from the untouched image so dropped entities are never blacked out.
+    entities = analyze_image_entities(prepared, engine, visual=False)
+    counts: dict[str, int] = {}
+    if entities:
+        rects = [box for entity in entities for box in entity["boxes"]]
+        redacted = paint_image_boxes(prepared, rects)
+        for entity in entities:
+            counts[entity["category"]] = counts.get(entity["category"], 0) + 1
+    else:
+        redacted = prepared.copy()
+    visual = visual_entities(prepared, engine)
+    if visual:
+        redacted = paint_image_boxes(redacted, [box for entity in visual for box in entity["boxes"]])
+        for entity in visual:
+            counts[entity["category"]] = counts.get(entity["category"], 0) + 1
+    if add_watermark and counts:
+        from doc_redactor.watermark import apply_image_watermark
+
+        redacted = apply_image_watermark(redacted)
+    return redacted, counts
 
 
 def redact_image_bytes(data: bytes, suffix: str, engine: RedactionEngine) -> tuple[bytes, dict[str, int]]:

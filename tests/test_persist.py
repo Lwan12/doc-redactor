@@ -44,6 +44,7 @@ from doc_redactor.ruleset import (
     common_library,
     default_library_checked,
     default_rules,
+    library_main_items,
 )
 from helpers import SECRETS
 
@@ -75,8 +76,9 @@ def test_first_launch_writes_defaults_and_sets_banner(tmp_path: Path, monkeypatc
     assert payload["version"] == 1
     names = [rule["name"] for rule in payload["rules"]]
     assert names == [rule.name for rule in default_rules()]
-    assert len(names) == 5
-    assert len(common_library()) - 1 == 7  # 7 mains; sub-item is extra
+    assert len(names) == 8
+    assert len(library_main_items()) == 10
+    assert sum(1 for item in common_library() if item.is_subitem) == 2
     terms = []
     for rule in payload["rules"]:
         terms.extend(rule.get("terms") or [])
@@ -175,7 +177,7 @@ def test_restore_defaults_counts_and_ten_minute_undo_saves(tmp_path: Path, monke
     rules = RuleSet(default_rules(), clock=clock)
     n, x = changed_from_defaults(rules.rules)
     assert n == 0
-    assert x == len(default_rules()) == 5
+    assert x == len(default_rules()) == 8
     assert x != 7
     rules.add(Rule(name="内部编号", kind=KIND_PATTERN, pattern=r"ZX-\d+", examples=["ZX-001"]))
     rules.rules[0].enabled = False
@@ -183,8 +185,8 @@ def test_restore_defaults_counts_and_ten_minute_undo_saves(tmp_path: Path, monke
     sponsor.terms = ["Acme Pharma", "Northwind Labs"]
     n, x = changed_from_defaults(rules.rules)
     assert n == 3
-    assert x == 5
-    assert "3" in reset_body(n, x) and "5" in reset_body(n, x)
+    assert x == 8
+    assert "3" in reset_body(n, x) and "8" in reset_body(n, x)
     save_session(rules.rules, default_library_checked(), str(tmp_path / "out"), path=path)
 
     rules.restore_defaults(label=MSG_RESET_DONE)
