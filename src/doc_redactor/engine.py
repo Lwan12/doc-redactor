@@ -397,9 +397,12 @@ class RedactionEngine:
             )
             for item in chosen
         ]
-        from doc_redactor.idcard import filter_id_hits
+        from doc_redactor.idcard import ID18_NAME, filter_id_hits, merge_missing_id18
 
-        return filter_id_hits(hits, text)
+        hits = filter_id_hits(hits, text)
+        if ID18_NAME in self.category_order or ID18_NAME in self.replacements:
+            hits = merge_missing_id18(hits, text)
+        return hits
 
 
 def counts_from_categories(categories: list[str]) -> dict[str, int]:

@@ -47,19 +47,252 @@ def analyze_image_entities(
     """
     require_tesseract()
     prepared = _to_rgb(image)
-    entities, ocr_text = _ocr_entities(prepared, engine)
+    entities, ocr_text, ocr_dict = _ocr_entities(prepared, engine)
+    scale = 1.0
     if not (entities or ocr_text.strip() or max(prepared.size) > _SMALL_LOGO_MAX_SIDE):
         scaled = prepared.resize(
             (prepared.width * 2, prepared.height * 2),
             Image.Resampling.LANCZOS,
         )
-        entities, _ = _ocr_entities(scaled, engine, config="--psm 6")
+        entities, ocr_text, ocr_dict = _ocr_entities(scaled, engine, config="--psm 6")
+        scale = 0.5
         for item in entities:
             item["boxes"] = [_halve_box(box) for box in item["boxes"]]
     entities = _filter_id_entities(entities)
+    from doc_redactor.idcard import ID18_NAME
+
+    if _id18_enabled(engine):
+        # Always merge checksum-valid 18-digit windows from the same OCR
+        # string. A bounded regex hit must not hide a second number on the page.
+        entities.extend(_id18_from_ocr_dict(ocr_text, ocr_dict, entities, prepared.size, scale=scale))
+        if not any(item.get("category") == ID18_NAME for item in entities):
+            entities.extend(_id18_image_entities(prepared, entities))
     if visual:
         entities.extend(visual_entities(prepared, engine))
     return entities
+
+
+
+def _id18_enabled(engine: RedactionEngine) -> bool:
+    from doc_redactor.idcard import ID18_NAME
+
+    return ID18_NAME in getattr(engine, "category_order", []) or ID18_NAME in getattr(engine, "replacements", {})
+
+
+def _boxes_overlap(a, b, overlap: float = 0.3) -> bool:
+    ax0, ay0, aw, ah = a
+    bx0, by0, bw, bh = b
+    inter = max(0, min(ax0 + aw, bx0 + bw) - max(ax0, bx0)) * max(0, min(ay0 + ah, by0 + bh) - max(ay0, by0))
+    if inter <= 0:
+        return False
+    return inter / min(aw * ah, bw * bh) >= overlap
+
+
+
+def _id18_from_ocr_dict(
+    ocr_text: str,
+    ocr_dict: dict | None,
+    existing: list[dict],
+    size: tuple[int, int],
+    *,
+    scale: float = 1.0,
+) -> list[dict]:
+    """Turn every checksum-valid 18-digit span in OCR text into a paint box."""
+    from doc_redactor.geometry import clip_box
+    from doc_redactor.idcard import ID18_NAME, valid_id18_spans
+
+    if not ocr_text or not ocr_dict:
+        return []
+    spans = valid_id18_spans(ocr_text)
+    if not spans:
+        return []
+    words = ocr_dict.get("text") or []
+    intervals: list[tuple[int, int, tuple[int, int, int, int] | None]] = []
+    pos = 0
+    for index, word in enumerate(words):
+        if index:
+            pos += 1  # same space join as TesseractOCR.get_text_from_ocr_dict
+        start = pos
+        token = word or ""
+        pos += len(token)
+        try:
+            box_w, box_h = int(ocr_dict["width"][index]), int(ocr_dict["height"][index])
+            box = (int(ocr_dict["left"][index]), int(ocr_dict["top"][index]), box_w, box_h)
+        except (KeyError, IndexError, TypeError, ValueError):
+            box = None
+        else:
+            if box_w <= 0 or box_h <= 0:
+                box = None
+        intervals.append((start, pos, box))
+    already = [box for item in existing if item.get("category") == ID18_NAME for box in item.get("boxes") or []]
+    width, height = size
+    added = []
+    pad = 6
+    for start, end in spans:
+        group = [box for s, e, box in intervals if box and e > start and s < end]
+        if not group:
+            continue
+        x0 = min(box[0] for box in group)
+        y0 = min(box[1] for box in group)
+        x1 = max(box[0] + box[2] for box in group)
+        y1 = max(box[1] + box[3] for box in group)
+        box = clip_box((x0 - pad, y0 - pad, x1 - x0 + 2 * pad, y1 - y0 + 2 * pad), width if scale == 1 else int(width / scale), height if scale == 1 else int(height / scale))
+        if box and scale != 1:
+            box = clip_box(
+                (int(box[0] * scale), int(box[1] * scale), int(box[2] * scale), int(box[3] * scale)),
+                width,
+                height,
+            )
+        if not box or any(_boxes_overlap(box, other) for other in already):
+            continue
+        already.append(box)
+        added.append(
+            {
+                "category": ID18_NAME,
+                "text": ocr_text[start:end],
+                "start": start,
+                "end": end,
+                "boxes": [box],
+            }
+        )
+    return added
+
+
+def _id18_image_entities(image: Image.Image, existing: list[dict]) -> list[dict]:
+    """Extra pass for faint, struck-through, or embedded 18-digit numbers."""
+    from doc_redactor.idcard import ID18_NAME
+
+    already = [box for item in existing if item.get("category") == ID18_NAME for box in item.get("boxes") or []]
+    added = []
+    for box, snippet in detect_id18_boxes(image):
+        if any(_boxes_overlap(box, other) for other in already):
+            continue
+        already.append(box)
+        added.append(
+            {
+                "category": ID18_NAME,
+                "text": snippet,
+                "start": 0,
+                "end": 0,
+                "boxes": [box],
+            }
+        )
+    return added
+
+
+def detect_id18_boxes(image: Image.Image) -> list[tuple[tuple[int, int, int, int], str]]:
+    """Locate checksum-valid 18-digit numbers on a raster, including rotated pages."""
+    import pytesseract
+
+    from doc_redactor.detectors import map_box_from_rotated
+    from doc_redactor.geometry import clip_box
+    from doc_redactor.idcard import is_plausible_id18
+
+    prepared = _to_rgb(image)
+    orig_w, orig_h = prepared.size
+    found: list[tuple[tuple[int, int, int, int], str]] = []
+    # A corner QR or icon is too small to hold a readable 18-digit line.
+    if min(orig_w, orig_h) < 400:
+        return []
+
+    def variants(src: Image.Image) -> list[Image.Image]:
+        import cv2
+        import numpy as np
+        from PIL import ImageEnhance
+
+        out = [src]
+        gray = np.asarray(src.convert("L"))
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+        out.append(Image.fromarray(clahe).convert("RGB"))
+        out.append(ImageEnhance.Contrast(src).enhance(2.0))
+        binary = cv2.adaptiveThreshold(clahe, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 15)
+        # Drop long horizontal strokes that often strike through handwritten numbers.
+        inv = 255 - binary
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(20, src.width // 40), 1))
+        strokes = cv2.morphologyEx(inv, cv2.MORPH_OPEN, kernel)
+        cleaned = cv2.bitwise_or(binary, strokes)
+        out.append(Image.fromarray(cleaned).convert("RGB"))
+        if min(src.size) < 1400:
+            scale = 1600 / min(src.size)
+            out.append(src.resize((int(src.width * scale), int(src.height * scale)), Image.Resampling.LANCZOS))
+        return out
+
+    def boxes_from(src: Image.Image, base: Image.Image, config: str) -> list[tuple[tuple[int, int, int, int], str]]:
+        data = pytesseract.image_to_data(src, lang=_OCR_LANG, config=config, output_type=pytesseract.Output.DICT)
+        texts = data.get("text") or []
+        n = len(texts)
+        items = []
+        for i in range(n):
+            raw = texts[i] or ""
+            digits = "".join(ch for ch in raw if ch.isdigit() or ch in "Xx")
+            if not digits:
+                continue
+            w, h = int(data["width"][i]), int(data["height"][i])
+            if w <= 0 or h <= 0:
+                continue
+            items.append(((int(data["left"][i]), int(data["top"][i]), w, h), digits))
+        if not items:
+            return []
+        compact = "".join(text for _box, text in items)
+        # Map each compact character back to its word box.
+        char_boxes = []
+        for box, text in items:
+            for _ch in text:
+                char_boxes.append(box)
+        hits = []
+        index = 0
+        sx = base.width / src.width
+        sy = base.height / src.height
+        while index + 18 <= len(compact):
+            window = compact[index : index + 18]
+            if is_plausible_id18(window):
+                group = char_boxes[index : index + 18]
+                x0 = min(b[0] for b in group)
+                y0 = min(b[1] for b in group)
+                x1 = max(b[0] + b[2] for b in group)
+                y1 = max(b[1] + b[3] for b in group)
+                pad = 3
+                box = clip_box((x0 - pad, y0 - pad, x1 - x0 + 2 * pad, y1 - y0 + 2 * pad), src.width, src.height)
+                if box and (sx != 1 or sy != 1):
+                    box = clip_box(
+                        (int(box[0] * sx), int(box[1] * sy), int(box[2] * sx), int(box[3] * sy)),
+                        base.width,
+                        base.height,
+                    )
+                if box:
+                    hits.append((box, window))
+                index += 18
+            else:
+                index += 1
+        return hits
+
+    digits = "--psm 6 -c tessedit_char_whitelist=0123456789Xx"
+    # Cheap cascade: upright original and CLAHE first, then contrast / strike
+    # removal, then the other three orientations. Stop at the first hit so a
+    # page with no ID number does not run every variant.
+    for angle in (0, 90, 180, 270):
+        work = prepared if angle == 0 else prepared.rotate(angle, expand=True)
+        vars_ = variants(work)
+        order = range(len(vars_))
+        if angle != 0:
+            # Rotated pages: CLAHE (index 1) is the usual win; skip upscale unless needed.
+            order = [i for i in (1, 0, 2, 3) if i < len(vars_)]
+        for v_index in order:
+            for box, snippet in boxes_from(vars_[v_index], work, digits):
+                mapped = box if angle == 0 else map_box_from_rotated(box, angle, orig_w, orig_h)
+                if mapped:
+                    found.append((mapped, snippet))
+            if found:
+                break
+        if found:
+            break
+    # Dedupe by box overlap.
+    kept: list[tuple[tuple[int, int, int, int], str]] = []
+    for box, snippet in found:
+        if any(_boxes_overlap(box, other[0]) for other in kept):
+            continue
+        kept.append((box, snippet))
+    return kept
 
 
 def _filter_id_entities(entities: list[dict]) -> list[dict]:
@@ -110,6 +343,54 @@ def visual_entities(image: Image.Image, engine: RedactionEngine, *, page: int = 
     return entities
 
 
+def _box_black_ratio(image: Image.Image, box: tuple[int, int, int, int]) -> float:
+    """Fraction of near-black pixels in a box (already-redacted regions score high)."""
+    import numpy as np
+
+    left, top, width, height = box
+    if width <= 0 or height <= 0:
+        return 0.0
+    crop = image.crop((left, top, left + width, top + height)).convert("L")
+    arr = np.asarray(crop)
+    if arr.size == 0:
+        return 0.0
+    return float((arr < 40).mean())
+
+
+def page_pixmap_id_entities(
+    image: Image.Image,
+    engine: RedactionEngine,
+    *,
+    skip_black: float | None = 0.85,
+) -> list[dict]:
+    """ID-number boxes on a page pixmap (catches xref OCR misses).
+
+    When skip_black is set, boxes that are already mostly painted are dropped so
+    a prior image-replacement pass is not double-counted.
+    """
+    from doc_redactor.idcard import ID15_NAME, ID18_NAME
+
+    if not _id18_enabled(engine):
+        return []
+    prepared = _to_rgb(image)
+    found = analyze_image_entities(prepared, engine, visual=False)
+    kept: list[dict] = []
+    for entity in found:
+        if entity.get("category") not in (ID18_NAME, ID15_NAME):
+            continue
+        boxes = []
+        for box in entity.get("boxes") or []:
+            if skip_black is not None and _box_black_ratio(prepared, box) >= skip_black:
+                continue
+            boxes.append(box)
+        if not boxes:
+            continue
+        item = dict(entity)
+        item["boxes"] = boxes
+        kept.append(item)
+    return kept
+
+
 def _ocr_entities(
     image: Image.Image,
     engine: RedactionEngine,
@@ -137,13 +418,14 @@ def _ocr_entities(
         else:
             item["boxes"].append(rect)
     ocr_text = getattr(analyzer, "last_ocr_text", "") or ""
+    ocr_dict = getattr(analyzer, "last_ocr_dict", None)
     for item in grouped.values():
         # What OCR read for this hit. Kept in memory for the screen only: the
         # hit list and reports carry category counts, never this text.
         read = ocr_text[item["start"] : item["end"]].strip()
         item["text"] = read or _ocr_crop(image, item["boxes"][0]) or item["category"]
         item["approx"] = engine.is_approximate_ocr_match(read) if read else False
-    return list(grouped.values()), ocr_text
+    return list(grouped.values()), ocr_text, ocr_dict
 
 
 def _halve_box(box: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
@@ -186,6 +468,7 @@ def _build_image_analyzer(engine: RedactionEngine):
     def remember(ocr_result, *args, **kwargs):
         text = joined(ocr_result, *args, **kwargs)
         analyzer.last_ocr_text = text
+        analyzer.last_ocr_dict = ocr_result
         return text
 
     analyzer.ocr.get_text_from_ocr_dict = remember

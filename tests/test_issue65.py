@@ -532,6 +532,7 @@ def test_redact_image_skips_invalid_id18_checksum(monkeypatch):
                 }
             ],
             ID18_BAD,
+            None,
         )
 
     monkeypatch.setattr("doc_redactor.image_redactor._ocr_entities", fake_ocr)

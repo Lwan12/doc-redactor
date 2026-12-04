@@ -9,6 +9,9 @@ the other; the GUI must not apply DPI itself.
 from __future__ import annotations
 
 PREVIEW_DPI = 144.0
+# Visual detectors use a higher render so small or slightly blurred
+# page-corner QR codes still have enough pixels. Preview stays at 144.
+DETECT_DPI = 288.0
 
 
 def preview_matrix(dpi: float = PREVIEW_DPI):
