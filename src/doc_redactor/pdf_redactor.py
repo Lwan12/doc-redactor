@@ -1354,32 +1354,76 @@ def _rects_covering(entries, start: int, end: int) -> list:
 
 def _analyze_pdf_image(image, engine):
     try:
-        return analyze_image_entities(image, engine, visual=False)
+        entities = analyze_image_entities(image, engine, visual=False)
     except TypeError:
-        return analyze_image_entities(image, engine)
+        entities = analyze_image_entities(image, engine)
+    # Native-pixel QR pass: a 30-pt page-corner code can be a small xref that
+    # the page render at even 288 DPI still under-samples.
+    from doc_redactor.detectors import QR_NAME, detect_qr_boxes, qr_location_text
+
+    detectors = getattr(engine, "detectors", set()) or set()
+    # Full-page scans are handled by _redact_page_visuals at DETECT_DPI.
+    # Native QR here is for small embedded codes (page-corner 30-pt images).
+    if QR_NAME in detectors and min(image.size) <= 800:
+        already = [box for item in entities if item.get("category") == QR_NAME for box in item.get("boxes") or []]
+        index = len(already)
+        for box in detect_qr_boxes(image):
+            if any(_boxes_close(box, other) for other in already):
+                continue
+            index += 1
+            already.append(box)
+            entities.append(
+                {
+                    "category": QR_NAME,
+                    "text": qr_location_text(1, index),
+                    "start": 0,
+                    "end": 0,
+                    "boxes": [box],
+                }
+            )
+    return entities
+
+
+def _boxes_close(a, b, overlap: float = 0.3) -> bool:
+    ax0, ay0, aw, ah = a
+    bx0, by0, bw, bh = b
+    inter = max(0, min(ax0 + aw, bx0 + bw) - max(ax0, bx0)) * max(0, min(ay0 + ah, by0 + bh) - max(ay0, by0))
+    if inter <= 0:
+        return False
+    return inter / min(max(aw * ah, 1), max(bw * bh, 1)) >= overlap
 
 
 def _redact_page_visuals(document, engine: RedactionEngine) -> dict[str, int]:
-    """Paint QR / ID-photo boxes found on upright page pixmaps."""
+    """Paint QR / ID-photo / page-OCR ID boxes found on upright page pixmaps."""
     from PIL import Image as _Image
 
     from doc_redactor.detectors import PHOTO_NAME, QR_NAME
-    from doc_redactor.geometry import PREVIEW_DPI, pixmap_box_to_pdf_rect, render_page_pixmap
-    from doc_redactor.image_redactor import visual_entities
+    from doc_redactor.geometry import DETECT_DPI, pixmap_box_to_pdf_rect, render_page_pixmap
+    from doc_redactor.idcard import ID18_NAME
+    from doc_redactor.image_redactor import page_pixmap_id_entities, visual_entities
 
     detectors = getattr(engine, "detectors", set()) or set()
-    if QR_NAME not in detectors and PHOTO_NAME not in detectors:
+    want_visual = QR_NAME in detectors or PHOTO_NAME in detectors
+    want_id = engine.category_enabled(ID18_NAME)
+    if not want_visual and not want_id:
         return {}
     counts: dict[str, int] = {}
     for page in document:
-        pix = render_page_pixmap(page, PREVIEW_DPI)
+        needs_id_ocr = want_id and bool(page.get_image_info())
+        if not want_visual and not needs_id_ocr:
+            continue
+        pix = render_page_pixmap(page, DETECT_DPI)
         image = _Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-        entities = visual_entities(image, engine, page=page.number + 1)
+        entities = visual_entities(image, engine, page=page.number + 1) if want_visual else []
+        if needs_id_ocr:
+            # Page render OCR catches ID numbers that embedded-xref OCR missed
+            # (color space / scale). Skip boxes already black from image replacement.
+            entities = list(entities) + page_pixmap_id_entities(image, engine, skip_black=0.85)
         if not entities:
             continue
         for entity in entities:
             for box in entity["boxes"]:
-                rect = pixmap_box_to_pdf_rect(page, box, PREVIEW_DPI)
+                rect = pixmap_box_to_pdf_rect(page, box, DETECT_DPI)
                 page.add_redact_annot(pymupdf.Rect(rect), fill=(0, 0, 0), cross_out=False)
             counts[entity["category"]] = counts.get(entity["category"], 0) + 1
         page.apply_redactions()

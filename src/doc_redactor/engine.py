@@ -340,6 +340,7 @@ class RedactionEngine:
         self.analyzer = analyzer
         self.replacements = dict(replacements or {})
         self.category_order = list(category_order or [])
+        self._enabled_text_categories = frozenset(self.category_order).union(self.replacements)
         self.detectors: set[str] = set()
         self._ocr: RedactionEngine | None = None
         self._ocr_rules: tuple[list[RegexRule], list[WordlistRule]] | None = None
@@ -370,6 +371,10 @@ class RedactionEngine:
     def label(self, category: str) -> str:
         return redaction_label(category, self.replacements)
 
+    def category_enabled(self, category: str) -> bool:
+        """Check active rules. Placeholder order also includes disabled rules."""
+        return category in self._enabled_text_categories or category in self.detectors
+
     def find_hits(self, text: str) -> list[Hit]:
         if not text:
             return []
@@ -397,9 +402,12 @@ class RedactionEngine:
             )
             for item in chosen
         ]
-        from doc_redactor.idcard import filter_id_hits
+        from doc_redactor.idcard import ID18_NAME, filter_id_hits, merge_missing_id18
 
-        return filter_id_hits(hits, text)
+        hits = filter_id_hits(hits, text)
+        if self.category_enabled(ID18_NAME):
+            hits = merge_missing_id18(hits, text)
+        return hits
 
 
 def counts_from_categories(categories: list[str]) -> dict[str, int]:

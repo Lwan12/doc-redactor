@@ -999,16 +999,18 @@ def _scan_pdf_images(document, engine: RedactionEngine, ids: IdGen, scan: FileSc
 
 
 def _scan_pdf_visual_pages(document, engine: RedactionEngine, ids: IdGen, scan: FileScan) -> None:
-    """Find QR codes and ID photos on each upright page pixmap."""
+    """Find QR codes, ID photos, and page-OCR ID numbers on upright page pixmaps."""
     from PIL import Image as _Image
 
     from doc_redactor.detectors import PHOTO_NAME, QR_NAME
-    from doc_redactor.geometry import PREVIEW_DPI, pixmap_box_to_pdf_rect, render_page_pixmap
-    from doc_redactor.image_redactor import visual_entities
+    from doc_redactor.geometry import DETECT_DPI, pixmap_box_to_pdf_rect, render_page_pixmap
+    from doc_redactor.idcard import ID15_NAME, ID18_NAME
+    from doc_redactor.image_redactor import page_pixmap_id_entities, visual_entities
 
     visual_pages: list[int] = []
     detectors = getattr(engine, "detectors", set()) or set()
-    want = QR_NAME in detectors or PHOTO_NAME in detectors
+    want_visual = QR_NAME in detectors or PHOTO_NAME in detectors
+    want_id = engine.category_enabled(ID18_NAME)
     for page in document:
         page_index = page.number
         text = ""
@@ -1018,16 +1020,25 @@ def _scan_pdf_visual_pages(document, engine: RedactionEngine, ids: IdGen, scan: 
         scan_like = bool(images) and len(text.strip()) < 80
         if scan_like:
             visual_pages.append(page_index)
-        if not want:
+        needs_id_ocr = want_id and bool(images or page.get_image_info())
+        if not want_visual and not needs_id_ocr:
             continue
-        pix = render_page_pixmap(page, PREVIEW_DPI)
+        pix = render_page_pixmap(page, DETECT_DPI)
         image = _Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-        entities = visual_entities(image, engine, page=page_index + 1)
+        entities = visual_entities(image, engine, page=page_index + 1) if want_visual else []
+        if needs_id_ocr:
+            # Embedded-image boxes use native pixels; page boxes use DETECT_DPI.
+            # Skip page-OCR IDs when this page already has an image ID hit.
+            have_id = any(
+                hit.page == page_index and hit.category in (ID18_NAME, ID15_NAME) for hit in scan.hits
+            )
+            if not have_id:
+                entities = list(entities) + page_pixmap_id_entities(image, engine, skip_black=None)
         if entities and page_index not in visual_pages:
             visual_pages.append(page_index)
         for entity in entities:
             boxes = list(entity["boxes"])
-            rects = [pixmap_box_to_pdf_rect(page, box, PREVIEW_DPI) for box in boxes]
+            rects = [pixmap_box_to_pdf_rect(page, box, DETECT_DPI) for box in boxes]
             scan.hits.append(
                 LocatedHit(
                     hit_id=ids.next(),
