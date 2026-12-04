@@ -1404,17 +1404,18 @@ def _redact_page_visuals(document, engine: RedactionEngine) -> dict[str, int]:
 
     detectors = getattr(engine, "detectors", set()) or set()
     want_visual = QR_NAME in detectors or PHOTO_NAME in detectors
-    want_id = ID18_NAME in detectors or ID18_NAME in getattr(engine, "category_order", []) or ID18_NAME in getattr(
-        engine, "replacements", {}
-    )
+    want_id = engine.category_enabled(ID18_NAME)
     if not want_visual and not want_id:
         return {}
     counts: dict[str, int] = {}
     for page in document:
+        needs_id_ocr = want_id and bool(page.get_image_info())
+        if not want_visual and not needs_id_ocr:
+            continue
         pix = render_page_pixmap(page, DETECT_DPI)
         image = _Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
         entities = visual_entities(image, engine, page=page.number + 1) if want_visual else []
-        if want_id:
+        if needs_id_ocr:
             # Page render OCR catches ID numbers that embedded-xref OCR missed
             # (color space / scale). Skip boxes already black from image replacement.
             entities = list(entities) + page_pixmap_id_entities(image, engine, skip_black=0.85)

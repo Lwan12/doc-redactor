@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from docx import Document
 import fitz
 import pytest
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -20,11 +21,13 @@ from doc_redactor.detectors import (
     expand_face_box,
     map_box_from_rotated,
 )
+from doc_redactor.docx_redactor import redact_docx
 from doc_redactor.engine import RedactionEngine
 from doc_redactor.geometry import clip_box
 from doc_redactor.idcard import ID18_NAME, find_id_hits, is_valid_id18, valid_id18_spans
 from doc_redactor.pdf_redactor import redact_pdf
-from doc_redactor.ruleset import RuleSet, default_rules
+from doc_redactor.ruleset import KIND_WORDLIST, Rule, RuleSet, default_rules
+from doc_redactor.scan import scan_path
 
 # Same fictional numbers as tests/test_issue65.py
 ID18 = "110101199001010015"
@@ -43,6 +46,7 @@ _LATIN_FONTS = (
 )
 _CJK_FONTS = (
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/System/Library/Fonts/STHeiti Medium.ttc",
     "C:/Windows/Fonts/msyh.ttc",
     "C:/Windows/Fonts/msyh.ttf",
     "C:/Windows/Fonts/simhei.ttf",
@@ -354,7 +358,8 @@ def test_certificate_code_label_is_not_treated_as_an_id_row():
     assert _id18_from_field_label(ocr_dict, [], (800, 400)) == []
 
 
-def test_labeled_id_row_is_painted_when_digit_ocr_is_weak(tmp_path: Path):
+@pytest.mark.parametrize("enabled", [True, False])
+def test_labeled_id_row_is_painted_when_digit_ocr_is_weak(enabled: bool):
     """Clear field label + faint fictional number: the value row must still be blacked."""
     from doc_redactor.image_redactor import redact_image
 
@@ -371,7 +376,17 @@ def test_labeled_id_row_is_painted_when_digit_ocr_is_weak(tmp_path: Path):
     # A checksum-valid but not-plausible decoy on another row must not hide
     # the labeled row (and should not be required as the only hit).
     draw.text((40, 160), ID18_IMPLAUSIBLE, fill="black", font=_latin_font(28))
-    redacted, counts = redact_image(canvas, _engine(), add_watermark=False)
+    rules = RuleSet(default_rules())
+    index = rules.find_index(ID18_NAME)
+    assert index is not None
+    rules.set_enabled(index, enabled)
+    engine = rules.to_engine()
+    engine.detectors.clear()
+    redacted, counts = redact_image(canvas, engine, add_watermark=False)
+    if not enabled:
+        assert ID18_NAME not in counts
+        assert redacted.tobytes() == canvas.tobytes()
+        return
     assert counts.get(ID18_NAME, 0) >= 1
     import numpy as np
     arr = np.asarray(redacted.convert("L"))
@@ -379,20 +394,46 @@ def test_labeled_id_row_is_painted_when_digit_ocr_is_weak(tmp_path: Path):
     assert float((band < 40).mean()) > 0.15
 
 
-def test_text_only_pdf_writes_without_tesseract(tmp_path: Path, monkeypatch):
-    """A text-layer PDF must still write if Tesseract is not installed."""
-    monkeypatch.setattr("doc_redactor.tesseract_cmd.find_tesseract", lambda: None)
-    monkeypatch.setattr("doc_redactor.image_redactor.find_tesseract", lambda: None)
-    monkeypatch.setattr("doc_redactor.pdf_redactor.tesseract_cmd.find_tesseract", lambda: None)
+def test_text_only_pdf_does_not_run_ocr(tmp_path: Path, monkeypatch):
+    """A PDF with selectable text and no raster content must not need OCR."""
+
+    def unexpected_ocr(*args, **kwargs):
+        pytest.fail("text-only PDF did not need image OCR")
+
+    monkeypatch.setattr("doc_redactor.image_redactor.page_pixmap_id_entities", unexpected_ocr)
     src = tmp_path / "text-only.pdf"
     dest = tmp_path / "text-only.redacted.pdf"
     doc = fitz.open()
     page = doc.new_page(width=400, height=300)
     page.insert_text((40, 120), f"ID {ID18}", fontsize=16)
+    doc.new_page(width=400, height=300).insert_text((40, 120), "Certificate")
     doc.save(src)
     doc.close()
-    counts = redact_pdf(src, dest, _engine(), add_watermark=False)
+    engine = _engine()
+    assert scan_path(src, engine).category_counts().get(ID18_NAME) == 1
+    counts = redact_pdf(src, dest, engine, add_watermark=False)
     assert dest.is_file()
     assert counts.get(ID18_NAME, 0) >= 1
     assert ID18 not in dest.read_bytes().decode("latin-1", errors="ignore")
 
+
+def test_disabled_id_rule_does_not_add_text_hits():
+    rules = RuleSet(default_rules())
+    index = rules.find_index(ID18_NAME)
+    assert index is not None
+    rules.set_enabled(index, False)
+    assert rules.to_engine().find_hits(f"Certificate reference {ID18}") == []
+
+
+def test_id_inside_wordlist_hit_preserves_adjacent_text(tmp_path: Path):
+    reference = f"CASE-{ID18}"
+    rules = RuleSet(default_rules())
+    rules.add(Rule(name="Case reference", kind=KIND_WORDLIST, terms=[reference], replacement="[CASE]"))
+    src = tmp_path / "reference.docx"
+    dest = tmp_path / "reference.redacted.docx"
+    doc = Document()
+    doc.add_paragraph(f"Before {reference} and after")
+    doc.save(src)
+
+    assert redact_docx(src, dest, rules.to_engine()) == {"Case reference": 1}
+    assert Document(dest).paragraphs[0].text == "Before [CASE] and after"

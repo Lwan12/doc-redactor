@@ -61,7 +61,7 @@ def analyze_image_entities(
     entities = _filter_id_entities(entities)
     from doc_redactor.idcard import ID18_NAME
 
-    if _id18_enabled(engine):
+    if engine.category_enabled(ID18_NAME):
         # Always merge checksum-valid 18-digit windows from the same OCR
         # string. A bounded regex hit must not hide a second number on the page.
         entities.extend(_id18_from_ocr_dict(ocr_text, ocr_dict, entities, prepared.size, scale=scale))
@@ -72,13 +72,6 @@ def analyze_image_entities(
     if visual:
         entities.extend(visual_entities(prepared, engine))
     return entities
-
-
-
-def _id18_enabled(engine: RedactionEngine) -> bool:
-    from doc_redactor.idcard import ID18_NAME
-
-    return ID18_NAME in getattr(engine, "category_order", []) or ID18_NAME in getattr(engine, "replacements", {})
 
 
 def _boxes_overlap(a, b, overlap: float = 0.3) -> bool:
@@ -541,7 +534,7 @@ def page_pixmap_id_entities(
     """
     from doc_redactor.idcard import ID15_NAME, ID18_NAME
 
-    if not _id18_enabled(engine):
+    if not engine.category_enabled(ID18_NAME):
         return []
     # Text-only PDFs should still write when Tesseract is not installed.
     if find_tesseract() is None:

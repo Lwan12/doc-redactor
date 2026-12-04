@@ -1010,9 +1010,7 @@ def _scan_pdf_visual_pages(document, engine: RedactionEngine, ids: IdGen, scan: 
     visual_pages: list[int] = []
     detectors = getattr(engine, "detectors", set()) or set()
     want_visual = QR_NAME in detectors or PHOTO_NAME in detectors
-    want_id = ID18_NAME in detectors or ID18_NAME in getattr(engine, "category_order", []) or ID18_NAME in getattr(
-        engine, "replacements", {}
-    )
+    want_id = engine.category_enabled(ID18_NAME)
     for page in document:
         page_index = page.number
         text = ""
@@ -1022,12 +1020,13 @@ def _scan_pdf_visual_pages(document, engine: RedactionEngine, ids: IdGen, scan: 
         scan_like = bool(images) and len(text.strip()) < 80
         if scan_like:
             visual_pages.append(page_index)
-        if not want_visual and not want_id:
+        needs_id_ocr = want_id and bool(images or page.get_image_info())
+        if not want_visual and not needs_id_ocr:
             continue
         pix = render_page_pixmap(page, DETECT_DPI)
         image = _Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
         entities = visual_entities(image, engine, page=page_index + 1) if want_visual else []
-        if want_id:
+        if needs_id_ocr:
             # Embedded-image boxes use native pixels; page boxes use DETECT_DPI.
             # Skip page-OCR IDs when this page already has an image ID hit.
             have_id = any(
@@ -1053,7 +1052,6 @@ def _scan_pdf_visual_pages(document, engine: RedactionEngine, ids: IdGen, scan: 
                 )
             )
     scan.visual_pages = tuple(visual_pages)
-
 
 
 def _ocr_entities(image, engine: RedactionEngine, page_no: int, index: int) -> list[dict]:

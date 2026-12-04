@@ -148,12 +148,14 @@ def _inside_valid_18(start: int, end: int, spans: list[tuple[int, int]]) -> bool
 
 
 def merge_missing_id18(hits: list[Hit], text: str) -> list[Hit]:
-    """Add checksum-valid 18-digit spans that the regex recognizer missed."""
+    """Add missed ID spans while keeping longer matches from other rules."""
     spans = valid_id18_spans(text)
     kept = list(hits)
     for start, end in spans:
-        if any(hit.category == ID18_NAME and hit.start < end and start < hit.end for hit in kept):
+        overlapping = [hit for hit in kept if hit.start < end and start < hit.end]
+        if any(hit.category == ID18_NAME or hit.end - hit.start >= end - start for hit in overlapping):
             continue
+        kept = [hit for hit in kept if hit not in overlapping]
         kept.append(Hit(start=start, end=end, category=ID18_NAME, text=text[start:end]))
     kept.sort(key=lambda item: item.start)
     return kept
