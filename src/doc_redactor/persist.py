@@ -55,7 +55,7 @@ MSG_OUTPUT_MISSING = (
 )
 MSG_OUTPUT_UNWRITABLE = "✕ 这个文件夹不能写入（没有权限，或磁盘已满）。请点「更改…」换一个，例如桌面。"
 
-ALLOWED_TOP = frozenset({"version", "output_dir", "library_checked", "rules", "remove_header_footer", "add_watermark"})
+ALLOWED_TOP = frozenset({"version", "output_dir", "library_checked", "known_library_items", "rules", "remove_header_footer", "add_watermark"})
 ALLOWED_RULE = frozenset(
     {
         "name",
@@ -161,25 +161,38 @@ def library_checked_names(flags: list[bool]) -> list[str]:
     return names
 
 
-def flags_from_names(names: list[str] | None) -> list[bool]:
+def known_library_names() -> list[str]:
+    return [item.name for item in common_library()]
+
+
+def flags_from_names(names: list[str] | None, known: list[str] | None = None) -> list[bool]:
     """Restore checkboxes from a saved name list.
 
     A missing v1.0.6 library name stays unchecked (the user had turned it
     off, or it was already off). A missing name added after v1.0.6 uses
     that item's default_checked, so an old settings file picks up the new
     defaults without wiping the user's earlier choices.
+
+    After this version has saved once, known_library_items records every
+    library name already presented. A name in that list but not in
+    library_checked stays off, so unchecking a new item survives restart.
+    Names added in a later release, which are absent from both lists,
+    still follow default_checked.
     """
     from doc_redactor.ruleset import NEW_LIBRARY_NAMES
 
     items = common_library()
-    if not names:
+    if not names and known is None:
         return [item.default_checked for item in items]
-    chosen = set(names)
+    chosen = set(names or [])
+    seen = set(known) if known is not None else None
     flags = []
     for item in items:
         if item.name in chosen:
             flags.append(True)
-        elif item.name in NEW_LIBRARY_NAMES:
+        elif seen is not None and item.name in seen:
+            flags.append(False)
+        elif seen is None and item.name in NEW_LIBRARY_NAMES:
             flags.append(bool(item.default_checked))
         else:
             flags.append(False)
@@ -302,6 +315,7 @@ def session_payload(
         "version": SETTINGS_VERSION,
         "output_dir": output_dir,
         "library_checked": library_checked_names(library_checked),
+        "known_library_items": known_library_names(),
         "remove_header_footer": bool(remove_hf),
         "add_watermark": bool(add_watermark),
         "rules": [rule_to_dict(rule) for rule in rules],
@@ -347,7 +361,13 @@ def parse_payload(raw: str) -> tuple[list[Rule], list[bool], str]:
     names = data.get("library_checked")
     if names is not None and not isinstance(names, list):
         raise ValueError("library_checked")
-    checked = flags_from_names([str(item) for item in names] if isinstance(names, list) else None)
+    known = data.get("known_library_items")
+    if known is not None and not isinstance(known, list):
+        raise ValueError("known_library_items")
+    checked = flags_from_names(
+        [str(item) for item in names] if isinstance(names, list) else None,
+        known=[str(item) for item in known] if isinstance(known, list) else None,
+    )
     rules = upgrade_rules(rules, checked)
     output = data.get("output_dir")
     if output is not None and not isinstance(output, str):

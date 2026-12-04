@@ -1100,6 +1100,10 @@ class App:
             self._manual_undo.pop(0)
         self._manual_redo.clear()
 
+    def _next_hit_id(self) -> int:
+        used = [hit.hit_id for scan in self.scans for hit in scan.hits]
+        return max(used, default=0) + 1
+
     def add_manual_hit(self, scan, *, page: int, boxes, rects, unit: str) -> None:
         if self.written:
             return
@@ -1108,7 +1112,7 @@ class App:
         before = list(scan.hits)
         used = [hit for hit in scan.hits if hit.category == MANUAL_NAME]
         index = len(used) + 1
-        next_id = max([hit.hit_id for hit in scan.hits], default=0) + 1
+        next_id = self._next_hit_id()
         hit = LocatedHit(
             hit_id=next_id,
             category=MANUAL_NAME,
@@ -1156,16 +1160,16 @@ class App:
         if self.written or not self._manual_undo:
             return
         scan, before, after = self._manual_undo.pop()
-        self._manual_redo.append((scan, list(scan.hits), before))
-        scan.hits[:] = before
+        self._manual_redo.append((scan, before, after))
+        scan.hits[:] = list(before)
         self.refresh()
 
     def redo_manual(self) -> None:
         if self.written or not self._manual_redo:
             return
-        scan, current, after = self._manual_redo.pop()
-        self._manual_undo.append((scan, current, after))
-        scan.hits[:] = after
+        scan, before, after = self._manual_redo.pop()
+        self._manual_undo.append((scan, before, after))
+        scan.hits[:] = list(after)
         self.refresh()
 
     def clear_manual_history(self) -> None:

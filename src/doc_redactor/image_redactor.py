@@ -205,29 +205,17 @@ def redact_image(
 ) -> tuple[Image.Image, dict[str, int]]:
     require_tesseract()
     prepared = _to_rgb(image)
-    redactor = _build_redactor(engine)
-    redacted, boxes = redactor.redact_and_return_bbox(
-        prepared,
-        fill=(0, 0, 0),
-        ocr_kwargs={"lang": _OCR_LANG},
-        language="en",
-    )
-    counts: dict[str, int]
-    if not boxes and max(prepared.size) <= _SMALL_LOGO_MAX_SIDE:
-        entities = analyze_image_entities(prepared, engine, visual=False)
-        entities = _filter_id_entities(entities)
-        if entities:
-            rects = [box for entity in entities for box in entity["boxes"]]
-            redacted = paint_image_boxes(prepared, rects)
-            counts = {}
-            for entity in entities:
-                counts[entity["category"]] = counts.get(entity["category"], 0) + 1
-        else:
-            _paint_padding(redacted, boxes, _PAD)
-            counts = _counts_from_boxes(boxes)
+    # Same analysis + ID checksum filter as the GUI scan path, then paint
+    # from the untouched image so dropped entities are never blacked out.
+    entities = analyze_image_entities(prepared, engine, visual=False)
+    counts: dict[str, int] = {}
+    if entities:
+        rects = [box for entity in entities for box in entity["boxes"]]
+        redacted = paint_image_boxes(prepared, rects)
+        for entity in entities:
+            counts[entity["category"]] = counts.get(entity["category"], 0) + 1
     else:
-        _paint_padding(redacted, boxes, _PAD)
-        counts = _counts_from_boxes(boxes)
+        redacted = prepared.copy()
     visual = visual_entities(prepared, engine)
     if visual:
         redacted = paint_image_boxes(redacted, [box for entity in visual for box in entity["boxes"]])

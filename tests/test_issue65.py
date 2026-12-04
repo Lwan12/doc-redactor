@@ -438,3 +438,155 @@ def test_library_defaults_match_full_a_decisions():
     names = [rule.name for rule in default_rules()]
     assert ID18_NAME in names and LIB_QR in names and LIB_PHOTO in names
     assert ID15_NAME not in names
+
+
+
+def _shoot_app():
+    pytest.importorskip("tkinter")
+    from doc_redactor.gui.app import App, create_root
+
+    try:
+        root, dnd = create_root()
+    except Exception as exc:
+        pytest.skip(f"no display: {exc}")
+    app = App(root, dnd, shoot=True)
+    app.refresh = lambda: None
+    return app, root
+
+
+def test_toggle_manual_hit_does_not_flip_other_file(tmp_path: Path):
+    app, root = _shoot_app()
+    try:
+        file_a = tmp_path / "a.png"
+        file_b = tmp_path / "b.png"
+        Image.new("RGB", (40, 40), "white").save(file_a)
+        Image.new("RGB", (40, 40), "white").save(file_b)
+        auto = LocatedHit(
+            hit_id=1,
+            category="项目号",
+            text="AAA-0000-000",
+            location="第 1 页",
+            unit="page:1",
+            boxes=[],
+            rects=[],
+            page=0,
+            enabled=True,
+        )
+        scan_a = FileScan(path=file_a, kind=KIND_IMAGE, status="ok", hits=[auto])
+        scan_b = FileScan(path=file_b, kind=KIND_IMAGE, status="ok", hits=[])
+        app.scans = [scan_a, scan_b]
+        app.add_manual_hit(scan_b, page=0, boxes=[(4, 4, 10, 10)], rects=[], unit="image")
+        manual = scan_b.hits[0]
+        assert manual.hit_id != auto.hit_id
+        assert manual.category == MANUAL_NAME
+        app.toggle_hit(manual.hit_id)
+        assert auto.enabled is True
+        assert manual.enabled is False
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+def test_manual_hit_redo_restores_hit_and_counts(tmp_path: Path):
+    app, root = _shoot_app()
+    try:
+        src = tmp_path / "blank.png"
+        Image.new("RGB", (80, 60), "white").save(src)
+        scan = FileScan(path=src, kind=KIND_IMAGE, status="ok", hits=[])
+        app.scans = [scan]
+        app.add_manual_hit(scan, page=0, boxes=[(8, 8, 20, 16)], rects=[], unit="image")
+        assert len(scan.hits) == 1
+        assert scan.category_counts() == {MANUAL_NAME: 1}
+        app.undo_manual()
+        assert scan.hits == []
+        assert scan.category_counts() == {}
+        app.redo_manual()
+        assert len(scan.hits) == 1
+        assert scan.hits[0].category == MANUAL_NAME
+        assert scan.category_counts() == {MANUAL_NAME: 1}
+        assert scan.will_write()
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+def test_redact_image_skips_invalid_id18_checksum(monkeypatch):
+    from doc_redactor.image_redactor import redact_image
+
+    image = Image.new("RGB", (400, 80), "white")
+    box = (20, 20, 200, 40)
+
+    def fake_ocr(prepared, engine, config=None):
+        return (
+            [
+                {
+                    "category": ID18_NAME,
+                    "text": ID18_BAD,
+                    "start": 0,
+                    "end": len(ID18_BAD),
+                    "boxes": [box],
+                }
+            ],
+            ID18_BAD,
+        )
+
+    monkeypatch.setattr("doc_redactor.image_redactor._ocr_entities", fake_ocr)
+    redacted, counts = redact_image(image, _engine())
+    assert counts.get(ID18_NAME, 0) == 0
+    assert ID18_NAME not in counts
+    pixel = redacted.getpixel((30, 30))
+    assert pixel[0] > 200 and pixel[1] > 200 and pixel[2] > 200
+
+
+def test_unchecked_new_library_item_stays_off_after_reload(tmp_path: Path):
+    from doc_redactor.persist import load_session, rule_to_dict, save_session
+    from doc_redactor.ruleset import library_item_to_rule
+
+    old_names = [item.name for item in common_library() if item.name not in {ID18_NAME, ID15_NAME, LIB_QR, LIB_PHOTO}]
+    old_rules = [library_item_to_rule(item, enabled=True) for item in common_library() if item.name in old_names]
+    path = tmp_path / "settings.json"
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "output_dir": str(tmp_path / "out"),
+                "library_checked": old_names,
+                "rules": [rule_to_dict(rule) for rule in old_rules],
+                "remove_header_footer": True,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    first = load_session(path=path)
+    upgraded = {item.name: flag for item, flag in zip(common_library(), first.library_checked)}
+    assert upgraded[ID18_NAME] is True
+    assert upgraded[LIB_QR] is True
+    assert upgraded[LIB_PHOTO] is True
+    assert upgraded[ID15_NAME] is False
+
+    flags = list(first.library_checked)
+    qr_index = next(i for i, item in enumerate(common_library()) if item.name == LIB_QR)
+    flags[qr_index] = False
+    assert save_session(
+        first.rules,
+        flags,
+        first.output_dir,
+        path=path,
+        remove_hf=first.remove_hf,
+        add_watermark=first.add_watermark,
+    )
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert LIB_QR not in saved["library_checked"]
+    assert LIB_QR in saved["known_library_items"]
+
+    again = load_session(path=path)
+    after = {item.name: flag for item, flag in zip(common_library(), again.library_checked)}
+    assert after[LIB_QR] is False
+    assert after[ID18_NAME] is True
+    assert after[LIB_PHOTO] is True
+    assert after[ID15_NAME] is False
