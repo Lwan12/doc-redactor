@@ -30,7 +30,48 @@ from doc_redactor.ruleset import RuleSet, default_rules
 ID18 = "110101199001010015"
 ID18_X = "11010119900101004X"
 ID18_BAD = "110101199001010010"
+# Checksum-valid but month 13, so it is not a plausible personal number.
+ID18_IMPLAUSIBLE = "110101199013010012"
 QR_PAYLOAD = "FICT-QR-NOT-A-PERSON"
+
+_LATIN_FONTS = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "C:/Windows/Fonts/arial.ttf",
+    "C:/Windows/Fonts/calibri.ttf",
+    "C:/Windows/Fonts/tahoma.ttf",
+    "C:/Windows/Fonts/times.ttf",
+)
+_CJK_FONTS = (
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "C:/Windows/Fonts/msyh.ttc",
+    "C:/Windows/Fonts/msyh.ttf",
+    "C:/Windows/Fonts/simhei.ttf",
+    "C:/Windows/Fonts/simsun.ttc",
+    "C:/Windows/Fonts/simsun.ttf",
+)
+
+
+def _truetype(paths, size: int):
+    for path in paths:
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            continue
+    return None
+
+
+def _latin_font(size: int):
+    font = _truetype(_LATIN_FONTS, size)
+    if font is not None:
+        return font
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _cjk_font(size: int):
+    return _truetype(_CJK_FONTS, size)
 
 
 def _engine(*, detectors=None) -> RedactionEngine:
@@ -179,10 +220,7 @@ def test_rotated_scan_pdf_with_qr_and_id_is_written(tmp_path: Path):
     page_w, page_h = 800, 1200
     canvas = Image.new("RGB", (page_w, page_h), "white")
     draw = ImageDraw.Draw(canvas)
-    try:
-        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 36)
-    except OSError:
-        font = ImageFont.load_default()
+    font = _latin_font(36)
     draw.text((80, 200), f"ID {ID18}", fill="black", font=font)
     canvas.paste(_qr_image(size=160), (80, 400))
     sideways = canvas.rotate(90, expand=True)
@@ -215,10 +253,7 @@ def test_two_ids_on_one_image_are_both_painted(tmp_path: Path):
 
     canvas = Image.new("RGB", (900, 300), "white")
     draw = ImageDraw.Draw(canvas)
-    try:
-        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 28)
-    except OSError:
-        font = ImageFont.load_default()
+    font = _latin_font(28)
     draw.text((40, 40), f"A {ID18}", fill="black", font=font)
     draw.text((40, 160), f"B {ID18_X}", fill="black", font=font)
     redacted, counts = redact_image(canvas, _engine(), add_watermark=False)
@@ -239,10 +274,7 @@ def test_page_pixmap_id_entities_finds_id_and_skips_black():
 
     canvas = Image.new("RGB", (700, 200), "white")
     draw = ImageDraw.Draw(canvas)
-    try:
-        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 32)
-    except OSError:
-        font = ImageFont.load_default()
+    font = _latin_font(32)
     draw.text((30, 70), f"ID {ID18}", fill="black", font=font)
     found = page_pixmap_id_entities(canvas, _engine(), skip_black=None)
     assert any(item.get("category") == ID18_NAME for item in found)
@@ -260,10 +292,7 @@ def test_upright_scan_pdf_id_painted_on_page(tmp_path: Path):
     page_w, page_h = 900, 1200
     canvas = Image.new("RGB", (page_w, page_h), "white")
     draw = ImageDraw.Draw(canvas)
-    try:
-        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 36)
-    except OSError:
-        font = ImageFont.load_default()
+    font = _latin_font(36)
     draw.text((60, 520), f"身份证号 {ID18}", fill="black", font=font)
     src = tmp_path / "upright.pdf"
     dest = tmp_path / "upright.redacted.pdf"
@@ -283,3 +312,87 @@ def test_upright_scan_pdf_id_painted_on_page(tmp_path: Path):
     # Mid-page band where the number was printed should be largely black.
     band = gray[int(0.40 * pix.height) : int(0.55 * pix.height), int(0.05 * pix.width) : int(0.75 * pix.width)]
     assert float((band < 40).mean()) > 0.02
+
+
+def test_split_id_field_label_paints_the_value_region():
+    """A split 身份证号 label must paint the value even when digits fail the check."""
+    from doc_redactor.image_redactor import _id18_from_field_label
+    from doc_redactor.idcard import is_plausible_id18
+
+    assert not is_plausible_id18(ID18_IMPLAUSIBLE)
+    # Tokens mimic a two-column form: split label + no usable digits, then a
+    # right-hand column heading after a large gap.
+    ocr_dict = {
+        "text": ["身份", "证", "号", "变更", "日期"],
+        "left": [80, 200, 250, 700, 800],
+        "top": [400, 398, 398, 396, 396],
+        "width": [110, 40, 40, 80, 70],
+        "height": [40, 44, 44, 42, 42],
+    }
+    found = _id18_from_field_label(ocr_dict, [], (1000, 600))
+    assert found
+    box = found[0]["boxes"][0]
+    left, top, width, height = box
+    # Starts after the label, covers an 18-digit-wide run, stops before the
+    # right-hand column.
+    assert left >= 280
+    assert left + width <= 700
+    assert width >= 200
+    assert top <= 400 <= top + height
+
+
+def test_certificate_code_label_is_not_treated_as_an_id_row():
+    from doc_redactor.image_redactor import _id18_from_field_label
+
+    ocr_dict = {
+        "text": ["证书", "编码", "123456789012345678"],
+        "left": [80, 180, 320],
+        "top": [200, 200, 200],
+        "width": [80, 80, 300],
+        "height": [30, 30, 30],
+    }
+    assert _id18_from_field_label(ocr_dict, [], (800, 400)) == []
+
+
+def test_labeled_id_row_is_painted_when_digit_ocr_is_weak(tmp_path: Path):
+    """Clear field label + faint fictional number: the value row must still be blacked."""
+    from doc_redactor.image_redactor import redact_image
+
+    font = _cjk_font(36)
+    if font is None:
+        pytest.skip("no CJK font available to print the field label")
+    canvas = Image.new("RGB", (900, 500), "white")
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle((40, 40, 200, 220), fill=(40, 40, 40))
+    draw.text((40, 360), "身份证号", fill="black", font=font)
+    # Light grey so primary OCR is unlikely to pass the checksum, but the
+    # glyphs stay in a known band for the pixel check.
+    draw.text((280, 360), ID18, fill=(200, 200, 200), font=font)
+    # A checksum-valid but not-plausible decoy on another row must not hide
+    # the labeled row (and should not be required as the only hit).
+    draw.text((40, 160), ID18_IMPLAUSIBLE, fill="black", font=_latin_font(28))
+    redacted, counts = redact_image(canvas, _engine(), add_watermark=False)
+    assert counts.get(ID18_NAME, 0) >= 1
+    import numpy as np
+    arr = np.asarray(redacted.convert("L"))
+    band = arr[340:430, 270:750]
+    assert float((band < 40).mean()) > 0.15
+
+
+def test_text_only_pdf_writes_without_tesseract(tmp_path: Path, monkeypatch):
+    """A text-layer PDF must still write if Tesseract is not installed."""
+    monkeypatch.setattr("doc_redactor.tesseract_cmd.find_tesseract", lambda: None)
+    monkeypatch.setattr("doc_redactor.image_redactor.find_tesseract", lambda: None)
+    monkeypatch.setattr("doc_redactor.pdf_redactor.tesseract_cmd.find_tesseract", lambda: None)
+    src = tmp_path / "text-only.pdf"
+    dest = tmp_path / "text-only.redacted.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=400, height=300)
+    page.insert_text((40, 120), f"ID {ID18}", fontsize=16)
+    doc.save(src)
+    doc.close()
+    counts = redact_pdf(src, dest, _engine(), add_watermark=False)
+    assert dest.is_file()
+    assert counts.get(ID18_NAME, 0) >= 1
+    assert ID18 not in dest.read_bytes().decode("latin-1", errors="ignore")
+
