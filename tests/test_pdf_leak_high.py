@@ -175,6 +175,83 @@ def test_actualtext_alt_and_struct_tree_are_gone(tmp_path: Path):
         document.close()
 
 
+def _p5_alt_actualtext_pdf(path: Path) -> None:
+    """#50 样例：编造药名「菲替珠单抗」只出现在 ActualText / Alt / E / 结构树，页面上没有画出这个词。
+
+    可见处另有「Acme Pharma」，好让写出路径有命中可写；药名本身不画在页面上。
+    """
+    drug = "菲替珠单抗"
+    document = pymupdf.open()
+    page = document.new_page()
+    page.insert_text((50, 60), "Figure 1 below. Sponsor Acme Pharma.", fontsize=9)
+    tmp = document.tobytes()
+    document.close()
+    document = pymupdf.open("pdf", tmp)
+    page = document[0]
+    extra = document.get_new_xref()
+    document.update_object(extra, "<<>>")
+    actual = pymupdf.get_pdf_str(f"hidden {drug} SUBJ-0042-117")
+    alt_span = pymupdf.get_pdf_str(f"Fictizumab {drug} HT-2026-0815")
+    expand = pymupdf.get_pdf_str(f"Johnathan Quill {drug}")
+    document.update_stream(
+        extra,
+        (
+            f"q /Span <</ActualText {actual}>> BDC BT /helv 9 Tf 50 520 Td (Shown as: name withheld) Tj ET EMC Q\n"
+            f"q /Span <</Alt {alt_span} /E {expand}>> BDC BT /helv 9 Tf 50 500 Td (abbr J.Q.) Tj ET EMC Q\n"
+        ).encode("latin1"),
+    )
+    contents = page.get_contents()
+    document.xref_set_key(page.xref, "Contents", "[" + " ".join(f"{x} 0 R" for x in contents + [extra]) + "]")
+    root = document.get_new_xref()
+    figure = document.get_new_xref()
+    alt = pymupdf.get_pdf_str(f"Chart of {drug} for Johnathan Quill")
+    document.update_object(figure, f"<</Type/StructElem/S/Figure/P {root} 0 R/Alt{alt}/ActualText(ABC-2026-001)>>")
+    document.update_object(root, f"<</Type/StructTreeRoot/K[{figure} 0 R]>>")
+    catalog = document.pdf_catalog()
+    document.xref_set_key(catalog, "StructTreeRoot", f"{root} 0 R")
+    document.xref_set_key(catalog, "MarkInfo", "<</Marked true>>")
+    path.write_bytes(document.tobytes())
+    document.close()
+
+
+def test_issue50_chinese_drug_in_actualtext_not_readable_after_write(tmp_path: Path):
+    """#50：菲替珠单抗只在隐藏标签里时，写出后 PyMuPDF / pymupdf4llm / 对象源码都读不到。"""
+    drug = "菲替珠单抗"
+    source = tmp_path / "P5_alt_actualtext.pdf"
+    _p5_alt_actualtext_pdf(source)
+
+    # 原件：PyMuPDF 会跟 ActualText 读出药名（否则本例形同虚设）。
+    with pymupdf.open(source) as document:
+        assert drug in document[0].get_text()
+    raw_views = read_pdf_every_way(source)
+    assert _norm(drug) in _norm(raw_views["全部对象"])
+
+    words = (drug, "Acme Pharma", "Fictizumab", "Johnathan Quill", "ABC-2026-001")
+    try:
+        import pymupdf4llm
+    except ImportError:
+        pymupdf4llm = None
+
+    def _assert_clean(output: Path) -> None:
+        assert_no_words(output, words=words)
+        with pymupdf.open(output) as document:
+            assert drug not in document[0].get_text()
+            assert document.xref_get_key(document.pdf_catalog(), "StructTreeRoot")[0] == "null"
+        # 议题点名的读法：有 pymupdf4llm 就再用它读一遍（它跟的是字形，不是 ActualText）。
+        if pymupdf4llm is not None:
+            markdown = pymupdf4llm.to_markdown(str(output))
+            assert drug not in markdown
+            assert _norm(drug) not in _norm(markdown)
+
+    # 先走 redact_pdf：prepare_pdf 若没去掉标签，这里的 assert_no_words 会直接失败（#50 旧态）。
+    cli_out = tmp_path / "cli" / "P5_alt_actualtext.redacted.pdf"
+    cli_out.parent.mkdir(parents=True, exist_ok=True)
+    redact_pdf(source, cli_out, _engine())
+    _assert_clean(cli_out)
+    for output in _write_both_ways(source, tmp_path / "both"):
+        _assert_clean(output)
+
+
 def test_tagged_hit_is_located_not_blocked(tmp_path: Path):
     """ActualText 和字形一致时，命中要能定位并写出，不再报「无法定位」。"""
     source = tmp_path / "tagged.pdf"

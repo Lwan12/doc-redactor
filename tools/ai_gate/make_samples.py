@@ -114,17 +114,20 @@ def pdf_tagged(path: Path) -> None:
     page = document[0]
     extra = document.get_new_xref()
     document.update_object(extra, "<<>>")
-    actual = pymupdf.get_pdf_str("Acme Pharma 星辰海制药 SUBJ-0042-117")
+    # 编造药名也放进 ActualText / Alt / E（#50：写出后不能被读出整词「菲替珠单抗」）。
+    actual = pymupdf.get_pdf_str("Acme Pharma 星辰海制药 菲替珠单抗 SUBJ-0042-117")
+    alt_span = pymupdf.get_pdf_str("Fictizumab HT-2026-0815 菲替珠单抗")
+    expand = pymupdf.get_pdf_str("Johnathan Quill 菲替珠单抗")
     document.update_stream(
         extra,
         ("q /Span <</ActualText " + actual + ">> BDC BT /helv 9 Tf 50 520 Td (Shown as: name withheld) Tj ET EMC Q\n"
-         "q /Span <</Alt (Fictizumab HT-2026-0815) /E (Johnathan Quill)>> BDC BT /helv 9 Tf 50 500 Td (abbr J.Q.) Tj ET EMC Q\n").encode("latin1"),
+         "q /Span <</Alt " + alt_span + " /E " + expand + ">> BDC BT /helv 9 Tf 50 500 Td (abbr J.Q.) Tj ET EMC Q\n").encode("latin1"),
     )
     contents = page.get_contents()
     document.xref_set_key(page.xref, "Contents", "[" + " ".join(f"{x} 0 R" for x in contents + [extra]) + "]")
     root = document.get_new_xref()
     figure = document.get_new_xref()
-    alt = pymupdf.get_pdf_str("Chart of Fictizumab for Johnathan Quill, 王小明")
+    alt = pymupdf.get_pdf_str("Chart of Fictizumab 菲替珠单抗 for Johnathan Quill, 王小明")
     document.update_object(figure, f"<</Type/StructElem/S/Figure/P {root} 0 R/Alt{alt}/ActualText(ABC-2026-001)>>")
     document.update_object(root, f"<</Type/StructTreeRoot/K[{figure} 0 R]>>")
     catalog = document.pdf_catalog()
