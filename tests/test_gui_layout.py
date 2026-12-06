@@ -928,6 +928,23 @@ def test_wrap_lines_fits_the_width_when_it_can():
             assert len(line) <= width + 1
 
 
+def test_red_bar_wrap_does_not_split_words():
+    """#41: the red bar used to break 「这类问题」 and 「改规则」 in the middle."""
+    from doc_redactor.gui.result_view import wrap_lines
+    from doc_redactor.verify_output import MSG_FINAL_ADVICE, MSG_TAGGED_ADVICE
+
+    words = {
+        MSG_FINAL_ADVICE: ("这类问题", "加规则", "返回修改"),
+        MSG_TAGGED_ADVICE: ("改规则", "这类文件"),
+    }
+    for text, kept in words.items():
+        for width in range(1, 48):
+            lines = wrap_lines(text, width, len)
+            assert "".join(lines).replace(" ", "") == text.replace(" ", "")
+            for word in kept:
+                assert any(word in line for line in lines), (word, width, lines)
+
+
 @pytest.mark.parametrize("padx", [6, 8])
 @pytest.mark.parametrize("width", [180, 233, 260, 297, 320, 341])
 def test_wrap_label_fits_inside_its_pack_padding(gui, padx, width):

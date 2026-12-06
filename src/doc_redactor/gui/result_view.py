@@ -2170,12 +2170,26 @@ def _is_word_char(ch: str) -> bool:
     return ch.isascii() and (ch.isalnum() or ch in "_-/")
 
 
+def _is_cjk_char(ch: str) -> bool:
+    """Han, kana, and hangul. Consecutive ones stay on one line."""
+    code = ord(ch)
+    return (
+        0x3040 <= code <= 0x30FF
+        or 0x3400 <= code <= 0x9FFF
+        or 0xAC00 <= code <= 0xD7AF
+        or 0xF900 <= code <= 0xFAFF
+    )
+
+
 def _wrap_units(text: str) -> list[str]:
     """Pieces that may not be split. A normal space is its own piece.
 
     A non-breaking space glues its neighbours (so "2 处" stays together),
     closing punctuation sticks to the character before it, opening
     punctuation to the one after it, and an ASCII word stays whole.
+    A run of CJK characters stays whole too, so a red-bar line does not
+    break 「这类问题」 or 「改规则」 in the middle. Breaks fall at spaces
+    and punctuation. A run wider than the line is kept whole.
     """
     units: list[str] = []
     buf = ""
@@ -2192,6 +2206,7 @@ def _wrap_units(text: str) -> list[str]:
             or buf[-1] in NO_LINE_END
             or ch in NO_LINE_START
             or (_is_word_char(ch) and _is_word_char(buf[-1]))
+            or (_is_cjk_char(ch) and _is_cjk_char(buf[-1]))
         )
         if glue:
             buf += ch
