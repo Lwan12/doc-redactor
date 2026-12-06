@@ -727,6 +727,29 @@ def test_no_shared_text_is_still_not_a_leftover():
     assert leftover_hits_in_unit("Subject  001\n[SPONSOR]", engine=engine, labels=["[SPONSOR]"], known=["Acme Pharma"]) == []
 
 
+def test_one_character_leftover_joins_another_wordlist_term_and_is_not_blocked():
+    """#41 B1: one leftover character plus the following text can be another
+    wordlist term. It shares only that one character with the original hit,
+    so the after-write check lets it through. Two shared characters still count.
+    """
+    from doc_redactor.verify_output import leftover_hits_in_unit
+
+    engine = _overlap_engine({"SPONSOR": ["星辰海医", "医院附属"]})
+    # The longer span wins, so the original records only 星辰海医.
+    assert [hit.text for hit in engine.find_hits("星辰海医院附属")] == ["星辰海医"]
+    covered = "合作 [SPONSOR]医院附属"
+    assert leftover_hits_in_unit(covered, engine=engine, labels=["[SPONSOR]"], known=["星辰海医"]) == []
+    # The same check still blocks a leftover that shares two characters.
+    two = _overlap_engine({"SPONSOR": ["星辰海医药"], "SITE": ["医药大学"]})
+    assert leftover_hits_in_unit(
+        "合作单位 [SPONSOR]医药大学附属医院", engine=two, labels=["[SPONSOR]"], known=["星辰海医药"]
+    ) == ["医药大学"]
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    assert "已知不拦" in readme
+    assert "只留下 1 个字" in readme
+    assert "医院附属" in readme
+
+
 # --- A tagged PDF whose only leftover is in its hidden tagged text ---
 
 
