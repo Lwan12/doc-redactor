@@ -18,7 +18,13 @@ from doc_redactor.leak_check import LeakedText, NoHits, gate_output
 from doc_redactor.pdf_redactor import UnlocatedText, redact_pdf
 from doc_redactor.output_names import MSG_PREFIX_CLEANED, destination_for, report_for, sanitize_output_prefix
 from doc_redactor.scan import KIND_SHEET, MSG_OPEN_FAIL, MSG_UNSUPPORTED, file_kind, scan_path, write_scans
-from doc_redactor.verify_output import LeftoverText, check_written, count_leftovers, original_hit_texts
+from doc_redactor.verify_output import (
+    LeftoverText,
+    check_written,
+    count_leftovers,
+    is_final_failure,
+    original_hit_texts,
+)
 
 
 def redact_paths(
@@ -126,7 +132,8 @@ def _redact_sheet(src: Path, outdir: Path, engine: RedactionEngine, *, prefix: s
         [scan], outdir, replacements=engine.replacements, engine=engine, overwrite=True, prefix=prefix
     )[0]
     if result.error:
-        if "写出后仍可见" in result.error or "写出后复核" in result.error:
+        # Same head-match as the GUI (#45 S2): do not treat a path substring as final.
+        if is_final_failure(result.error):
             raise LeftoverText(0, result.error)
         raise WriteBlocked(result.error)
     if result.dest is None or not result.counts:
