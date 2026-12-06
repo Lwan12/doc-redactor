@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from secrets import token_hex
 
@@ -49,18 +51,38 @@ def configure_tesseract() -> str | None:
     return command
 
 
+class _WindowlessSubprocess:
+    """Scope console suppression to pytesseract, including its version query."""
+
+    def __init__(self, original, flag: int) -> None:
+        self._original = original
+        self._flag = flag
+
+    def __getattr__(self, name):
+        attr = getattr(self._original, name)
+        if name in {"Popen", "check_output", "run"}:
+            return partial(self._start, attr)
+        return attr
+
+    def _start(self, launch, *args, **kwargs):
+        kwargs["creationflags"] = kwargs.get("creationflags", 0) | self._flag
+        return launch(*args, **kwargs)
+
+
 def _install_windows_ocr_adapter(module) -> None:
     """Adapt the pinned pytesseract 0.3.13 OCR subprocess kwargs, once.
 
     It has no public per-call cwd/env option. Preserve its pipes, startupinfo
-    and timeout handling; do not patch subprocess itself or temporarily chdir.
-    Version queries don't load tessdata. get_languages bypasses this helper
-    and is not used by the app.
+    and timeout handling. The version and language queries call subprocess
+    directly, so all process launches use the same windowless adapter.
     """
     original = module.subprocess_args
     if getattr(original, "_doc_redactor_windows_ocr", False):
         _install_windows_image_staging(module)
         return
+    no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if no_window:
+        module.subprocess = _WindowlessSubprocess(module.subprocess, no_window)
 
     def child_args(include_stdout=True):
         kwargs = original(include_stdout)

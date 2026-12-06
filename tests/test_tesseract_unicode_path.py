@@ -2,8 +2,10 @@
 
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,17 +16,19 @@ from PIL import Image
 from doc_redactor import tesseract_cmd
 
 
-def test_adapter_preserves_process_options_and_parent_environment(tmp_path):
+def test_adapter_preserves_process_options_and_parent_environment(tmp_path, monkeypatch):
     folder = tmp_path / "中文 软件" / "tesseract"
     (folder / "tessdata").mkdir(parents=True)
     inherited = {"TESSDATA_PREFIX": "旧中文路径", "PATH": "keep-path", "SystemRoot": "keep-root"}
     startup = object()
     calls = []
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+
     def original(include_stdout=True):
         calls.append(include_stdout)
-        return {"env": inherited, "stdin": 11, "stderr": 12, "startupinfo": startup,
+        return {"env": inherited, "stdin": 11, "stderr": 12, "startupinfo": startup, "creationflags": 0x400,
                 "stdout": 13 if include_stdout else 14}
-    module = SimpleNamespace(tesseract_cmd=str(folder / "tesseract.exe"), subprocess_args=original)
+    module = SimpleNamespace(tesseract_cmd=str(folder / "tesseract.exe"), subprocess_args=original, subprocess=subprocess)
     cwd = os.getcwd()
     tesseract_cmd._install_windows_ocr_adapter(module)
     wrapped = module.subprocess_args
@@ -36,20 +40,54 @@ def test_adapter_preserves_process_options_and_parent_environment(tmp_path):
         assert args["env"] == dict(inherited, TESSDATA_PREFIX="tessdata")
         assert args["env"] is not inherited
         assert args["startupinfo"] is startup
+        assert args["creationflags"] == 0x400
         assert (args["stdin"], args["stderr"], args["stdout"]) == (11, 12, 13 if stdout else 14)
     assert calls == [True, False]
     assert inherited["TESSDATA_PREFIX"] == "旧中文路径"
     assert os.getcwd() == cwd
 
 
-def test_external_install_without_sibling_data_is_unchanged(tmp_path):
-    options = {"env": {"TESSDATA_PREFIX": "custom-data"}, "stdin": 1, "stdout": 2}
-    module = SimpleNamespace(
-        tesseract_cmd=str(tmp_path / "external.exe"), subprocess_args=lambda _stdout=True: options
-    )
+def test_tesseract_version_and_recognition_use_windowless_processes(monkeypatch):
+    no_window = 0x08000000
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", no_window, raising=False)
+    module = pytesseract.pytesseract
+    calls = []
+
+    def check_output(command, **kwargs):
+        calls.append((command, kwargs.get("creationflags")))
+        return b"tesseract 5.5.3\n"
+
+    def popen(command, **kwargs):
+        calls.append((command, kwargs.get("creationflags")))
+        return SimpleNamespace(
+            communicate=lambda: (b"", b""), returncode=0,
+            stdin=BytesIO(), stdout=BytesIO(), stderr=BytesIO(),
+        )
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs.get("creationflags")))
+        return SimpleNamespace(stdout=f"eng{os.linesep}".encode(), returncode=0)
+
+    monkeypatch.setattr(module, "subprocess", SimpleNamespace(
+        **{name: getattr(subprocess, name) for name in ("PIPE", "STDOUT", "DEVNULL")},
+        check_output=check_output,
+        Popen=popen,
+        run=run,
+    ))
+    monkeypatch.setattr(module, "tesseract_cmd", "external.exe")
+    monkeypatch.setattr(module, "subprocess_args", lambda _stdout=True: {"creationflags": 0x400})
+    monkeypatch.setattr(module, "run_tesseract", module.run_tesseract)
+    monkeypatch.setattr(module.get_languages, "_result", None)
+    monkeypatch.setattr(module.get_tesseract_version, "_result", None)
     tesseract_cmd._install_windows_ocr_adapter(module)
-    assert module.subprocess_args() is options
-    assert "cwd" not in options
+    assert str(module.get_tesseract_version()) == "5.5.3"
+    assert module.get_languages() == ["eng"]
+    module.run_tesseract("input.png", "output", "txt", "eng")
+    assert calls == [
+        (["external.exe", "--version"], no_window),
+        (["external.exe", "--list-langs"], no_window),
+        (["external.exe", "input.png", "output", "-l", "eng", "txt"], no_window | 0x400),
+    ]
 
 
 def test_windows_configuration_resolves_exe_without_mutating_environment(tmp_path, monkeypatch):
@@ -61,7 +99,7 @@ def test_windows_configuration_resolves_exe_without_mutating_environment(tmp_pat
     monkeypatch.setenv("TESSERACT_CMD", str(binary.relative_to(tmp_path)))
     monkeypatch.setenv("TESSDATA_PREFIX", "retain-parent-value")
     monkeypatch.setattr(tesseract_cmd.sys, "platform", "win32")
-    module = SimpleNamespace(tesseract_cmd="", subprocess_args=lambda _stdout=True: {"env": os.environ})
+    module = SimpleNamespace(tesseract_cmd="", subprocess_args=lambda _stdout=True: {"env": os.environ}, subprocess=subprocess)
     monkeypatch.setattr(pytesseract, "pytesseract", module)
     cwd = os.getcwd()
     assert tesseract_cmd.configure_tesseract() == str(binary)
@@ -86,6 +124,7 @@ def test_windows_ocr_child_gets_ascii_names_when_temp_path_is_chinese(tmp_path):
     module = SimpleNamespace(
         tesseract_cmd=str(folder / "tesseract.exe"),
         subprocess_args=lambda include_stdout=True: {"cwd": str(folder)},
+        subprocess=subprocess,
         run_tesseract=original,
     )
     tesseract_cmd._install_windows_ocr_adapter(module)
@@ -114,6 +153,7 @@ def test_windows_ocr_staging_cleans_up_when_the_child_fails(tmp_path):
     module = SimpleNamespace(
         tesseract_cmd=str(folder / "tesseract.exe"),
         subprocess_args=lambda include_stdout=True: {},
+        subprocess=subprocess,
         run_tesseract=original,
     )
     tesseract_cmd._install_windows_ocr_adapter(module)
@@ -205,6 +245,7 @@ def test_windows_gui_ocr_path_in_chinese_folder(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "executable", str(app / "doc-redactor-gui.exe"))
     monkeypatch.setattr(pytesseract.pytesseract, "tesseract_cmd", pytesseract.pytesseract.tesseract_cmd)
     monkeypatch.setattr(pytesseract.pytesseract, "subprocess_args", pytesseract.pytesseract.subprocess_args)
+    monkeypatch.setattr(pytesseract.pytesseract, "subprocess", pytesseract.pytesseract.subprocess)
     cwd = os.getcwd()
     with Image.open(ROOT / "samples" / "sample.png") as opened:
         image = opened.convert("RGB")

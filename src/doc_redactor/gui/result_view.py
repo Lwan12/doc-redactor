@@ -76,6 +76,7 @@ from doc_redactor.scan import (
 
 # Left is the previous page, right is the next page.
 PDF_PAGER = (("‹", -1), ("›", 1))
+RESULT_THREE_COLUMN_WIDTH = 300 + 560 + 360 + 16 + 24
 
 ZOOM_CHOICES = ("适应窗口", "100%", "150%", "200%")
 ZOOM_FACTORS = {"适应窗口": None, "100%": 1.0, "150%": 1.5, "200%": 2.0}
@@ -344,30 +345,19 @@ class ResultView:
             ttk.Button(err, text="查看", command=lambda: self._select(scans.index(fails[0]))).pack(side="left")
 
         body = tk.Frame(self.frame, bg=BG_PAGE)
+        body.columnconfigure(0, minsize=160 if app.narrow else 300)
+        body.columnconfigure(1, weight=1, minsize=0 if app.narrow else 560)
+        body.columnconfigure(2, minsize=320 if app.narrow else 360)
+        body.rowconfigure(0, weight=1)
+        left = tk.Frame(body, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        mid = tk.Frame(body, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
+        mid.grid(row=0, column=1, sticky="nsew")
+        right = tk.Frame(body, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
+        right.grid(row=0, column=2, sticky="nsew", padx=(8, 0))
         if app.narrow:
-            body.columnconfigure(0, minsize=180, weight=0)
-            body.columnconfigure(1, weight=1)
-            body.rowconfigure(0, weight=1)
-            body.rowconfigure(1, weight=1)
-            left = tk.Frame(body, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
-            left.grid(row=0, column=0, rowspan=2, sticky="nsew", padx=(0, 8))
-            mid = tk.Frame(body, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
-            mid.grid(row=0, column=1, sticky="nsew")
-            right = tk.Frame(body, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
-            right.grid(row=1, column=1, sticky="nsew", pady=(8, 0))
-        else:
-            # 960px: file names and hit text keep their columns. The middle
-            # column is what remains, wide enough for 「方案号清单」 on one line.
-            body.columnconfigure(0, minsize=300, weight=0)
-            body.columnconfigure(1, weight=1, minsize=560)
-            body.columnconfigure(2, minsize=360, weight=0)
-            body.rowconfigure(0, weight=1)
-            left = tk.Frame(body, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
-            left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-            mid = tk.Frame(body, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
-            mid.grid(row=0, column=1, sticky="nsew")
-            right = tk.Frame(body, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
-            right.grid(row=0, column=2, sticky="nsew", padx=(8, 0))
+            left.pack_propagate(False)
+            right.pack_propagate(False)
 
         self._file_list(left, scans, fonts)
         if app.selected == "all":
@@ -795,12 +785,19 @@ class ResultView:
                 command=lambda s=scan: self._confirm_clear_manual(s),
                 padding=(12, 6),
             ).pack(side="left", padx=2)
-            zoom = ttk.Combobox(tools, values=list(ZOOM_CHOICES), state="readonly", width=10)
+            zoom_row = tools
+            if self.app.narrow:
+                if self._pdf_pager is not None:
+                    zoom_row = self._pdf_pager
+                else:
+                    zoom_row = tk.Frame(head, bg=BG_INSET)
+                    zoom_row.pack(fill="x")
+            zoom = ttk.Combobox(zoom_row, values=list(ZOOM_CHOICES), state="readonly", width=10)
             zoom.set(self.app.zoom_mode)
             zoom.bind("<<ComboboxSelected>>", lambda e: self.app.set_zoom_mode(zoom.get()))
             zoom.pack(side="right", padx=(0, 8))
-            tk.Label(tools, text="缩放", bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(side="right")
-            tk.Label(head, text=CANVAS_LEGEND, bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(
+            tk.Label(zoom_row, text="缩放", bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(side="right")
+            _wrap_label(head, CANVAS_LEGEND, bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(
                 fill="x", padx=8, pady=(0, 2)
             )
 
@@ -2285,10 +2282,7 @@ def _horizontal_chrome(label: tk.Label) -> int:
         parts = str(padx).split()
         total += sum(int(float(v)) for v in parts) if len(parts) > 1 else 2 * int(float(parts[0] or 0))
     for option in ("padx", "borderwidth", "highlightthickness"):
-        try:
-            total += 2 * int(float(label.cget(option)))
-        except (tk.TclError, ValueError):
-            pass
+        total += 2 * label.winfo_pixels(str(label.cget(option)))
     return total
 
 

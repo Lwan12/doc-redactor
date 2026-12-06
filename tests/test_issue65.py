@@ -407,9 +407,10 @@ def test_f3_meipass_and_packaging_declare_onnx(tmp_path: Path, monkeypatch):
     assert "zxing-cpp" in requirements
 
 
-def test_f1_window_minimum_is_1440x900():
+def test_f1_window_minimum_is_1440x900_when_desktop_has_room(monkeypatch):
     from doc_redactor.gui.app import App, create_root
 
+    monkeypatch.setattr("doc_redactor.gui.app._windows_client_area", lambda: (1920, 1000, 0, 0))
     try:
         root, dnd = create_root()
     except Exception as exc:

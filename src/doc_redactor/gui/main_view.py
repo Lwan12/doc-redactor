@@ -37,6 +37,7 @@ class MainView:
     def __init__(self, app) -> None:
         self.app = app
         self.frame = ttk.Frame(app.container)
+        self._rules_scroll_top = 0.0
         # These two frames stay for the life of the window. Going back raises
         # one of them; it does not destroy the page or the files and rules on it.
         self.file_page = tk.Frame(self.frame, bg=BG_PAGE)
@@ -62,6 +63,7 @@ class MainView:
             self._build_rules(page)
             self.rule_page.tkraise()
         else:
+            self._rules_scroll_top = 0.0
             self._build_files(page)
             self.file_page.tkraise()
 
@@ -93,7 +95,6 @@ class MainView:
             ).pack(side="left")
             ttk.Button(inner, text="知道了", command=app.dismiss_first_run).pack(side="right")
         body = tk.Frame(parent, bg=BG_PAGE)
-        body.pack(fill="both", expand=True, padx=12, pady=8)
         pane = tk.Frame(body, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
         pane.pack(fill="both", expand=True)
         if not app.files:
@@ -101,6 +102,7 @@ class MainView:
         else:
             self._file_picker(pane, fonts)
         self._file_foot(parent, fonts)
+        body.pack(fill="both", expand=True, padx=12, pady=8)
 
     def _empty_drop(self, parent, fonts) -> None:
         wrap = tk.Frame(parent, bg=BG_INSET)
@@ -200,7 +202,7 @@ class MainView:
     def _file_foot(self, parent, fonts) -> None:
         app = self.app
         foot = tk.Frame(parent, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
-        foot.pack(fill="x")
+        foot.pack(side="bottom", fill="x")
         inner = tk.Frame(foot, bg=BG_SURFACE)
         inner.pack(fill="x", padx=12, pady=8)
         actions = tk.Frame(inner, bg=BG_SURFACE)
@@ -286,6 +288,7 @@ class MainView:
         fonts = app.fonts
         running = app.running
         self._head(parent)
+        self._scan_actions(parent, fonts, running)
         body = tk.Frame(parent, bg=BG_PAGE)
         body.pack(fill="both", expand=True, padx=12, pady=8)
         body.columnconfigure(0, weight=1)
@@ -297,7 +300,6 @@ class MainView:
         right.grid(row=0, column=1, sticky="nsew")
         self._rule_files(left, fonts, running)
         self._rules_pane(right, fonts, running)
-        self._rule_foot(parent, fonts, running)
 
     def _rule_files(self, parent, fonts, running: bool) -> None:
         app = self.app
@@ -339,8 +341,45 @@ class MainView:
         tk.Label(head, text="要遮哪些内容", bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(
             side="left", padx=10, pady=5
         )
-        body = tk.Frame(parent, bg=BG_SURFACE)
-        body.pack(fill="both", expand=True, padx=12, pady=8)
+        viewport = tk.Canvas(parent, height=1, width=1, bg=BG_SURFACE, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(parent, orient="vertical", command=viewport.yview)
+        scrollbar.pack(side="right", fill="y")
+        viewport.pack(fill="both", expand=True, padx=12, pady=8)
+        body = tk.Frame(viewport, bg=BG_SURFACE)
+        viewport.create_window(0, 0, anchor="nw", window=body)
+        self._rule_options(body, fonts, running)
+
+        def size_content(event):
+            viewport.configure(width=event.width, scrollregion=(0, 0, event.width, event.height))
+
+        def track_scroll(first, last):
+            scrollbar.set(first, last)
+            self._rules_scroll_top = float(first)
+
+        previous_top = self._rules_scroll_top
+        body.bind("<Configure>", size_content)
+        viewport.configure(yscrollcommand=track_scroll)
+        if previous_top:
+            # Restore the row after a checkbox refresh, once the new viewport has its final size.
+            viewport.update_idletasks()
+            viewport.yview_moveto(previous_top)
+
+        def scroll(event):
+            if viewport.yview() != (0.0, 1.0):
+                up = event.num == 4 or event.delta > 0
+                viewport.yview_scroll(-1 if up else 1, "units")
+            return "break"
+
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            viewport.bind(sequence, scroll)
+        # Wheel events over embedded labels and checkboxes belong to the same viewport.
+        children = [body]
+        while children:
+            child = children.pop()
+            child.bindtags((str(viewport), *child.bindtags()))
+            children.extend(child.winfo_children())
+
+    def _rule_options(self, body, fonts, running: bool) -> None:
         state = "disabled" if running else "normal"
         for index, rule in enumerate(self.app.ruleset.rules):
             row = tk.Frame(body, bg=BG_SURFACE)
@@ -409,11 +448,11 @@ class MainView:
         ).pack(anchor="w", pady=(12, 8))
         ttk.Button(body, text="规则设置…", command=self.app.show_rules, state=state).pack(anchor="w")
 
-    def _rule_foot(self, parent, fonts, running: bool) -> None:
+    def _scan_actions(self, parent, fonts, running: bool) -> None:
         app = self.app
-        foot = tk.Frame(parent, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
-        foot.pack(fill="x")
-        inner = tk.Frame(foot, bg=BG_SURFACE)
+        bar = tk.Frame(parent, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
+        bar.pack(fill="x")
+        inner = tk.Frame(bar, bg=BG_SURFACE)
         inner.pack(fill="x", padx=12, pady=8)
         if running:
             n = len(app.files) or 1
@@ -422,10 +461,10 @@ class MainView:
             tk.Label(inner, text=f"正在扫描 {current} / {n} 个", bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(
                 side="left"
             )
+            ttk.Button(inner, text="取消", command=app.cancel_scan).pack(side="left", padx=(10, 0))
             ttk.Progressbar(inner, mode="determinate", maximum=n, value=done).pack(
                 side="left", fill="x", expand=True, padx=10
             )
-            ttk.Button(inner, text="取消", command=app.cancel_scan).pack(side="right")
             return
         hint = rescan_hint(
             from_result=app.from_result,
@@ -443,9 +482,9 @@ class MainView:
             style="Primary.TButton",
             command=app.start_scan,
             state=("normal" if can_go else "disabled"),
-        ).pack(side="right")
+        ).pack(side="left", padx=(0, 8))
         if not app.ruleset.enabled_rules():
-            tk.Label(row, text="至少选一类规则", bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(side="right", padx=8)
+            tk.Label(row, text="至少选一类规则", bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(side="left", padx=8)
         ttk.Button(row, text="‹ 返回选文件", command=app.back_to_files).pack(side="left")
         tk.Label(row, text=MSG_BACK_FILES, bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(side="left", padx=8)
         if app.cancelled:
@@ -460,8 +499,8 @@ class MainView:
                 bg=BG_SURFACE,
                 fg=color,
                 font=fonts["small"],
-                anchor="e",
-                justify="right",
+                anchor="w",
+                justify="left",
             ).pack(fill="x", pady=(4, 0))
 
 

@@ -42,7 +42,7 @@ from doc_redactor.backpath import (
 )
 from doc_redactor.gui.dialogs import confirm_dialog, prompt_dialog, radio_dialog, show_toast
 from doc_redactor.gui.main_view import MainView
-from doc_redactor.gui.result_view import ResultView
+from doc_redactor.gui.result_view import RESULT_THREE_COLUMN_WIDTH, ResultView
 from doc_redactor.gui.rules_view import RulesView
 from doc_redactor.gui.theme import BG_PAGE, setup_style, marker_for
 from doc_redactor.pattern_guess import evaluate_rule_form
@@ -112,6 +112,21 @@ def create_root():
     return root, dnd
 
 
+def _windows_client_area():
+    from ctypes import byref, windll
+    from ctypes.wintypes import RECT
+
+    user32 = windll.user32
+    area = RECT()
+    if not user32.SystemParametersInfoW(0x0030, 0, byref(area), 0):  # SPI_GETWORKAREA
+        return None
+    padded_border = user32.GetSystemMetrics(92)  # SM_CXPADDEDBORDER
+    frame_x = user32.GetSystemMetrics(32) + padded_border  # SM_CXSIZEFRAME
+    frame_y = user32.GetSystemMetrics(33) + padded_border  # SM_CYSIZEFRAME
+    caption = user32.GetSystemMetrics(4)  # SM_CYCAPTION
+    return area.right - area.left - 2 * frame_x, area.bottom - area.top - 2 * frame_y - caption, area.left, area.top
+
+
 class App:
     def __init__(self, root: tk.Tk, dnd_type=None, *, shoot: bool = False) -> None:
         self.root = root
@@ -120,8 +135,17 @@ class App:
         self.shoot = shoot
         self.fonts = setup_style(root)
         root.title("文档脱敏工具")
-        root.minsize(1440, 900)
-        root.geometry("1440x900")
+        width, height = 1440, 900
+        position = ""
+        if sys.platform == "win32":
+            client_area = _windows_client_area()
+            if client_area:
+                available_width, available_height, left, top = client_area
+                width = min(width, available_width)
+                height = min(height, available_height)
+                position = f"+{left}+{top}"
+        root.minsize(width, height)
+        root.geometry(f"{width}x{height}{position}")
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.bind("<Configure>", self._on_configure)
         root.bind("<Left>", self._on_preview_key)
@@ -1358,7 +1382,7 @@ class App:
     def _on_configure(self, event) -> None:
         if event.widget is not self.root:
             return
-        narrow = event.width < 960
+        narrow = event.width < RESULT_THREE_COLUMN_WIDTH
         if narrow != self.narrow:
             self.narrow = narrow
             if self.screen == "result":

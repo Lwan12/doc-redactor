@@ -93,6 +93,8 @@ def gui():
         root, dnd = create_root()
     except Exception as exc:
         pytest.skip(f"no display: {exc}")
+    # Geometry tests request fixed client sizes even on a scaled Windows desktop.
+    root.maxsize(1600, 1000)
     root.geometry("1440x900+0+0")
     app = App(root, dnd, shoot=True)
     root.update_idletasks()
@@ -2061,6 +2063,157 @@ def test_tip_touches_its_row_so_pointer_can_reach_it(gui):
     x, y, w, h = tree.bbox("1")
     row_bottom = tree.winfo_rooty() + y + h
     assert tip.winfo_rooty() <= row_bottom
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows work area and DPI virtualization")
+def test_windows_startup_window_fits_desktop_work_area():
+    import ctypes
+    from ctypes import wintypes
+
+    from doc_redactor.gui.app import App, create_root
+
+    root, dnd = create_root()
+    try:
+        app = App(root, dnd, shoot=True)
+        _settle(app)
+        user32 = ctypes.windll.user32
+        user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+        user32.GetAncestor.restype = wintypes.HWND
+        user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+        window = wintypes.RECT()
+        assert user32.GetWindowRect(user32.GetAncestor(root.winfo_id(), 2), ctypes.byref(window))
+        work_area = wintypes.RECT()
+        assert user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(work_area), 0)
+        assert work_area.left <= window.left < window.right <= work_area.right
+        assert work_area.top <= window.top < window.bottom <= work_area.bottom
+    finally:
+        root.destroy()
+
+
+@pytest.fixture
+def compact_gui(gui):
+    app = gui
+    root = app.root
+    minimum, geometry = root.minsize(), root.geometry()
+    try:
+        # 1440×900 display at 150% on Windows, after subtracting the taskbar and title bar.
+        root.minsize(944, 521)
+        root.geometry("944x521+0+0")
+        _settle(app)
+        assert (root.winfo_width(), root.winfo_height()) == (944, 521)
+        yield app
+    finally:
+        root.minsize(*minimum)
+        root.geometry(geometry)
+        _settle(app)
+
+
+@pytest.mark.parametrize(
+    ("step", "labels"),
+    [
+        ("main-empty", ("选择文件…", "选择文件夹…", "更改…")),
+        ("main-files", ("添加文件…", "清空", "更改…", "下一步：选规则")),
+        ("main-rules", ("‹ 返回选文件", "开始扫描")),
+        ("main-running", ("取消",)),
+        ("main-cancelled", ("重新扫描",)),
+        ("res-pdf", ("隐藏原文，只看位置", "替换后", "页面图版", "‹", "›", "看全部类别", "写出 ", "导出命中清单", "返回修改")),
+        ("res-hf-mixed", ("确认删除", "页面图版", "›", "写出 ")),
+        ("res-written", ("打开输出文件夹", "导出命中清单", "改规则再出一份")),
+    ],
+)
+def test_workflow_controls_fit_in_compact_window(compact_gui, step, labels):
+    from tkinter import ttk
+
+    app = compact_gui
+    app.apply_shoot_state(step)
+    _settle(app)
+    if app.screen == "result":
+        page = app.result_view.frame
+    else:
+        page = app.main_view.rule_page if app.main_step else app.main_view.file_page
+    controls = [w for w in _walk(page) if isinstance(w, (ttk.Button, ttk.Checkbutton, ttk.Radiobutton))]
+    for label in labels:
+        control = next(w for w in controls if str(w.cget("text")).startswith(label))
+        assert control.instate(["!disabled"]), label
+        assert control.winfo_width() >= control.winfo_reqwidth(), label
+        assert control.winfo_height() >= control.winfo_reqheight(), label
+        ancestor = control.master
+        while ancestor is not None:
+            assert _inside(control, ancestor), label
+            ancestor = ancestor.master
+
+
+def test_canvas_zoom_keeps_its_width_in_compact_window(compact_gui):
+    from tkinter import ttk
+
+    app = compact_gui
+    app.apply_shoot_state("res-pdf")
+    app.set_pdf_view("canvas")
+    _settle(app)
+    zoom = next(w for w in _walk(app.result_view.frame) if isinstance(w, ttk.Combobox))
+    assert _inside(zoom, app.root)
+    assert zoom.winfo_width() >= zoom.winfo_reqwidth()
+    zoom.set("150%")
+    zoom.event_generate("<<ComboboxSelected>>")
+    _settle(app)
+    assert app.zoom_mode == "150%"
+
+
+@pytest.fixture
+def large_type_rule_step(gui):
+    app = gui
+    app.root.geometry("1440x900+0+0")
+    app.apply_shoot_state("main-files")
+    app.files = app.files[:1]
+    app.file_sizes = app.file_sizes[:1]
+    app.file_status = ["pending"]
+    for rule in app.ruleset.rules:
+        rule.enabled = rule.name in {"身份证号", "二维码", "证件照"}
+    fonts = [app.fonts[key] for key in ("ui", "small")]
+    sizes = [font.cget("size") for font in fonts]
+    try:
+        for font, size in zip(fonts, sizes):
+            font.configure(size=2 * size)
+        app.go_rules_step()
+        _settle(app)
+        yield app
+    finally:
+        for font, size in zip(fonts, sizes):
+            font.configure(size=size)
+
+
+def test_start_scan_is_visible_with_large_rule_text(large_type_rule_step):
+    from tkinter import ttk
+
+    app = large_type_rule_step
+    start = next(
+        w for w in _walk(app.main_view.rule_page) if isinstance(w, ttk.Button) and w.cget("text") == "开始扫描"
+    )
+    assert _inside(start, app.root)
+    assert start.instate(["!disabled"])
+
+
+def test_rule_settings_reachable_when_rules_overflow(large_type_rule_step):
+    from tkinter import ttk
+
+    app = large_type_rule_step
+    pane = app.main_view.rule_page
+    start = next(w for w in _walk(pane) if isinstance(w, ttk.Button) and w.cget("text") == "开始扫描")
+    position = (start.winfo_rootx(), start.winfo_rooty())
+    scrollbar = next(w for w in _walk(pane) if isinstance(w, ttk.Scrollbar) and w.winfo_ismapped())
+    assert scrollbar.get()[1] < 1
+    app.root.tk.call(scrollbar.cget("command"), "moveto", 1)
+    _settle(app)
+    assert scrollbar.get()[1] == 1
+    assert (start.winfo_rootx(), start.winfo_rooty()) == position
+    assert _inside(start, app.root)
+    assert start.instate(["!disabled"])
+    app.refresh()  # Changing a rule rebuilds the pane at the same scroll position.
+    _settle(app)
+    settings = next(w for w in _walk(pane) if isinstance(w, ttk.Button) and w.cget("text") == "规则设置…")
+    assert _inside(settings, app.root)
+    settings.invoke()
+    assert app.screen == "rules"
 
 
 def test_output_prefix_footer_is_visible_at_1440x900(gui):
