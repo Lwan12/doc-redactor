@@ -2063,6 +2063,92 @@ def test_tip_touches_its_row_so_pointer_can_reach_it(gui):
     assert tip.winfo_rooty() <= row_bottom
 
 
+def test_narrow_window_ellipsizes_from_the_real_cell_width(gui):
+    """#41 s4: below 960 the content column grows, but 「…」 was still cut to the
+    configured width, so a word that fits was shown as 「…」. 编造数据。"""
+    from doc_redactor.gui.result_view import CELL_PAD
+    from doc_redactor.scan import KIND_PDF, FileScan, LocatedHit
+
+    app = gui
+    app.root.minsize(640, 480)
+    try:
+        app.root.geometry("800x640+0+0")
+        _settle(app)
+        assert app.root.winfo_width() == 800
+        assert app.narrow
+        fits = "星" * 10
+        huge = "星" * 40
+        hits = [
+            LocatedHit(
+                hit_id=1, category="申办方", text=fits, location="第 1 页 · 第 1 行",
+                unit="page:0", boxes=[(10, 10, 100, 20)], page=0,
+            ),
+            LocatedHit(
+                hit_id=2, category="申办方", text=huge, location="第 1 页 · 第 2 行",
+                unit="page:0", boxes=[(10, 30, 100, 20)], page=0,
+            ),
+        ]
+        scan = FileScan(path=Path("narrow.pdf"), kind=KIND_PDF, status="ok", hits=hits, pages=[[fits]])
+        _show_one(app, [scan], False)
+        for _ in range(3):
+            _settle(app)
+        tree = _hit_table(app.root)
+        font = app.fonts["small"]
+        box = tree.bbox("1", "text")
+        assert box and box[2] > int(tree.column("text", "width")) - 40
+        budget = box[2] - CELL_PAD
+        assert font.measure(fits) <= budget
+        assert font.measure(fits) > 120
+        assert str(tree.set("1", "text")) == fits
+        shown = str(tree.set("2", "text"))
+        assert shown.endswith("…") and shown != huge
+        assert font.measure(shown) <= budget
+    finally:
+        app.root.minsize(1440, 900)
+        app.root.geometry("1440x900+0+0")
+        _settle(app)
+
+
+def test_tip_flips_above_the_row_near_the_bottom_of_the_screen(gui, monkeypatch):
+    """#54 发版前补丁：提示靠近屏幕底部时翻到这一行上方。编造数据。"""
+    import tkinter as tk
+
+    # A tip left up by an earlier test must not be reused: it was placed
+    # against the real screen height.
+    gui.current_hit = None
+    gui.result_view._hide_loc_tip()
+    monkeypatch.setattr(tk.Misc, "winfo_screenheight", lambda self: 80)
+    tree = _many_approx(gui, n=1)
+    gui.result_view._hide_loc_tip()
+    assert _hover_tip(gui, tree, "1", "text")
+    tip = gui._loc_tip
+    tip.update_idletasks()
+    _x, y, _w, h = tree.bbox("1")
+    row_top = tree.winfo_rooty() + y
+    assert tip.winfo_rooty() < row_top
+    assert tip.winfo_rooty() + tip.winfo_reqheight() <= row_top + h
+
+
+def test_tip_is_placed_before_it_is_shown(gui, monkeypatch):
+    """#54 发版前补丁：提示先放好位置再显示，不在屏幕左上角闪一下。编造数据。"""
+    import tkinter as tk
+
+    seen = []
+    real = tk.Toplevel.deiconify
+
+    def deiconify(self):
+        assert not self.winfo_viewable()
+        geo = str(self.wm_geometry())
+        seen.append(geo)
+        assert not geo.endswith("+0+0"), geo
+        return real(self)
+
+    monkeypatch.setattr(tk.Toplevel, "deiconify", deiconify)
+    tree = _many_approx(gui, n=1)
+    assert _hover_tip(gui, tree, "1", "text")
+    assert seen
+
+
 def test_output_prefix_footer_is_visible_at_1440x900(gui):
     """#68: 选文件页页脚「输出前缀」在 1440×900 下不被下一步按钮挡住。"""
     from tkinter import ttk

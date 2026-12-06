@@ -1687,6 +1687,9 @@ class ResultView:
                 loc.column("on", width=width, minwidth=width)
                 loc.column("text", width=max(60, 126 - spare), minwidth=max(60, 124 - spare))
         tips: dict[str, str] = {}
+        # Full text for each row, so a later resize can recut 「…」 from the
+        # cell's real width. keep_tip: approximate OCR hits always have a tip.
+        cells: dict[str, tuple[str, str, str, bool]] = {}
         sheet_mode = (
             current is not None
             and current.kind == KIND_SHEET
@@ -1706,10 +1709,12 @@ class ResultView:
                     mark = MSG_UNWRITTEN if unwritten_file else "✓"
                 content = "▇▇▇▇" if self.app.hide_text and row.text else row.text
                 cat_mark = marker_for(cat_index.get(row.category, 0)) if row.category else ""
+                tip = f"{row.location}\n{content}".strip()
+                cells[row.iid] = (row.location, content, tip, False)
                 shown_loc = ellipsize(row.location, fonts["small"], int(loc.column("loc", "width")) - CELL_PAD)
                 shown = ellipsize(content, fonts["small"], int(loc.column("text", "width")) - CELL_PAD)
                 if shown_loc != row.location or shown != content:
-                    tips[row.iid] = f"{row.location}\n{content}".strip()
+                    tips[row.iid] = tip
                 loc.insert(row.parent, "end", iid=row.iid, open=True, values=(mark, shown_loc, cat_mark, shown))
             self._select_sheet_hit(loc, current)
         else:
@@ -1725,10 +1730,15 @@ class ResultView:
                     content = f"近似：读成 {content}" if not self.app.hide_text else f"近似 {content}"
                 # #54 M1: a cell that does not fit ends in 「…」; the whole text is in
                 # a hover/selection tip. Screen only: never written anywhere.
+                # The cut is redone from the stretched column once the table is
+                # laid out (#41): the configured width stays small.
+                tip = f"{hit.location}\n{content}"
+                iid = str(hit.hit_id)
+                cells[iid] = (hit.location, content, tip, bool(getattr(hit, "approx", False)))
                 shown_loc = ellipsize(hit.location, fonts["small"], int(loc.column("loc", "width")) - CELL_PAD)
                 shown = ellipsize(content, fonts["small"], int(loc.column("text", "width")) - CELL_PAD)
                 if shown_loc != hit.location or shown != content or getattr(hit, "approx", False):
-                    tips[str(hit.hit_id)] = f"{hit.location}\n{content}"
+                    tips[iid] = tip
                 loc.insert(
                     "",
                     "end",
@@ -1740,6 +1750,19 @@ class ResultView:
                 loc.see(str(self.app.current_hit))
         loc.pack(fill="both", expand=True)
         self._fit_right_pane(parent, cat_box, tree, cat_scroll, loc, hf_rows)
+        ellipsis_state = {"busy": False}
+
+        def sync_ellipsis(_event=None) -> None:
+            if ellipsis_state["busy"] or not loc.winfo_exists():
+                return
+            ellipsis_state["busy"] = True
+            try:
+                refresh_hit_ellipsis(loc, cells, fonts["small"], tips)
+            finally:
+                ellipsis_state["busy"] = False
+
+        loc.bind("<Configure>", lambda _e: loc.after_idle(sync_ellipsis), add="+")
+        loc.after_idle(sync_ellipsis)
 
         def on_loc_click(event):
             row = loc.identify_row(event.y)
@@ -1785,6 +1808,8 @@ class ResultView:
             if scrolled["top"] is not None and first != scrolled["top"]:
                 self._hide_loc_tip()
             scrolled["top"] = first
+            # A row that was off-screen had no cell box; recut it once it shows.
+            loc.after_idle(sync_ellipsis)
 
         loc.configure(yscrollcommand=on_yscroll)
         # Leaving the page or scrolling must not leave a tip floating (self-review).
@@ -2417,6 +2442,43 @@ def _hf_only_write(scan: FileScan, app) -> bool:
 
 # Treeview cell padding: 128px keeps 「第 501 页 · 第 1 行」 (about 120px) whole.
 CELL_PAD = 6
+
+
+def refresh_hit_ellipsis(tree, cells: dict, font, tips: dict[str, str]) -> None:
+    """Recut each row from the column width Tk actually assigned.
+
+    Insert time only knows the configured width. After a narrow window
+    stretches the content column, that width is too small and a word that
+    fits is still 「…」. The column width is the cell width (every row in the
+    column is the same). ``cells`` maps the row id to
+    ``(location, content, tip, keep_tip)``.
+    """
+    if not tree.winfo_exists() or not cells:
+        return
+    loc_w = int(tree.column("loc", "width")) - CELL_PAD
+    text_w = int(tree.column("text", "width")) - CELL_PAD
+    # Prefer a visible cell's box: it is the width the user sees.
+    for iid in cells:
+        if not tree.exists(iid):
+            continue
+        loc_box = tree.bbox(iid, "loc")
+        text_box = tree.bbox(iid, "text")
+        if loc_box and text_box and loc_box[2] > 1 and text_box[2] > 1:
+            loc_w = int(loc_box[2]) - CELL_PAD
+            text_w = int(text_box[2]) - CELL_PAD
+            break
+    for iid, (location, content, tip, keep_tip) in cells.items():
+        if not tree.exists(iid):
+            continue
+        shown_loc = ellipsize(location, font, max(1, loc_w))
+        shown = ellipsize(content, font, max(1, text_w))
+        values = tree.item(iid, "values")
+        if len(values) >= 4 and (values[1] != shown_loc or values[3] != shown):
+            tree.item(iid, values=(values[0], shown_loc, values[2], shown))
+        if shown_loc != location or shown != content or keep_tip:
+            tips[iid] = tip
+        else:
+            tips.pop(iid, None)
 
 
 def ellipsize(text: str, font, width: int) -> str:
