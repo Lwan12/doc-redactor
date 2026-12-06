@@ -52,17 +52,28 @@ class LeftoverText(ValueError):
         super().__init__(message or MSG_LEFTOVER.format(n=self.count))
 
 
+# Message heads this module (and leak_check) emit. Match only at the start so a
+# free-form OSError whose text embeds a user filename cannot look "final" (#45 S2).
+_FINAL_LEFTOVER = re.compile(r"^\d+\u00a0处写出后仍可见")
+_FINAL_TAGGED = re.compile(r"^\d+\u00a0处原词还留在这个PDF的隐藏标签里")
+_FINAL_LEAK_HEAD = "写出后复核："
+
+
 def is_final_failure(reason: str | None) -> bool:
     """A failure that a plain retry would reproduce (leftover or check error)."""
     if not reason:
         return False
-    # "写出后复核" is leak_check's other-reader check; a retry repeats it too.
-    return "写出后仍可见" in reason or MSG_VERIFY_ERROR_HEAD in reason or "写出后复核" in reason or is_tagged_failure(reason)
+    return (
+        bool(_FINAL_LEFTOVER.match(reason))
+        or reason.startswith(MSG_VERIFY_ERROR_HEAD)
+        or reason.startswith(_FINAL_LEAK_HEAD)
+        or is_tagged_failure(reason)
+    )
 
 
 def is_tagged_failure(reason: str | None) -> bool:
     """The only leftovers were in a PDF's hidden tagged text."""
-    return bool(reason) and "隐藏标签里" in reason
+    return bool(reason) and bool(_FINAL_TAGGED.match(reason))
 
 
 def _is_legend_page(text: str) -> bool:
