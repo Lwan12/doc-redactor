@@ -712,6 +712,61 @@ def test_pdf_fully_transparent_mask_still_checks_colour_data(tmp_path: Path):
     assert sum(1 for h in scan.hits if h.unit.startswith("pdfimg:")) == 3
     for dest in (result.dest, _cli_write(src, tmp_path / "cli")):
         assert _stream_secrets(dest) == []
+        document = pymupdf.open(dest)
+        ((_xref, smask, *_),) = document[0].get_images(full=True)
+        assert smask, "fully transparent SMask must be kept on write-back (#46)"
+        mask = pymupdf.Pixmap(document, smask)
+        assert not any(mask.samples)
+        document.close()
+
+
+def _fully_transparent_over_body_pdf(tmp_path: Path) -> Path:
+    """Secret colour data under an all-zero soft mask, drawn over body text (#46)."""
+    document = pymupdf.open()
+    page = document.new_page()
+    page.insert_text((90, 160), "下层可见正文 VisibleBodyText", fontsize=16)
+    card = io.BytesIO()
+    _card().save(card, "PNG")
+    image = page.insert_image(pymupdf.Rect(72, 100, 522, 250), stream=card.getvalue())
+    smask = document.get_new_xref()
+    document.update_object(
+        smask,
+        "<< /Type /XObject /Subtype /Image /Width 900 /Height 300 /BitsPerComponent 8 /ColorSpace /DeviceGray >>",
+    )
+    document.update_stream(smask, bytes([0]) * (900 * 300))
+    document.xref_set_key(image, "SMask", f"{smask} 0 R")
+    src = tmp_path / "transparent-over-body.pdf"
+    document.save(src)
+    document.close()
+    return src
+
+
+def _clip_ocr(path: Path, clip) -> str:
+    document = pymupdf.open(path)
+    pix = document[0].get_pixmap(dpi=144, clip=clip)
+    document.close()
+    return _folded(_ocr(Image.open(io.BytesIO(pix.tobytes("png")))))
+
+
+@needs_ocr
+def test_pdf_fully_transparent_mask_writeback_keeps_body_text_visible(tmp_path: Path):
+    """#46: painted colour data must not become an opaque slab over body text."""
+    src = _fully_transparent_over_body_pdf(tmp_path)
+    clip = pymupdf.Rect(72, 100, 522, 250)
+    assert "visiblebodytext" in _clip_ocr(src, clip)
+    assert _stream_secrets(src) == ["ABC-2026-001", "Acme Pharma", "Fictizumab"]
+    scan, result = _gui_write(src, tmp_path / "gui")
+    assert result.error is None, result.error
+    assert sum(1 for h in scan.hits if h.unit.startswith("pdfimg:")) == 3
+    for dest in (result.dest, _cli_write(src, tmp_path / "cli")):
+        assert _stream_secrets(dest) == []
+        document = pymupdf.open(dest)
+        page = document[0]
+        ((_xref, smask, *_),) = page.get_images(full=True)
+        assert smask
+        assert not any(pymupdf.Pixmap(document, smask).samples)
+        document.close()
+        assert "visiblebodytext" in _clip_ocr(dest, clip)
 
 
 # ---------------------------------------------------------------- PDF: inline images stacked in one box (#39 M2)

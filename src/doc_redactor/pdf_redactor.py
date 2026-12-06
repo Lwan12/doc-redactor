@@ -1462,7 +1462,7 @@ def _redact_images(document, engine: RedactionEngine) -> RedactionCounts:
                 continue
             # Painting/replacement errors still block the file.
             redacted = paint_image_boxes(image, [box for entity in entities for box in entity["boxes"]])
-            page.replace_image(xref, stream=_png_bytes(redacted))
+            replace_xref_image(page, xref, redacted, item[1] if len(item) > 1 else 0)
             for entity in entities:
                 category = entity["category"]
                 counts[category] = counts.get(category, 0) + 1
@@ -1684,3 +1684,30 @@ def _png_bytes(image: Image.Image) -> bytes:
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
     return buffer.getvalue()
+
+
+def soft_mask_fully_transparent(document, smask: int) -> bool:
+    """True when the soft mask paints nothing (every sample is zero)."""
+    if not smask:
+        return False
+    mask = pymupdf.Pixmap(document, smask)
+    if mask.alpha:
+        mask = pymupdf.Pixmap(mask, 0)
+    if mask.n != 1:
+        mask = pymupdf.Pixmap(pymupdf.csGRAY, mask)
+    return not any(mask.samples)
+
+
+def replace_xref_image(page, xref: int, image: Image.Image, smask: int = 0) -> None:
+    """Write redacted colour pixels back, keeping a fully transparent soft mask.
+
+    ``Page.replace_image`` installs a new XObject and drops ``/SMask``. For a
+    fully transparent mask that is wrong: the painted colour data becomes an
+    opaque white/black slab and covers body text that used to show through
+    (#46). Keep the original all-zero mask and only replace the colour stream.
+    """
+    document = page.parent
+    keep = soft_mask_fully_transparent(document, smask)
+    page.replace_image(xref, stream=_png_bytes(image))
+    if keep:
+        document.xref_set_key(xref, "SMask", f"{smask} 0 R")

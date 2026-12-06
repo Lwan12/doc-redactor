@@ -51,6 +51,7 @@ from doc_redactor.pdf_redactor import (
     legend_lines,
     page_textpage,
     paint_inline_images,
+    replace_xref_image,
     skipped_image_rects,
     pdf_image_block_reason,
     pdf_xref_image,
@@ -1207,14 +1208,13 @@ def _write_pdf(
                     xref = item[0]
                     if xref not in by_xref:
                         continue
-                    image = pdf_xref_image(document, xref, item[1] if len(item) > 1 else 0)
+                    smask = item[1] if len(item) > 1 else 0
+                    image = pdf_xref_image(document, xref, smask)
                     boxes: list[tuple[int, int, int, int]] = []
                     for hit in by_xref[xref]:
                         boxes.extend(hit.boxes)
                     painted = paint_image_boxes(image, boxes)
-                    buf = io.BytesIO()
-                    painted.save(buf, format="PNG")
-                    page.replace_image(xref, stream=buf.getvalue())
+                    replace_xref_image(page, xref, painted, smask)
         inline_units = [hit for hit in scan.enabled_hits if hit.unit.startswith("pdfinline:")]
         if inline_units:
             by_page: dict[int, dict[int, list[LocatedHit]]] = {}
