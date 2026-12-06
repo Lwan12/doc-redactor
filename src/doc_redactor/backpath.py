@@ -317,18 +317,26 @@ def partial_banner(failures: list[tuple[str, str]]) -> str:
 
     final = all(is_final_failure(reason) for _name, reason in failures)
     # Adding rules cannot help a tagged PDF; do not tell the user to.
-    tagged = all(is_tagged_failure(reason) for _name, reason in failures)
-    advice = MSG_TAGGED_ADVICE if tagged else MSG_FINAL_ADVICE
+    # A mix must still keep that sentence: requiring every file to be tagged
+    # used to drop it and leave only 「加规则」 (#41).
+    tagged_names = [name for name, reason in failures if is_tagged_failure(reason)]
     if len(failures) == 1:
         name, reason = failures[0]
         # U+00A0 keeps the file name on the first line when the reason is long.
         head = f"✕\u00a0{name}\u00a0没写出：{reason}。其他文件已正常写出，已写出的不会删除。"
-        return head + (advice if final else "点「重试失败的」只重做这一个。")
+        if not final:
+            return head + "点「重试失败的」只重做这一个。"
+        return head + (MSG_TAGGED_ADVICE if tagged_names else MSG_FINAL_ADVICE)
     names = "、".join(name for name, _reason in failures)
     head = f"✕ {names} 没写出。其他文件已正常写出，已写出的不会删除。"
-    if final:
-        return head + advice
-    return head + "点「重试失败的」只重做这些。"
+    if not final:
+        return head + "点「重试失败的」只重做这些。"
+    if len(tagged_names) == len(failures):
+        return head + MSG_TAGGED_ADVICE
+    if tagged_names:
+        who = "、".join(tagged_names)
+        return head + f"{who}：{MSG_TAGGED_ADVICE}" + MSG_FINAL_ADVICE
+    return head + MSG_FINAL_ADVICE
 
 
 def merge_kept(kept: list, new_paths: list) -> list:

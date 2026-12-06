@@ -778,3 +778,40 @@ def test_tagged_banner_lines_never_start_with_punctuation():
         lines = wrap_lines(banner, width, lambda s: 12 * len(s))
         assert lines[0].startswith("✕\u00a0tagged.pdf\u00a0没")
         assert all(line[0] not in NO_LINE_START for line in lines)
+
+
+def _tagged_reason(n: int) -> str:
+    from doc_redactor.verify_output import MSG_DELETED_TAIL, MSG_TAGGED_HEAD
+
+    return MSG_TAGGED_HEAD.format(n=n) + "，" + MSG_DELETED_TAIL
+
+
+def test_mixed_tagged_and_leftover_keeps_the_tagged_advice():
+    """#41: a hidden-tag file and an ordinary leftover together used to keep
+    only the generic 「加规则」 line and drop the hidden-tag explanation.
+    """
+    from doc_redactor.backpath import partial_banner
+    from doc_redactor.verify_output import MSG_FINAL_ADVICE, MSG_LEFTOVER, MSG_TAGGED_ADVICE
+
+    banner = partial_banner([
+        ("tagged.pdf", _tagged_reason(2)),
+        ("leak.docx", MSG_LEFTOVER.format(n=1)),
+    ])
+    assert "tagged.pdf" in banner and "leak.docx" in banner
+    assert MSG_TAGGED_ADVICE in banner
+    assert MSG_FINAL_ADVICE in banner
+    assert "tagged.pdf：" + MSG_TAGGED_ADVICE in banner
+    # The generic line is for the ordinary leftover, not instead of the tagged one.
+    assert banner.index(MSG_TAGGED_ADVICE) < banner.index(MSG_FINAL_ADVICE)
+
+
+def test_all_tagged_failures_do_not_tell_the_user_to_add_rules():
+    from doc_redactor.backpath import partial_banner
+    from doc_redactor.verify_output import MSG_TAGGED_ADVICE
+
+    banner = partial_banner([
+        ("a.pdf", _tagged_reason(1)),
+        ("b.pdf", _tagged_reason(2)),
+    ])
+    assert MSG_TAGGED_ADVICE in banner
+    assert "加规则" not in banner
