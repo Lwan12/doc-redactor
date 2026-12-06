@@ -419,6 +419,39 @@ def test_leftover_banner_does_not_suggest_retry():
     assert "重试失败的" in partial_banner([("b.docx", "输出文件夹里这个文件正被别的程序占用")])
 
 
+def test_permission_error_with_colliding_filename_is_not_final():
+    """#45 S2: a path containing 写出后复核 / 隐藏标签里 must not look like a final check failure."""
+    from doc_redactor.backpath import partial_banner
+    from doc_redactor.leak_check import MSG_LEAKED
+    from doc_redactor.verify_output import (
+        MSG_DELETED_TAIL,
+        MSG_LEFTOVER,
+        MSG_TAGGED_HEAD,
+        MSG_VERIFY_ERROR,
+        is_final_failure,
+        is_tagged_failure,
+    )
+
+    leak_name = "写出后复核-报告.pdf"
+    tag_name = "隐藏标签里的文件.pdf"
+    perm_leak = str(PermissionError(13, "Permission denied", leak_name))
+    perm_tag = str(PermissionError(13, "Permission denied", tag_name))
+    assert leak_name in perm_leak and tag_name in perm_tag
+    assert is_final_failure(perm_leak) is False
+    assert is_final_failure(perm_tag) is False
+    assert is_tagged_failure(perm_tag) is False
+    assert "重试失败的" in partial_banner([(leak_name, perm_leak)])
+    assert "重试失败的" in partial_banner([(tag_name, perm_tag)])
+
+    # Real check messages still count as final, including when delete-by-hand names the file.
+    assert is_final_failure(MSG_LEFTOVER.format(n=1)) is True
+    assert is_final_failure(MSG_VERIFY_ERROR) is True
+    assert is_final_failure(MSG_LEAKED.format(n=2)) is True
+    tagged = MSG_TAGGED_HEAD.format(n=3) + "，" + MSG_DELETED_TAIL.format(name=tag_name)
+    assert is_tagged_failure(tagged) is True
+    assert is_final_failure(tagged) is True
+
+
 def test_cli_placeholder_does_not_invent_a_hit(tmp_path: Path):
     from doc_redactor.pdf_redactor import redact_pdf
     from doc_redactor.verify_output import count_leftovers, original_hit_texts
