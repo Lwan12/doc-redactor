@@ -26,7 +26,9 @@ from doc_redactor.docx_redactor import (
 from doc_redactor import header_footer as hf
 from doc_redactor.engine import Hit, RedactionEngine, counts_from_categories, merge_counts, redaction_label
 from doc_redactor.leak_check import MSG_NO_HITS, LeakedText, gate_output
-from doc_redactor.output_names import destination_for, report_for, sanitize_output_prefix
+from doc_redactor.output_names import (
+    NO_MATCH, REVIEW, SENSITIVE, classified_prefix, destination_for, report_for, sanitize_output_prefix,
+)
 from doc_redactor.image_redactor import (
     WriteBlocked,
     _format_for_suffix,
@@ -137,7 +139,7 @@ def blocked_write_results(scans: list[FileScan], message: str) -> list[WriteResu
     """Nothing was written. Writable files carry the folder reason; others stay skipped."""
     results: list[WriteResult] = []
     for scan in scans:
-        if scan.status == "fail" or not scan.enabled_hits:
+        if scan.status == "fail" or not scan.can_export(classify=True):
             results.append(
                 WriteResult(
                     path=scan.path,
@@ -271,6 +273,9 @@ class FileScan:
     # PDF pages that should default to the page-canvas preview (scan-like or visual hits).
     visual_pages: tuple[int, ...] = ()
 
+    # Capture the completed scan before the reviewer edits any hits.
+    screened_sensitive: bool | None = None
+
     def hf_has(self, source: str) -> bool:
         return hf.has_source(self.hf_plan, source)
 
@@ -343,6 +348,18 @@ class FileScan:
     @property
     def enabled_hits(self) -> list[LocatedHit]:
         return [hit for hit in self.visible_hits if hit.enabled]
+
+    def can_export(self, *, classify: bool) -> bool:
+        if self.status not in ("ok", "nohit") or self.blocked_reason or self.unlocated_count:
+            return False
+        return self.will_write() or (
+            classify and self.screened_sensitive is False and not self.hits and not self.skipped_images
+        )
+
+    def result_label(self) -> str:
+        if self.skipped_images or any(not hit.enabled for hit in self.visible_hits):
+            return REVIEW
+        return SENSITIVE if self.screened_sensitive or self.hits else NO_MATCH
 
     def will_write(self) -> bool:
         return bool(self.enabled_hits) or self.hf_active
@@ -511,6 +528,7 @@ def write_scans(
     engine: RedactionEngine | None = None,
     add_watermark: bool = False,
     prefix: str | None = None,
+    classify: bool = False,
 ) -> list[WriteResult]:
     destination = Path(outdir)
     cleaned_prefix, _ = sanitize_output_prefix(prefix)
@@ -543,13 +561,16 @@ def write_scans(
                 )
             )
             continue
-        if not scan.will_write():
+        if not scan.can_export(classify=classify):
             # No hit at all: say so, so the original is not taken for a redacted copy.
             note = MSG_NO_HITS if not scan.hits else None
             written.append(WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, note=note))
             continue
+        file_prefix = cleaned_prefix
+        if classify and scan.screened_sensitive is not None:
+            file_prefix = classified_prefix(scan.result_label(), cleaned_prefix)
         standard = destination_for(
-            scan.path, destination, partial=bool(scan.skipped_images), prefix=cleaned_prefix
+            scan.path, destination, partial=bool(scan.skipped_images), prefix=file_prefix
         )
         dest = standard
         if dest.exists() and not overwrite:
@@ -557,7 +578,7 @@ def write_scans(
                 dest = sequenced_path(dest)
             else:
                 report_path = report_for(
-                    scan.path, destination, partial=bool(scan.skipped_images), prefix=cleaned_prefix
+                    scan.path, destination, partial=bool(scan.skipped_images), prefix=file_prefix
                 )
                 written.append(
                     WriteResult(
@@ -612,7 +633,7 @@ def write_scans(
                 continue
         if dest == standard:
             report_path = report_for(
-                scan.path, destination, partial=bool(scan.skipped_images), prefix=cleaned_prefix
+                scan.path, destination, partial=bool(scan.skipped_images), prefix=file_prefix
             )
         else:
             report_path = dest.with_name(f"{dest.stem}.report.json")
@@ -729,6 +750,7 @@ def _finish(scan: FileScan) -> FileScan:
         return scan
     if not scan.hits and scan.unlocated_count <= 0 and not scan.blocked_reason and not scan.hf_found and not scan.skipped_images:
         scan.status = "nohit"
+    scan.screened_sensitive = bool(scan.hits)
     scan.too_many = too_many_file_hits(len(scan.hits))
     return scan
 
@@ -908,8 +930,7 @@ def _scan_pdf(path: Path, engine: RedactionEngine, ids: IdGen, scan: FileScan, r
                 try:
                     _scan_pdf_visual_pages(document, engine, ids, scan)
                 except Exception:
-                    # Visual detectors are best-effort and must not block text/OCR results.
-                    pass
+                    scan.blocked_reason = "页面图片检查未完成，请重试或人工检查。"
     finally:
         document.close()
     return _finish(scan)
@@ -1192,7 +1213,7 @@ def _write_pdf(
         items = []
         for hit in scan.enabled_hits:
             # Image hits are black boxes. They have no text rectangle.
-            if not hit.rects or str(hit.unit).startswith(("pdfimg:", "pdfinline:")):
+            if not hit.rects or hit.unit.startswith(("pdfimg:", "pdfinline:", "pdfpage:")):
                 continue
             items.append((hit.page, list(hit.rects), hit.category, hit.text))
         stats = redact_text_placeholders(document, items, label, order)
@@ -1238,7 +1259,7 @@ def _write_pdf(
         if add_watermark:
             from doc_redactor.watermark import apply_pdf_watermark
 
-            apply_pdf_watermark(document)
+            apply_pdf_watermark(document, scan.result_label())
         mkdir_output(dest.parent)
         document.save(dest, garbage=4, clean=True)
     finally:
@@ -1284,7 +1305,7 @@ def _write_image(scan: FileScan, dest: Path, *, add_watermark: bool = False) -> 
     if add_watermark:
         from doc_redactor.watermark import apply_image_watermark
 
-        painted = apply_image_watermark(painted)
+        painted = apply_image_watermark(painted, scan.result_label())
     suffix = dest.suffix.lower()
     if suffix in {".jpg", ".jpeg"}:
         painted.save(dest, format="JPEG", quality=95)

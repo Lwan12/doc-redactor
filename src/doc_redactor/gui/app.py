@@ -189,11 +189,12 @@ class App:
         # Screenshots use a fictional drive letter so the picture does not show this machine.
         if shoot:
             self.ruleset.seed_defaults()
+            self.ruleset = RuleSet.desktop(self.ruleset.rules)
             shown_output = r"D:\脱敏输出"
             shown_prefix = ""
         else:
             loaded = load_session(default_output=str(default_output_dir()))
-            self.ruleset = RuleSet(loaded.rules)
+            self.ruleset = RuleSet.desktop(loaded.rules)
             self.lib_checked = loaded.library_checked
             shown_output = loaded.output_dir
             shown_prefix = loaded.output_prefix
@@ -558,7 +559,7 @@ class App:
         )
 
     def ask_restore_defaults(self) -> None:
-        n, x = changed_from_defaults(self.ruleset.rules)
+        n, x = changed_from_defaults(self.ruleset.rules, desktop=True)
         if n == 0:
             prompt_dialog(
                 self.root,
@@ -581,7 +582,7 @@ class App:
             return
         self._reset_lib_snap = list(self.lib_checked)
         self._reset_hf_snap = self.remove_hf
-        self.ruleset.restore_defaults(label=MSG_RESET_DONE)
+        self.ruleset.restore_defaults(label=MSG_RESET_DONE, desktop=True)
         self.lib_checked = default_library_checked()
         self.remove_hf = True
         self.remove_hf_var.set(True)
@@ -1239,7 +1240,7 @@ class App:
                 continue
             if getattr(scan, "blocked_reason", None):
                 continue
-            if scan.will_write():
+            if scan.can_export(classify=True):
                 total += 1
         return total
 
@@ -1300,6 +1301,7 @@ class App:
                 sequence=False,
                 engine=self.ruleset.to_engine(),
                 add_watermark=self.add_watermark,
+                classify=True,
                 prefix=self.apply_prefix_input() if hasattr(self, "output_prefix_var") else "",
             )
         except OSError as exc:
@@ -1817,7 +1819,7 @@ class App:
             nct = self.ruleset.find_index("NCT 试验登记号")
             if nct is not None:
                 self.ruleset.rules[nct].enabled = False
-            n, x = changed_from_defaults(self.ruleset.rules)
+            n, x = changed_from_defaults(self.ruleset.rules, desktop=True)
             self.show_rules_page("list")
             self._overlay(
                 MSG_RESET_TITLE,
@@ -1837,7 +1839,7 @@ class App:
             )
             return
         if key == "rules-reset-done":
-            self.ruleset.restore_defaults(label=MSG_RESET_DONE)
+            self.ruleset.restore_defaults(label=MSG_RESET_DONE, desktop=True)
             self.show_rules_page("list")
             return
         if key == "rules-savefail":

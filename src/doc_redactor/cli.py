@@ -183,13 +183,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--watermark",
         action="store_true",
         dest="add_watermark",
-        help="给写出的 PDF 和图片添加「已脱敏」水印（默认关闭）",
+        help="给写出的 PDF 和图片添加页顶处理标识（默认关闭）",
     )
     water.add_argument(
         "--no-watermark",
         action="store_false",
         dest="add_watermark",
-        help="不添加「已脱敏」水印（默认）",
+        help="不添加页顶处理标识（默认）",
     )
     parser.set_defaults(add_watermark=False)
     return parser

@@ -16,8 +16,11 @@ from pathlib import Path
 # Brackets are kept so an example such as [已处理-非敏感] stays intact.
 ILLEGAL_PREFIX_CHARS = frozenset('<>:"/\\|?*#%')
 MAX_FILENAME_CHARS = 255
-EXAMPLE_PREFIX = "[已处理-非敏感]"
-MSG_PREFIX_HINT = "留空则保持现在的文件名。例如：[已处理-非敏感]"
+SENSITIVE = "已处理-敏感"
+NO_MATCH = "已处理-非敏感"
+REVIEW = "需复核"
+EXAMPLE_PREFIX = f"【{NO_MATCH}】"
+MSG_PREFIX_HINT = f"留空则保持现在的文件名主体，自动加分类，如{EXAMPLE_PREFIX}"
 MSG_PREFIX_CLEANED = "已去掉不能用于文件名的字符"
 
 # Temporary / sidecar names derived from the main destination:
@@ -27,6 +30,14 @@ MSG_PREFIX_CLEANED = "已去掉不能用于文件名的字符"
 _WRITING_OVERHEAD = 1 + len(".writing")  # ".{name}.writing"
 _TMP_OVERHEAD = len(".tmp")
 _WARNINGS_SUFFIX = ".warnings.json"
+
+
+def classified_prefix(label: str, custom: str) -> str:
+    """Replace manual status labels saved by earlier desktop versions."""
+    for previous in (SENSITIVE, NO_MATCH, REVIEW):
+        for marker in (f"[{previous}]", f"【{previous}】"):
+            custom = custom.removeprefix(marker).lstrip()
+    return f"【{label}】{custom}"
 
 
 def sanitize_output_prefix(raw: str | None) -> tuple[str, bool]:

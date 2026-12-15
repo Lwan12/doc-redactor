@@ -29,6 +29,7 @@ HF_GREY = "#e4e6e8"
 HF_INK = "#5d6066"
 from doc_redactor.gui.dialogs import confirm_dialog
 from doc_redactor.gui.theme import (
+    action_footer,
     BG_INSET,
     BG_PAGE,
     BG_SURFACE,
@@ -574,7 +575,7 @@ class ResultView:
                 body,
                 "—",
                 "这批文件里没有找到要遮的内容",
-                "文件都正常打开了，但规则一处都没命中，所以不会写出任何文件，原件也不要当成脱敏件交出去。下一步：检查规则里的例子是否和这批文件的写法一致，或换一类规则再扫。",
+                "已完成筛查且未命中的文件会标为【已处理-非敏感】。请核对所选规则，扫描件可能漏识别。",
                 [("检查规则", self.app.leave_to_rules, True), ("换一批文件", self.app.back_to_files, False)],
                 fonts,
             )
@@ -856,7 +857,8 @@ class ResultView:
                     body,
                     "—",
                     "没有找到要遮的内容",
-                    f"所选规则在这个文件里都没有命中。{MSG_NO_HITS_LINE}。可以检查规则里的例子，或看看这个文件是不是扫描件。",
+                    (MSG_NO_HITS_LINE if self.app.write_notes.get(str(scan.path)) == MSG_NO_HITS
+                     else "未命中所选规则。请核对规则范围，扫描件可能漏识别。"),
                     [("去看规则", self.app.leave_to_rules, False)],
                     fonts,
                 )
@@ -864,7 +866,7 @@ class ResultView:
             # Before a write, canvas-capable files still show the page so the user can add manual boxes.
             tk.Label(
                 body,
-                text=f"所选规则在这个文件里都没有命中。{MSG_NO_HITS_LINE}。可以在图版上手动补框后再写出。",
+                text="未命中所选规则。请检查页面，必要时手动补框。",
                 bg=BG_SURFACE,
                 fg=INK2,
                 font=fonts["small"],
@@ -1940,10 +1942,7 @@ class ResultView:
         self.refresh()
 
     def _foot(self, scans, fonts, all_fail, nohit_all) -> None:
-        foot = tk.Frame(self.frame, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
-        foot.pack(side="bottom", fill="x")
-        inner = tk.Frame(foot, bg=BG_SURFACE)
-        inner.pack(fill="x", padx=12, pady=8)
+        left, buttons = action_footer(self.frame)
         app = self.app
         enabled = writable_hit_total(scans, written=app.written, write_errors=app.write_errors)
         n_files = app.written_file_count()
@@ -1953,24 +1952,17 @@ class ResultView:
         has_partial = any(_has_skipped_images(s) for s in scans)
         if has_partial:
             _wrap_label(
-                inner,
+                left,
                 _partial_batch_notice(scans, app) if app.written else f"⚠ {MSG_PARTIAL_IMAGES}。未检查的图片保留原样。",
                 bg=BG_SURFACE, fg=WARN, font=fonts["small"],
             ).pack(side="top", fill="x", pady=(0, 4))
         if any(scan.kind == KIND_PDF for scan in scans):
-            tk.Label(
-                inner,
-                text=MSG_PDF_WIDTH,
+            _wrap_label(
+                left, MSG_PDF_WIDTH,
                 bg=BG_SURFACE,
                 fg=INK2,
                 font=fonts["small"],
-                anchor="w",
-                justify="left",
             ).pack(side="bottom", fill="x")
-        buttons = tk.Frame(inner, bg=BG_SURFACE)
-        buttons.pack(side="right")
-        left = tk.Frame(inner, bg=BG_SURFACE)
-        left.pack(side="left", fill="x", expand=True)
         if app.written and n_failed:
             tk.Label(
                 left,
@@ -1995,7 +1987,7 @@ class ResultView:
             _wrap_label(left, _output_hint(scans, app), bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(fill="x")
         tk.Label(left, text=path, bg=BG_SURFACE, fg=INK2, font=fonts["mono_font"], anchor="w").pack(fill="x")
         if app.written and failures:
-            ttk.Button(buttons, text="打开输出文件夹", style="Primary.TButton", command=app.open_output).pack(side="right")
+            ttk.Button(buttons, text="打开输出文件夹", style="Primary.TButton", command=app.open_output).pack(side="right", fill="y")
             if any(not is_final_failure(reason) for _name, reason in failures):
                 ttk.Button(buttons, text="重试失败的", command=lambda: app.write_files(retry=True)).pack(
                     side="right", padx=(0, 8)
@@ -2003,7 +1995,7 @@ class ResultView:
             ttk.Button(buttons, text="返回修改", command=app.back_to_rules).pack(side="right", padx=(0, 8))
             return
         if app.written:
-            ttk.Button(buttons, text="打开输出文件夹", style="Primary.TButton", command=app.open_output).pack(side="right")
+            ttk.Button(buttons, text="打开输出文件夹", style="Primary.TButton", command=app.open_output).pack(side="right", fill="y")
             ttk.Button(buttons, text="导出命中清单", command=app.export_hit_list).pack(side="right", padx=(0, 8))
             ttk.Button(buttons, text="改规则再出一份", command=app.back_to_rules).pack(side="right", padx=(0, 8))
             ttk.Button(buttons, text="返回修改", command=app.back_to_rules).pack(side="right", padx=(0, 8))
@@ -2019,7 +2011,7 @@ class ResultView:
             style="Primary.TButton",
             command=app.write_files,
             state=("normal" if can_write else "disabled"),
-        ).pack(side="right")
+        ).pack(side="right", fill="y")
         ttk.Button(
             buttons,
             text="导出命中清单",
@@ -2462,7 +2454,7 @@ def _scan_status(scan: FileScan, app) -> tuple[str, str, str]:
     if unlocated > 0:
         return "unlocated", f"{unlocated} 处无法定位", "warn"
     if not scan.hits:
-        return "nohit", "无命中", "no"
+        return "nohit", ("已写出·非敏感" if app.written and scan.status == "nohit" else "无命中"), "no"
     return "hit", "有命中", "ok"
 
 

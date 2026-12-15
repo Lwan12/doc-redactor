@@ -19,10 +19,9 @@ _FACE_PAD_TOP = 0.90
 _FACE_PAD_BOTTOM = 1.35
 _QR_PAD = 0.16
 _YUNET_SCORE = 0.6
-_YUNET_SCORE_RELAXED = 0.45
 # Drop YuNet glints: a real ID photo is a meaningful fraction of the page.
-_MIN_PHOTO_FRAC = 0.04
-_MIN_PHOTO_AREA_FRAC = 0.0025
+_MIN_PHOTO_FRAC = 0.03
+_MIN_PHOTO_AREA_FRAC = 0.0012
 _ROTATIONS = (0, 90, 180, 270)
 
 
@@ -248,6 +247,23 @@ def detect_qr_boxes(image: Image.Image) -> list[tuple[int, int, int, int]]:
         add(_opencv_qr_boxes(enhanced))
         sharp = image.filter(ImageFilter.UnsharpMask(radius=2, percent=150, threshold=3))
         add(_zxing_boxes(sharp))
+    if not found:
+        # Fine modules can bleed into the quiet gaps. Only the location
+        # matters for masking, even if the payload cannot be decoded.
+        import cv2
+        import numpy as np
+
+        ink = image.convert("L").point(lambda value: 255 if value > 85 else 0)
+        pixels = np.asarray(ink)
+        ok, points = cv2.QRCodeDetector().detect(pixels)
+        if ok:
+            # Sparse ruled forms can produce the same four corners.
+            x, y, w, h = cv2.boundingRect(points[0])
+            region = pixels[max(0, y):y+h, max(0, x):x+w]
+            if region.size and 0.25 <= (region == 0).mean() <= 0.75:
+                box = _quad_box(points[0], *image.size)
+                if box:
+                    found.append(box)
     return _merge_unique(found, overlap=0.3)
 
 
@@ -299,7 +315,7 @@ def expand_face_box(
 def _photo_large_enough(box: tuple[int, int, int, int], width: int, height: int) -> bool:
     _left, _top, box_w, box_h = box
     short = min(width, height)
-    if min(box_w, box_h) < max(32, short * _MIN_PHOTO_FRAC):
+    if min(box_w, box_h) < max(24, short * _MIN_PHOTO_FRAC):
         return False
     if box_w * box_h < width * height * _MIN_PHOTO_AREA_FRAC:
         return False
@@ -314,7 +330,7 @@ def _yunet_faces(image: Image.Image, *, score: float, model_path: str | None) ->
     path = model_path or str(yunet_model_path())
     detector = cv2.FaceDetectorYN.create(path, "", (width, height), float(score))
     detector.setInputSize((width, height))
-    _retval, faces = detector.detect(array)
+    _retval, faces = detector.detect(cv2.cvtColor(array, cv2.COLOR_RGB2BGR))
     if faces is None or len(faces) == 0:
         return []
     boxes = []
@@ -371,7 +387,7 @@ def _snap_to_frame(
     best_area = 0
     for contour in contours:
         rx, ry, rw, rh = cv2.boundingRect(contour)
-        if rw < box_w * 0.9 or rh < box_h * 0.9:
+        if not (0.9 * box_w <= rw <= 2.6 * box_w and 0.9 * box_h <= rh <= 3.1 * box_h):
             continue
         aspect = rw / max(rh, 1)
         if aspect < 0.55 or aspect > 1.15:
@@ -398,55 +414,22 @@ def _mosaic_or_slot_boxes(image: Image.Image) -> list[tuple[int, int, int, int]]
     gray = cv2.cvtColor(array, cv2.COLOR_RGB2GRAY)
     found: list[tuple[int, int, int, int]] = []
 
-    def blockiness(roi: np.ndarray, block: int) -> float:
-        rh, rw = roi.shape
-        if rh < block * 4 or rw < block * 4:
-            return 0.0
-        intra = []
-        means = []
-        for y in range(0, rh - block + 1, block):
-            for x in range(0, rw - block + 1, block):
-                cell = roi[y : y + block, x : x + block]
-                intra.append(float(cell.var()))
-                means.append(float(cell.mean()))
-        if not intra:
-            return 0.0
-        intra_mean = float(np.mean(intra))
-        inter = float(np.var(means))
-        if intra_mean > 80:
-            return 0.0
-        return inter / (intra_mean + 1.0)
-
-    # Rectangular frames first (electronic-certificate photo windows).
-    blur = cv2.GaussianBlur(gray, (5, 5), 0)
-    edges = cv2.Canny(blur, 50, 150)
-    edges = cv2.dilate(edges, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
-    contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
-    short = min(width, height)
-    min_side = max(48, int(short * 0.08))
-    max_side = int(short * 0.55)
+    # Join adjacent blocks of a pixelated portrait even without a frame.
+    mask = cv2.inRange(gray, 0, 235)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     for contour in contours:
         x, y, w, h = cv2.boundingRect(contour)
-        if w < min_side or h < min_side or w > max_side or h > max_side:
+        if not (0.48 <= w / h <= 0.92 and 0.006 <= w*h/(width*height) <= 0.16):
             continue
-        aspect = w / max(h, 1)
-        if aspect < 0.55 or aspect > 1.05:
+        roi = array[y:y+h, x:x+w].astype(np.int16)
+        red, green, blue = roi.transpose(2, 0, 1)
+        warm = (red > green + 8) & (green > blue + 4) & (red > 90)
+        if warm.mean() < 0.10 or (gray[y:y+h, x:x+w] < 95).mean() < 0.08:
             continue
-        area_frac = (w * h) / (width * height)
-        if area_frac < 0.01 or area_frac > 0.18:
-            continue
-        roi = gray[y : y + h, x : x + w]
-        score = max(blockiness(roi, 6), blockiness(roi, 8), blockiness(roi, 12))
-        # A photo slot is either blocky (mosaic) or a mid-contrast portrait patch
-        # sitting off the blank page margin.
-        contrast = float(roi.std())
-        if score < 4 and not (18 <= contrast <= 80):
-            continue
-        # Prefer slots in the upper two-thirds (typical certificate layout).
-        if y > height * 0.72:
-            continue
-        box = clip_box((x, y, w, h), width, height)
-        if box and _photo_large_enough(box, width, height):
+        pad = max(4, w // 8)
+        box = clip_box((x-pad, y-pad, w+2*pad, h+3*pad), width, height)
+        if box:
             found.append(box)
     return _merge_unique(found, overlap=0.3)
 
@@ -458,28 +441,39 @@ def detect_photo_boxes(image: Image.Image, *, model_path: str | None = None) -> 
     classical photo-slot / mosaic finder when no face is found.
     """
     width, height = image.size
-    faces: list[tuple[int, int, int, int]] = []
-    upright = _yunet_multiscale(image, score=_YUNET_SCORE, model_path=model_path)
-    if not upright:
-        upright = _yunet_multiscale(image, score=_YUNET_SCORE_RELAXED, model_path=model_path)
-    faces.extend(upright)
-    if not faces:
-        for angle in _ROTATIONS[1:]:
-            rotated = image.rotate(angle, expand=True)
-            found = _yunet_multiscale(rotated, score=_YUNET_SCORE, model_path=model_path)
-            if not found:
-                found = _yunet_multiscale(rotated, score=_YUNET_SCORE_RELAXED, model_path=model_path)
-            for box in found:
-                mapped = map_box_from_rotated(box, angle, width, height)
-                if mapped:
-                    faces.append(mapped)
-            if found:
-                break
-    faces = [box for box in _merge_unique(faces) if _photo_large_enough(box, width, height)]
+    scale = min(1.0, 1100 / max(width, height))
+    if scale < 1:
+        small = _scaled(image, scale)
+        return [mapped for box in detect_photo_boxes(small, model_path=model_path)
+                if (mapped := _scale_box(box, scale, width, height))]
+    faces = []
+    for angle in _ROTATIONS:
+        work = image.rotate(angle, expand=True) if angle else image
+        candidates = _yunet_multiscale(work, score=_YUNET_SCORE, model_path=model_path)
+        faces = [box for box in candidates if _photo_large_enough(box, *work.size)]
+        if faces:
+            break
+    if faces and angle:
+        # Expand in portrait orientation so the shoulder margin follows the scan.
+        return [mapped for box in _expand_photos(work, faces)
+                if (mapped := map_box_from_rotated(box, angle, width, height))]
+    return _expand_photos(image, faces)
+
+
+def _expand_photos(image, faces):
+    width, height = image.size
     expanded: list[tuple[int, int, int, int]] = []
     for face in faces:
         snapped = _snap_to_frame(image, face)
-        grown = expand_face_box(face, width, height)
+        # A full-page portrait needs less vertical padding than a small
+        # certificate inset to keep the name immediately below it readable.
+        if face[3] >= height * 0.15:
+            grown = expand_face_box(
+                face, width, height, pad_left=0.85, pad_right=0.85, pad_top=0.7,
+                pad_bottom=1.55 if face[1] < height * 0.12 else 0.95,
+            )
+        else:
+            grown = expand_face_box(face, width, height, pad_left=0.77, pad_right=0.77)
         if snapped and grown:
             # Union: frame if it covers the face, else the padded box, whichever is larger
             # but still on-page.

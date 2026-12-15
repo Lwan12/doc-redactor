@@ -20,6 +20,7 @@ from doc_redactor.output_names import MSG_PREFIX_HINT
 from doc_redactor.gui.steps import StepBar
 from doc_redactor.gui import hf_text
 from doc_redactor.gui.theme import (
+    action_footer,
     BG_INSET,
     BG_PAGE,
     BG_SURFACE,
@@ -201,12 +202,9 @@ class MainView:
 
     def _file_foot(self, parent, fonts) -> None:
         app = self.app
-        foot = tk.Frame(parent, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
-        foot.pack(side="bottom", fill="x")
-        inner = tk.Frame(foot, bg=BG_SURFACE)
-        inner.pack(fill="x", padx=12, pady=8)
-        actions = tk.Frame(inner, bg=BG_SURFACE)
-        actions.pack(side="right", anchor="n", padx=(12, 0))
+        left, actions = action_footer(parent)
+        if not app.files:
+            tk.Label(actions, text="先添加文件", bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(anchor="e", pady=(0, 4))
         can_next = bool(app.files) and not app.output_error
         ttk.Button(
             actions,
@@ -215,10 +213,6 @@ class MainView:
             command=app.go_rules_step,
             state=("normal" if can_next else "disabled"),
         ).pack(anchor="e")
-        if not app.files:
-            tk.Label(actions, text="先添加文件", bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(anchor="e", pady=(4, 0))
-        left = tk.Frame(inner, bg=BG_SURFACE)
-        left.pack(side="left", fill="x", expand=True)
         row = tk.Frame(left, bg=BG_SURFACE)
         row.pack(fill="x")
         tk.Label(row, text="输出到", bg=BG_SURFACE, fg=INK2, font=fonts["small"], width=8, anchor="w").pack(side="left")
@@ -413,7 +407,7 @@ class MainView:
         water_var = tk.BooleanVar(value=self.app.add_watermark)
         ttk.Checkbutton(
             body,
-            text="添加「已脱敏」水印",
+            text="在页顶标注处理结果",
             variable=water_var,
             state=state,
             command=lambda v=water_var: self.app.set_add_watermark(v.get()),
@@ -422,7 +416,7 @@ class MainView:
         water_hint.configure(
             text="\n".join(
                 wrap_lines(
-                    "默认关闭。打开后，只给实际写出的 PDF 和图片加上斜向半透明的「已脱敏」。Word 和表格本版不加。没有命中、也没有手动补框的文件不会单独写出，也不会平白加水印。",
+                    "打开后，PDF 每页和图片顶部会标注敏感、非敏感或需复核。Word 和表格仅在文件名中标注。",
                     260,
                     measure,
                 )
@@ -450,10 +444,7 @@ class MainView:
 
     def _scan_actions(self, parent, fonts, running: bool) -> None:
         app = self.app
-        bar = tk.Frame(parent, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
-        bar.pack(fill="x")
-        inner = tk.Frame(bar, bg=BG_SURFACE)
-        inner.pack(fill="x", padx=12, pady=8)
+        inner, actions = action_footer(parent)
         if running:
             n = len(app.files) or 1
             done = sum(1 for state in app.file_status if state in {"scanned", "fail"})
@@ -461,7 +452,7 @@ class MainView:
             tk.Label(inner, text=f"正在扫描 {current} / {n} 个", bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(
                 side="left"
             )
-            ttk.Button(inner, text="取消", command=app.cancel_scan).pack(side="left", padx=(10, 0))
+            ttk.Button(actions, text="取消", command=app.cancel_scan).pack(side="right", fill="y")
             ttk.Progressbar(inner, mode="determinate", maximum=n, value=done).pack(
                 side="left", fill="x", expand=True, padx=10
             )
@@ -477,15 +468,15 @@ class MainView:
         can_go = bool(app.files) and bool(app.ruleset.enabled_rules()) and not app.output_error
         label = "重新扫描" if (app.cancelled or app.from_result) else "开始扫描"
         ttk.Button(
-            row,
+            actions,
             text=label,
             style="Primary.TButton",
             command=app.start_scan,
             state=("normal" if can_go else "disabled"),
-        ).pack(side="left", padx=(0, 8))
+        ).pack(side="right", fill="y")
         if not app.ruleset.enabled_rules():
             tk.Label(row, text="至少选一类规则", bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(side="left", padx=8)
-        ttk.Button(row, text="‹ 返回选文件", command=app.back_to_files).pack(side="left")
+        ttk.Button(actions, text="‹ 返回选文件", command=app.back_to_files).pack(side="right", padx=(0, 8))
         tk.Label(row, text=MSG_BACK_FILES, bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(side="left", padx=8)
         if app.cancelled:
             tk.Label(row, text=MSG_CANCEL, bg=BG_SURFACE, fg="#c04700", font=fonts["small"]).pack(side="left", padx=(4, 0))

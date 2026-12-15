@@ -12,7 +12,7 @@ import json
 import re
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 
 from doc_redactor.engine import RedactionEngine
 from doc_redactor.tesseract_cmd import find_tesseract, require_tesseract
@@ -69,6 +69,11 @@ def analyze_image_entities(
             entities.extend(_id18_image_entities(prepared, entities))
         # Field label is enough to paint the value even when digit OCR fails the check.
         entities.extend(_id18_from_field_label(ocr_dict, entities, prepared.size, scale=scale))
+    if engine.category_enabled("出生日期") and ocr_dict:
+        _cover_birth_fields(ocr_dict, entities, prepared.size, scale)
+        if (not any(item["category"] == "出生日期" for item in entities)
+                and min(prepared.size) >= 800 and len(re.findall("[一-鿿]", ocr_text)) < 10):
+            entities.extend(_sideways_fields(prepared, engine))
     if visual:
         entities.extend(visual_entities(prepared, engine))
     return entities
@@ -206,6 +211,72 @@ def _iter_ocr_words(ocr_dict: dict) -> list[tuple[tuple[int, int, int, int], str
     return words
 
 
+def _cover_birth_fields(data, entities, size, scale):
+    """Cover the printed value when a line or stamp breaks the date digits."""
+    from doc_redactor.geometry import clip_box
+
+    words = _iter_ocr_words(data)
+    for index, (first, token) in enumerate(words):
+        if not token.startswith("出"):
+            continue
+        label = ""
+        for box, part in words[index:index + 6]:
+            if not _same_line_box(first, box):
+                break
+            label += part
+            if not re.fullmatch(r"出生(?:日期|年月日?)[:：;；]?", label):
+                continue
+            height = first[3]
+            left = box[0] + box[2]
+            # Allow a gap before an underlined date. A neighbouring field
+            # on the same row bounds the mask, even on a two-column scan.
+            right = left + 12 * height
+            for other, text in words[index+1:]:
+                if other[0] <= left or not _same_line_box(first, other):
+                    continue
+                if re.match(r"性别|姓名|民族|籍贯|签发|有效|证件|工作|电话", text):
+                    right = min(right, other[0])
+                elif text in ("月", "日") and other[0] < left + 28 * height:
+                    right = max(right, other[0] + other[2] + height // 3)
+            raw = (left, first[1] - height // 3, right - left, int(height * 1.75))
+            field = clip_box(tuple(round(v * scale) for v in raw), *size)
+            if field:
+                for item in entities:
+                    if item["category"] == "出生日期" and any(_boxes_overlap(field, b) for b in item["boxes"]):
+                        item["boxes"].append(field)
+                        break
+                else:
+                    entities.append(dict(category="出生日期", text="出生日期", boxes=[field], start=0, end=0))
+            break
+
+
+def _sideways_fields(image, engine):
+    """Retry sparse, sideways certificate text at reading resolution."""
+    import pytesseract
+    from doc_redactor.detectors import map_box_from_rotated
+    from doc_redactor.idcard import ID18_NAME
+
+    small = image.copy()
+    small.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
+    for angle in (90, 270):
+        work = small.rotate(angle, expand=True).convert("L").filter(ImageFilter.GaussianBlur(1))
+        data = pytesseract.image_to_data(work, lang=_OCR_LANG, config="--psm 11",
+                                        output_type=pytesseract.Output.DICT)
+        found = []
+        scale = image.height / work.width
+        size = (image.height, image.width)
+        _cover_birth_fields(data, found, size, scale)
+        if engine.category_enabled(ID18_NAME):
+            text = " ".join(data["text"])
+            found.extend(_id18_from_ocr_dict(text, data, found, size, scale=scale))
+            found.extend(_id18_from_field_label(data, found, size, scale=scale))
+        if found:
+            for item in found:
+                item["boxes"] = [map_box_from_rotated(box, angle, *image.size) for box in item["boxes"]]
+            return found
+    return []
+
+
 _ID18_LABEL_ANCHORS = ("身份证号", "身份证", "身份")
 _ID18_LABEL_CONTINUATIONS = frozenset({"证", "号", "证号", "号码"})
 
@@ -329,6 +400,33 @@ def _id18_from_field_label(
     return added
 
 
+def _number_strips(image: Image.Image):
+    """Pack long text rows for digit retries, keeping their source coordinates."""
+    import cv2
+    import numpy as np
+
+    gray = np.asarray(image.convert("L"))
+    ink = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                cv2.THRESH_BINARY_INV, 31, 12)
+    gap = max(21, image.width // 70)
+    joined = cv2.morphologyEx(ink, cv2.MORPH_CLOSE, np.ones((3, gap), np.uint8))
+    contours, _ = cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    strips = []
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        if h < 7 or w < max(80, 5 * h):
+            continue
+        # A straight border cannot contain a number.
+        if np.count_nonzero(np.diff(ink[y:y+h, x:x+w], axis=1)) < 8 * h:
+            continue
+        pad = h // 2
+        rect = (max(0, x-pad), max(0, y-pad), min(image.width, x+w+pad), min(image.height, y+h+pad))
+        crop = image.crop(rect)
+        width = round(64 * crop.width / crop.height)
+        strips.append((rect, crop.resize((width, 64), Image.Resampling.LANCZOS)))
+    return strips
+
+
 def detect_id18_boxes(image: Image.Image) -> list[tuple[tuple[int, int, int, int], str]]:
     """Locate checksum-valid 18-digit numbers on a raster, including rotated pages."""
     import pytesseract
@@ -361,13 +459,10 @@ def detect_id18_boxes(image: Image.Image) -> list[tuple[tuple[int, int, int, int
         strokes = cv2.morphologyEx(inv, cv2.MORPH_OPEN, kernel)
         cleaned = cv2.bitwise_or(binary, strokes)
         out.append(Image.fromarray(cleaned).convert("RGB"))
-        if min(src.size) < 1400:
-            scale = 1600 / min(src.size)
-            out.append(src.resize((int(src.width * scale), int(src.height * scale)), Image.Resampling.LANCZOS))
         return out
 
-    def boxes_from(src: Image.Image, base: Image.Image, config: str) -> list[tuple[tuple[int, int, int, int], str]]:
-        data = pytesseract.image_to_data(src, lang=_OCR_LANG, config=config, output_type=pytesseract.Output.DICT)
+    def boxes_from(src: Image.Image, config: str) -> list[tuple[tuple[int, int, int, int], str]]:
+        data = pytesseract.image_to_data(src, lang="eng", config=config, output_type=pytesseract.Output.DICT)
         texts = data.get("text") or []
         n = len(texts)
         items = []
@@ -397,8 +492,6 @@ def detect_id18_boxes(image: Image.Image) -> list[tuple[tuple[int, int, int, int
             if not placed:
                 lines.append([item])
         hits = []
-        sx = base.width / src.width
-        sy = base.height / src.height
         for line in lines:
             line.sort(key=lambda item: item[0][0])
             compact = "".join(text for _box, text in line)
@@ -417,12 +510,6 @@ def detect_id18_boxes(image: Image.Image) -> list[tuple[tuple[int, int, int, int
                     y1 = max(b[1] + b[3] for b in group)
                     pad = 3
                     box = clip_box((x0 - pad, y0 - pad, x1 - x0 + 2 * pad, y1 - y0 + 2 * pad), src.width, src.height)
-                    if box and (sx != 1 or sy != 1):
-                        box = clip_box(
-                            (int(box[0] * sx), int(box[1] * sy), int(box[2] * sx), int(box[3] * sy)),
-                            base.width,
-                            base.height,
-                        )
                     if box:
                         hits.append((box, window))
                     index += 18
@@ -431,23 +518,31 @@ def detect_id18_boxes(image: Image.Image) -> list[tuple[tuple[int, int, int, int
         return hits
 
     digits = "--psm 6 -c tessedit_char_whitelist=0123456789Xx"
-    # Cheap cascade: upright original and CLAHE first, then contrast / strike
-    # removal, then the other three orientations. Stop at the first hit so a
-    # page with no ID number does not run every variant.
-    for angle in (0, 90, 180, 270):
+    for angle in (0, 90):
         work = prepared if angle == 0 else prepared.rotate(angle, expand=True)
-        vars_ = variants(work)
-        order = range(len(vars_))
-        if angle != 0:
-            # Rotated pages: CLAHE (index 1) is the usual win; skip upscale unless needed.
-            order = [i for i in (1, 0, 2, 3) if i < len(vars_)]
-        for v_index in order:
-            for box, snippet in boxes_from(vars_[v_index], work, digits):
-                mapped = box if angle == 0 else map_box_from_rotated(box, angle, orig_w, orig_h)
-                if mapped:
-                    found.append((mapped, snippet))
-            if found:
-                break
+        strips = _number_strips(work)
+        if not strips:
+            continue
+        for offset in range(0, len(strips), 64):
+            batch = strips[offset:offset + 64]
+            canvas = Image.new("RGB", (max(row.width for _, row in batch), 64 * len(batch)), "white")
+            for index, (_, row) in enumerate(batch):
+                canvas.paste(row, (0, 64 * index))
+            for variant in variants(canvas):
+                for turn in (0, 180):
+                    view = variant if not turn else variant.rotate(turn)
+                    for box, snippet in boxes_from(view, digits):
+                        x, y, w, h = map_box_from_rotated(box, turn, *canvas.size)
+                        index = (y + h // 2) // 64
+                        (left, top, right, bottom), row = batch[index]
+                        sx, sy = (right - left) / row.width, (bottom - top) / 64
+                        source = (left + int(x * sx), top + int((y - index * 64) * sy),
+                                  int(w * sx) + 2, int(h * sy) + 2)
+                        mapped = map_box_from_rotated(source, angle, orig_w, orig_h)
+                        if mapped:
+                            found.append((mapped, snippet))
+                if found:
+                    break
         if found:
             break
     # Dedupe by box overlap.

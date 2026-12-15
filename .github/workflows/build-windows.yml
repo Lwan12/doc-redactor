@@ -91,7 +91,7 @@ jobs:
         run: >-
           python -m pytest -q tests/test_gui_layout.py
           -k "windows_startup_window or workflow_controls_fit or canvas_zoom_keeps
-          or start_scan_is_visible or rule_settings_reachable"
+          or start_scan_is_visible or rule_settings_reachable or share_bottom_right"
 
       - name: Wrap tesseract.exe for a Chinese install path
         shell: pwsh

@@ -234,9 +234,13 @@ def rules_equivalent(left: Rule, right: Rule) -> bool:
     )
 
 
-def changed_from_defaults(rules: list[Rule]) -> tuple[int, int]:
+def changed_from_defaults(rules: list[Rule], *, desktop: bool = False) -> tuple[int, int]:
     """N = extras + modified + missing defaults. X = factory default count."""
     defaults = default_rules()
+    if desktop:
+        from doc_redactor.ruleset import RuleSet
+
+        defaults = RuleSet.desktop(defaults).rules
     x = len(defaults)
     by_name = {rule.name: rule for rule in defaults}
     seen: set[str] = set()

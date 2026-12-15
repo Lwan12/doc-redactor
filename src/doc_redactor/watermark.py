@@ -1,4 +1,4 @@
-"""Fixed 「已脱敏」 diagonal watermark for written PDF pages and raster images."""
+"""Single screening result at the top of each displayed page."""
 
 from __future__ import annotations
 
@@ -6,60 +6,29 @@ from io import BytesIO
 
 from PIL import Image
 
-WATERMARK_TEXT = "已脱敏"
-# Light gray, about 45 degrees, translucent; must not hide remaining text.
-_COLOR = (0.45, 0.45, 0.45)
-_OPACITY = 0.16
-_ANGLE = 45
-_FONTSIZE = 28
-_STEP_X = 220
-_STEP_Y = 160
+from doc_redactor.output_names import SENSITIVE
 
-
-def _cjk_fontname() -> str:
-    return "china-s"
+WATERMARK_TEXT = SENSITIVE
 
 
 def apply_pdf_watermark(document, text: str = WATERMARK_TEXT) -> None:
-    """Stamp every page. Call after hidden-data cleanup, before save."""
     for page in document:
         _stamp_page(page, text)
 
 
-def _stamp_page(page, text: str) -> None:
+def _stamp_page(page, text: str, *, raster: bool = False) -> None:
     import pymupdf
 
-    rect = page.rect
-    # Tile in a band larger than the page so rotated glyphs still cover corners.
-    start_x = rect.x0 - _STEP_X
-    start_y = rect.y0 - _STEP_Y
-    end_x = rect.x1 + _STEP_X
-    end_y = rect.y1 + _STEP_Y
-    matrix = pymupdf.Matrix(_ANGLE)
-    y = start_y
-    row = 0
-    while y < end_y:
-        x = start_x + (row % 2) * (_STEP_X / 2)
-        while x < end_x:
-            point = pymupdf.Point(x, y)
-            kwargs = dict(
-                fontsize=_FONTSIZE,
-                fontname=_cjk_fontname(),
-                color=_COLOR,
-                morph=(point, matrix),
-                overlay=True,
-            )
-            try:
-                page.insert_text(point, text, fill_opacity=_OPACITY, render_mode=0, **kwargs)
-            except TypeError:
-                page.insert_text(point, text, **kwargs)
-            x += _STEP_X
-        y += _STEP_Y
-        row += 1
+    width, height = page.rect.width, page.rect.height
+    size = min(max(14, width / 75) if raster else 9, width / (len(text) + 2), height / 5)
+    baseline = min(height / 5, max(46, size * 1.6)) if raster else size * 1.6
+    point = pymupdf.Point((width - len(text) * size) / 2, baseline)
+    page.insert_text(point * page.derotation_matrix, text, rotate=page.rotation,
+                     fontsize=size, fontname="china-s", color=(0.35, 0.35, 0.35))
 
 
 def apply_image_watermark(image: Image.Image, text: str = WATERMARK_TEXT) -> Image.Image:
-    """Burn the same tiled watermark into a raster image via PyMuPDF."""
+    """Burn the same header into a raster image via PyMuPDF."""
     import pymupdf
 
     rgb = image.convert("RGB")
@@ -70,7 +39,7 @@ def apply_image_watermark(image: Image.Image, text: str = WATERMARK_TEXT) -> Ima
         stream = BytesIO()
         rgb.save(stream, format="PNG")
         page.insert_image(page.rect, stream=stream.getvalue())
-        _stamp_page(page, text)
+        _stamp_page(page, text, raster=True)
         pix = page.get_pixmap(alpha=False)
         stamped = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
     finally:

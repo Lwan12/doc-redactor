@@ -7,6 +7,7 @@ import tkinter as tk
 from tkinter import ttk
 
 from doc_redactor.gui.theme import (
+    action_footer,
     BG_INSET,
     BG_PAGE,
     BG_SURFACE,
@@ -164,7 +165,6 @@ class RulesView:
         head.pack(fill="x")
         inner = tk.Frame(head, bg=BG_SURFACE)
         inner.pack(fill="x", padx=12, pady=8)
-        ttk.Button(inner, text="‹ 返回", command=self.app.rules_back).pack(side="left")
         tk.Label(inner, text=title, bg=BG_SURFACE, fg=INK, font=fonts["title"]).pack(side="left", padx=12)
         if self.app.save_failed and self.app.rules_page == "list":
             fail = tk.Frame(self.frame, bg="#fdf1e5")
@@ -313,10 +313,7 @@ class RulesView:
             fg=INK2,
             font=fonts["small"],
         ).pack(anchor="w", pady=(8, 0))
-        foot = tk.Frame(self.frame, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
-        foot.pack(fill="x")
-        inner = tk.Frame(foot, bg=BG_SURFACE)
-        inner.pack(fill="x", padx=12, pady=8)
+        inner, actions = action_footer(self.frame)
         tk.Label(
             inner,
             text=MSG_PERSIST_FOOT,
@@ -327,7 +324,8 @@ class RulesView:
             wraplength=680,
             justify="left",
         ).pack(side="left", fill="x", expand=True)
-        ttk.Button(inner, text=MSG_OPEN_DIR, command=self.app.open_settings_location).pack(side="right")
+        ttk.Button(actions, text="‹ 返回", command=self.app.rules_back).pack(side="right")
+        ttk.Button(actions, text=MSG_OPEN_DIR, command=self.app.open_settings_location).pack(side="right", padx=(0, 8))
         if self.app.settings_open_msg:
             tk.Label(
                 inner,
@@ -509,10 +507,7 @@ class RulesView:
             font=fonts["small"],
         ).pack(fill="x", padx=10, pady=6)
 
-        foot = tk.Frame(self.frame, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
-        foot.pack(side="bottom", fill="x")
-        inner = tk.Frame(foot, bg=BG_SURFACE)
-        inner.pack(fill="x", padx=12, pady=8)
+        inner, actions = action_footer(self.frame)
         why = (
             "点「确定」后这条规则才会改好，并自动保存。没点之前，现有规则和原文件都不会变。"
             if ev.can_save
@@ -521,14 +516,14 @@ class RulesView:
         tk.Label(inner, text=why, bg=BG_SURFACE, fg=INK2, font=fonts["small"], wraplength=620, justify="left").pack(
             side="left"
         )
-        ttk.Button(inner, text="取消", command=self.app.cancel_rule_edit).pack(side="right")
         ttk.Button(
-            inner,
+            actions,
             text="确定",
             style="Primary.TButton",
             command=self.app.save_rule,
             state=("normal" if ev.can_save else "disabled"),
-        ).pack(side="right", padx=8)
+        ).pack(side="right", fill="y")
+        ttk.Button(actions, text="取消", command=self.app.cancel_rule_edit).pack(side="right", padx=(0, 8))
         body.pack(fill="both", expand=True)
 
     def _eval(self):
@@ -747,10 +742,7 @@ class RulesView:
                     font=fonts["small"],
                 ).pack(fill="x", anchor="w")
 
-        foot = tk.Frame(self.frame, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
-        foot.pack(fill="x")
-        inner = tk.Frame(foot, bg=BG_SURFACE)
-        inner.pack(fill="x", padx=12, pady=8)
+        inner, actions = action_footer(self.frame)
         name = form.get("name", "").strip()
         dup = form.get("index") is None and name in self.app.ruleset.names()
         if dup:
@@ -764,14 +756,14 @@ class RulesView:
         tk.Label(inner, text=why, bg=BG_SURFACE, fg=INK2, font=fonts["small"], wraplength=560, justify="left").pack(
             side="left"
         )
-        ttk.Button(inner, text="取消", command=self.app.cancel_rule_edit).pack(side="right")
         ttk.Button(
-            inner,
+            actions,
             text="确定",
             style="Primary.TButton",
             command=self.app.save_words,
             state=("disabled" if (not name or not words or dup) else "normal"),
-        ).pack(side="right", padx=8)
+        ).pack(side="right", fill="y")
+        ttk.Button(actions, text="取消", command=self.app.cancel_rule_edit).pack(side="right", padx=(0, 8))
 
     def _touch_words(self) -> None:
         self.app.root.after_idle(self.refresh)
@@ -863,10 +855,7 @@ class RulesView:
         n = sum(1 for item, on in zip(items, checked) if on and not item.is_subitem)
         sub_n = sum(1 for item, on in zip(items, checked) if on and item.is_subitem)
         extra = "，另选了备选子项 1 个" if sub_n else ""
-        foot = tk.Frame(self.frame, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
-        foot.pack(fill="x")
-        inner = tk.Frame(foot, bg=BG_SURFACE)
-        inner.pack(fill="x", padx=12, pady=8)
+        inner, actions = action_footer(self.frame)
         tk.Label(
             inner,
             text=f"已选 {n} / {len(mains)} 条{extra}。字母加数字是方案号清单的备选子项，不单独占条数。",
@@ -876,15 +865,15 @@ class RulesView:
             wraplength=620,
             justify="left",
         ).pack(side="left")
-        ttk.Button(inner, text="取消", command=lambda: self.app.show_rules_page("list")).pack(side="right")
         total = n + sub_n
         ttk.Button(
-            inner,
+            actions,
             text=f"添加到我的规则（{total} 条）",
             style="Primary.TButton",
             command=self.app.add_library,
             state=("normal" if total else "disabled"),
-        ).pack(side="right", padx=8)
+        ).pack(side="right", fill="y")
+        ttk.Button(actions, text="取消", command=lambda: self.app.show_rules_page("list")).pack(side="right", padx=(0, 8))
 
     def _import(self) -> None:
         self._head("导入规则")
@@ -900,11 +889,8 @@ class RulesView:
                 side="left", padx=12, pady=8
             )
             ttk.Button(bar, text="重新选择文件…", command=self.app.browse_import).pack(side="right", padx=8)
-            foot = tk.Frame(self.frame, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
-            foot.pack(fill="x")
-            inner = tk.Frame(foot, bg=BG_SURFACE)
-            inner.pack(fill="x", padx=12, pady=8)
-            ttk.Button(inner, text="返回", style="Primary.TButton", command=lambda: self.app.show_rules_page("list")).pack(
+            inner, actions = action_footer(self.frame)
+            ttk.Button(actions, text="返回", style="Primary.TButton", command=lambda: self.app.show_rules_page("list")).pack(
                 side="right"
             )
             return
@@ -966,10 +952,7 @@ class RulesView:
 
         box.bind("<<ComboboxSelected>>", apply_how)
         n = preview.will_import_count()
-        foot = tk.Frame(self.frame, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
-        foot.pack(fill="x")
-        inner = tk.Frame(foot, bg=BG_SURFACE)
-        inner.pack(fill="x", padx=12, pady=8)
+        inner, actions = action_footer(self.frame)
         tk.Label(
             inner,
             text=MSG_IMPORT_FOOT.format(n=n),
@@ -977,14 +960,14 @@ class RulesView:
             fg=INK2,
             font=fonts["small"],
         ).pack(side="left")
-        ttk.Button(inner, text="取消", command=lambda: self.app.show_rules_page("list")).pack(side="right")
         ttk.Button(
-            inner,
+            actions,
             text=f"确认导入（{n} 条）",
             style="Primary.TButton",
             command=self.app.confirm_import,
             state=("normal" if n else "disabled"),
-        ).pack(side="right", padx=8)
+        ).pack(side="right", fill="y")
+        ttk.Button(actions, text="取消", command=lambda: self.app.show_rules_page("list")).pack(side="right", padx=(0, 8))
 
 
     def heading_rects(self) -> list[tuple[int, int, int, int]]:

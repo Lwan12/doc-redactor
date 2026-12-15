@@ -2300,3 +2300,68 @@ def test_export_hit_list_keeps_user_filename_without_prefix(gui, tmp_path, monke
     assert not (tmp_path / "[已处理-非敏感] custom-hits.json").exists()
     payload = chosen.read_text(encoding="utf-8")
     assert "ABC-2026-001" not in payload
+
+
+# Screen, rightmost workflow action, enabled, adjacent secondary action.
+WORKFLOW_ACTIONS = (
+    ("main-empty", "下一步", False, None),
+    ("main-files", "下一步", True, None),
+    ("main-rules", "开始扫描", True, "‹ 返回选文件"),
+    ("main-running", "取消", True, None),
+    ("main-cancelled", "重新扫描", True, "‹ 返回选文件"),
+    ("main-rules-kept", "重新扫描", True, "‹ 返回选文件"),
+    ("main-rules-changed", "重新扫描", True, "‹ 返回选文件"),
+    ("res-pdf", "写出 ", True, "导出命中清单"),
+    ("res-allfail", "写出 ", False, "导出命中清单"),
+    ("res-partial", "打开输出文件夹", True, "重试失败的"),
+    ("res-written", "打开输出文件夹", True, "导出命中清单"),
+    ("rules-list", "‹ 返回", True, None),
+    ("rule-guess", "确定", True, "取消"),
+    ("rule-invalid", "确定", False, "取消"),
+    ("words-added", "确定", True, "取消"),
+    ("rules-lib", "添加到我的规则", True, "取消"),
+    ("rules-import", "确认导入", True, "取消"),
+    ("rules-import-fail", "返回", True, None),
+)
+
+
+def test_workflow_actions_share_bottom_right_corner(gui):
+    from tkinter import ttk
+
+    root = gui.root
+    errors = []
+    corner = None
+    for state, label, enabled, secondary in WORKFLOW_ACTIONS:
+        gui.apply_shoot_state(state)
+        _settle(gui)
+        if gui.screen == "main":
+            page = gui.main_view.rule_page if gui.main_step else gui.main_view.file_page
+        else:
+            page = gui.result_view.frame if gui.screen == "result" else gui.rules_view.frame
+        buttons = [w for w in _walk(page) if isinstance(w, ttk.Button) and w.winfo_ismapped()]
+        for frame in range(2):
+            _settle(gui)
+            action = next(w for w in buttons if str(w.cget("text")).startswith(label))
+            right = action.winfo_rootx() + action.winfo_width()
+            bottom = action.winfo_rooty() + action.winfo_height()
+            margins = (root.winfo_rootx() + root.winfo_width() - right,
+                       root.winfo_rooty() + root.winfo_height() - bottom)
+            if corner is None:
+                corner = margins
+            if margins != corner or not all(0 <= m <= action.winfo_height() for m in margins):
+                errors.append((state, frame, "右下边距", margins, corner))
+            if action.instate(["!disabled"]) != enabled:
+                errors.append((state, "按钮启用状态", label))
+            group = [action]
+            if secondary:
+                other = next(w for w in buttons if str(w.cget("text")) == secondary)
+                group.append(other)
+                if (other.winfo_rootx() + other.winfo_width() >= action.winfo_rootx()
+                        or other.winfo_rooty() != action.winfo_rooty()):
+                    errors.append((state, "辅助按钮应在主按钮左侧", secondary))
+            for button in group:
+                if (not _inside(button, root) or not _inside(button, button.master)
+                        or button.winfo_width() < button.winfo_reqwidth()
+                        or button.winfo_height() < button.winfo_reqheight()):
+                    errors.append((state, "按钮被裁切", button.cget("text")))
+    assert not errors, errors

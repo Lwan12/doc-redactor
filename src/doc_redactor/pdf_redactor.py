@@ -594,9 +594,10 @@ def redact_pdf(
             append_legend(document, legend_lines(stats.used))
         clear_pdf_hidden(document)
         if add_watermark and counts:
+            from doc_redactor.output_names import REVIEW, SENSITIVE
             from doc_redactor.watermark import apply_pdf_watermark
 
-            apply_pdf_watermark(document)
+            apply_pdf_watermark(document, REVIEW if image_counts.skipped_images else SENSITIVE)
         dest.parent.mkdir(parents=True, exist_ok=True)
         document.save(dest, garbage=4, clean=True)
     finally:

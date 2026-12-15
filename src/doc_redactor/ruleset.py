@@ -431,7 +431,29 @@ def word_dup_message(skipped: list[str], added: list[str]) -> str:
     return text
 
 
+def birth_date_rule() -> Rule:
+    # Look behind the value so the field name remains readable.
+    label = (r"(?:出\s*生(?:\s*年\s*月(?:\s*日)?|\s*日\s*期|\s*年\s*份?|\s*日)?"
+             r"|\bDOB|\bDate\s+of\s+Birth)")
+    year = r"(?:19|20)\d{2}"
+    sep = r"\s*[-./]\s*"
+    value = (rf"(?:{year}(?:\s*年(?:\s*\d{{1,2}}\s*月(?:\s*\d{{1,2}}\s*日?)?)?"
+             rf"|{sep}\d{{1,2}}(?:{sep}\d{{1,2}})?|\d{{2,4}})?"
+             rf"|\d{{1,2}}{sep}\d{{1,2}}{sep}{year})(?!\d)")
+    return Rule(name="出生日期", kind=KIND_PATTERN, examples=["出生年月：1997.09.19"],
+                pattern=rf"(?<={label}\s*[:：;；]?\s*){value}")
+
+
 class RuleSet:
+    @classmethod
+    def desktop(cls, rules: list[Rule]) -> RuleSet:
+        result = cls(rules)
+        birth = birth_date_rule()
+        if result.find_index(birth.name) is None:
+            result.rules.append(birth)
+        return result
+
+
     def __init__(self, rules: list[Rule] | None = None, *, clock=time.monotonic) -> None:
         self.rules: list[Rule] = list(rules or [])
         self._clock = clock
@@ -526,9 +548,9 @@ class RuleSet:
             return
         self.rules = default_rules()
 
-    def restore_defaults(self, *, label: str) -> None:
+    def restore_defaults(self, *, label: str, desktop: bool = False) -> None:
         self._push(label)
-        self.rules = default_rules()
+        self.rules = RuleSet.desktop(default_rules()).rules if desktop else default_rules()
 
     def to_engine(self) -> RedactionEngine:
         regex_rules: list[RegexRule] = []

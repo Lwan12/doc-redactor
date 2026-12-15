@@ -49,6 +49,19 @@ MONO_CANDIDATES = (
 MARKERS = "①②③④⑤⑥⑦⑧⑨⑩"
 
 
+def action_footer(parent) -> tuple[tk.Frame, tk.Frame]:
+    """Reserve the bottom-right corner before laying out variable-length hints."""
+    foot = tk.Frame(parent, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
+    foot.pack(side="bottom", fill="x")
+    inner = tk.Frame(foot, bg=BG_SURFACE)
+    inner.pack(fill="x", padx=12, pady=8)
+    actions = tk.Frame(inner, bg=BG_SURFACE)
+    actions.pack(side="right", anchor="s", padx=(12, 0))
+    info = tk.Frame(inner, bg=BG_SURFACE)
+    info.pack(side="left", fill="x", expand=True)
+    return info, actions
+
+
 def pick_family(available: set[str], candidates: tuple[str, ...]) -> str:
     lowered = {name.lower(): name for name in available}
     for name in candidates:
