@@ -83,7 +83,7 @@ ZOOM_CHOICES = ("适应窗口", "100%", "150%", "200%")
 ZOOM_FACTORS = {"适应窗口": None, "100%": 1.0, "150%": 1.5, "200%": 2.0}
 MIN_MANUAL_BOX = 8
 CANVAS_LEGEND = (
-    "实线框 + ① = 自动命中　　虚线框 +「手」= 手动涂黑　　黄框 = 当前选中　　浅灰框 = 已取消，写出时不涂"
+    "实线框 + ① = 自动命中　　虚线框 +「手」= 手动遮盖　　黄框 = 当前选中　　浅灰框 = 已取消，写出时不涂"
 )
 
 
@@ -722,7 +722,7 @@ class ResultView:
                     controls, text="画框", value="orig", variable=mode, command=lambda: self._set_mode(mode.get())
                 ).pack(side="left", padx=(8, 0))
                 ttk.Radiobutton(
-                    controls, text="涂黑后", value="after", variable=mode, command=lambda: self._set_mode(mode.get())
+                    controls, text="遮盖后", value="after", variable=mode, command=lambda: self._set_mode(mode.get())
                 ).pack(side="left")
             else:
                 if _uses_page_canvas(self.app, scan):
@@ -730,7 +730,7 @@ class ResultView:
                         controls, text="页面图版", value="orig", variable=mode, command=lambda: self._set_mode(mode.get())
                     ).pack(side="left", padx=(8, 0))
                     ttk.Radiobutton(
-                        controls, text="涂黑后", value="after", variable=mode, command=lambda: self._set_mode(mode.get())
+                        controls, text="遮盖后", value="after", variable=mode, command=lambda: self._set_mode(mode.get())
                     ).pack(side="left")
                 else:
                     ttk.Radiobutton(
@@ -1373,7 +1373,7 @@ class ResultView:
         result = confirm_dialog(
             self.app.root,
             "清空本页手框",
-            f"要清空这一页上的 {n} 个手动涂黑框吗？自动命中的框不会动。",
+            f"要清空这一页上的 {n} 个手动遮盖框吗？自动命中的框不会动。",
             [("取消", "cancel", False), ("清空", "ok", True)],
         )
         if result == "ok":
@@ -1488,7 +1488,7 @@ class ResultView:
         x2, y2 = x1 + width * scale, y1 + height * scale
         fill = ""
         if hit.enabled and (self.app.preview_mode == "after" or self.app.hide_text):
-            fill = "#000000"
+            fill = "#ffffff"
         selected = self.app.current_hit == hit.hit_id
         if not hit.enabled:
             outline, width_px, dash = PLACE, 2, None

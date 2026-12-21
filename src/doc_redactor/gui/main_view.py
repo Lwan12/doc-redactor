@@ -416,7 +416,7 @@ class MainView:
         water_hint.configure(
             text="\n".join(
                 wrap_lines(
-                    "打开后，PDF 每页和图片顶部会标注敏感、非敏感或需复核。Word 和表格仅在文件名中标注。",
+                    "打开后，PDF 每页和图片顶部会以英文标注筛查说明和处理时间。Word 和表格仅在文件名中标注。",
                     260,
                     measure,
                 )
@@ -432,7 +432,7 @@ class MainView:
                 "命中的内容会换成该类的占位符\n"
                 "(可在规则设置里改)；\n"
                 "PDF 里位置窄时会先缩小，还放不下就换成短码；\n"
-                "图片会涂黑。"
+                "图片用白色遮盖。"
             ),
             bg=BG_SURFACE,
             fg=INK2,

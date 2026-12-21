@@ -29,6 +29,7 @@ from doc_redactor.leak_check import MSG_NO_HITS, LeakedText, gate_output
 from doc_redactor.output_names import (
     NO_MATCH, REVIEW, SENSITIVE, classified_prefix, destination_for, report_for, sanitize_output_prefix,
 )
+from doc_redactor.export_style import pdf_fill
 from doc_redactor.image_redactor import (
     WriteBlocked,
     _format_for_suffix,
@@ -1212,7 +1213,7 @@ def _write_pdf(
         order = list(getattr(engine, "category_order", []) or [])
         items = []
         for hit in scan.enabled_hits:
-            # Image hits are black boxes. They have no text rectangle.
+            # Image hits are pixel boxes. They have no text rectangle.
             if not hit.rects or hit.unit.startswith(("pdfimg:", "pdfinline:", "pdfpage:")):
                 continue
             items.append((hit.page, list(hit.rects), hit.category, hit.text))
@@ -1273,7 +1274,7 @@ def _write_pdf(
 
 
 def _paint_pdf_page_hits(document, scan: FileScan) -> None:
-    """Black-box page-level hits (QR, photo, manual) in redaction space."""
+    """Mask page-level hits (QR, photo, manual) in redaction space."""
     import pymupdf
 
     from doc_redactor.detectors import PHOTO_NAME, QR_NAME
@@ -1291,7 +1292,7 @@ def _paint_pdf_page_hits(document, scan: FileScan) -> None:
             continue
         page = document[page_index]
         for rect in rects:
-            page.add_redact_annot(pymupdf.Rect(rect), fill=(0, 0, 0), cross_out=False)
+            page.add_redact_annot(pymupdf.Rect(rect), fill=pdf_fill(), cross_out=False)
         page.apply_redactions()
 
 

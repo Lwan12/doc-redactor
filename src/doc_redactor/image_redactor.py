@@ -2,7 +2,7 @@
 
 ImageAnalyzerEngine / ImageRedactorEngine receive this project's AnalyzerEngine,
 so OCR does not construct the default engine and does not download a spaCy model.
-Language is chi_sim+eng. Hits are painted black.
+Language is chi_sim+eng. Hits are replaced with opaque pixels.
 """
 
 from __future__ import annotations
@@ -12,9 +12,10 @@ import json
 import re
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageFilter
 
 from doc_redactor.engine import RedactionEngine
+from doc_redactor.export_style import is_certificate_export
 from doc_redactor.tesseract_cmd import find_tesseract, require_tesseract
 
 _OCR_LANG = "chi_sim+eng"
@@ -69,6 +70,8 @@ def analyze_image_entities(
             entities.extend(_id18_image_entities(prepared, entities))
         # Field label is enough to paint the value even when digit OCR fails the check.
         entities.extend(_id18_from_field_label(ocr_dict, entities, prepared.size, scale=scale))
+        if not any(item["category"] == ID18_NAME for item in entities):
+            entities.extend(_retry_id_rows(prepared))
     if engine.category_enabled("出生日期") and ocr_dict:
         _cover_birth_fields(ocr_dict, entities, prepared.size, scale)
         if (not any(item["category"] == "出生日期" for item in entities)
@@ -133,7 +136,7 @@ def _id18_from_ocr_dict(
     already = [box for item in existing if item.get("category") == ID18_NAME for box in item.get("boxes") or []]
     width, height = size
     added = []
-    pad = 6
+    pad = 2
     for start, end in spans:
         group = [box for s, e, box in intervals if box and e > start and s < end]
         if not group:
@@ -299,6 +302,12 @@ def _id18_from_field_label(
     if not ocr_dict:
         return []
     words = _iter_ocr_words(ocr_dict)
+    # Chinese OCR may emit one character per token.
+    for i, (first, text) in enumerate(words[:-1]):
+        second, part = words[i + 1]
+        if (text == "身" and part.startswith("份") and _same_line_box(first, second)
+                and 0 < second[0] - first[0] <= 2 * first[3]):
+            words[i + 1] = (second, text + part)
     anchors = [(box, text) for box, text in words if any(marker in text for marker in _ID18_LABEL_ANCHORS)]
     if not anchors:
         return []
@@ -354,7 +363,9 @@ def _id18_from_field_label(
         column_x = None
         cursor = label_right
         for box in candidates:
-            if box[0] - cursor > gap_limit:
+            if box[0] - cursor > gap_limit and not (
+                not value_boxes and box[0] - cursor <= 5 * label_h and box[2] >= 4 * label_h
+            ):
                 column_x = box[0]
                 break
             value_boxes.append(box)
@@ -375,7 +386,7 @@ def _id18_from_field_label(
         if right <= label_right + 8:
             continue
         # Values are often a little taller/lower than the label glyphs.
-        vpad = max(6, int(0.4 * label_h))
+        vpad = max(1, round(0.10 * label_h))
         box = clip_box((label_right, top - vpad, right - label_right, bottom - top + 2 * vpad), clip_w, clip_h)
         if box and scale != 1:
             box = clip_box(
@@ -425,6 +436,39 @@ def _number_strips(image: Image.Image):
         width = round(64 * crop.width / crop.height)
         strips.append((rect, crop.resize((width, 64), Image.Resampling.LANCZOS)))
     return strips
+
+
+def _retry_id_rows(image: Image.Image) -> list[dict]:
+    """Read a short label and its separated, faint number as a single row."""
+    import pytesseract
+
+    if image.width < 240 or image.height < 120:
+        return []
+    found = []
+    for (x, y, end, base), _ in _number_strips(image):
+        height = base - y
+        if not 5 * height <= end - x <= 12 * height:
+            continue
+        # The label can be too fragmented to form a strip of its own.
+        left = max(0, x - 5 * height)
+        pad = int(height * 0.15)
+        top = max(0, y - pad)
+        row = image.crop((left, top, end, min(image.height, base + pad)))
+        data = pytesseract.image_to_data(row, lang=_OCR_LANG, config="--psm 7",
+                                         output_type=pytesseract.Output.DICT)
+        for hit in _id18_from_field_label(data, [], row.size):
+            # Keep the whole digit run even when OCR loses the last few digits.
+            bx, by, w, h = hit["boxes"][0]
+            start = left + bx
+            if start < x and start + w > x:
+                inset = height // 4
+                upper = min(top + by, y + inset)
+                lower = max(top + by + h, base - inset)
+                hit["boxes"] = [(start, upper, end - start, lower - upper)]
+            else:
+                hit["boxes"] = [(start, top + by, w, h)]
+            found.append(hit)
+    return found
 
 
 def detect_id18_boxes(image: Image.Image) -> list[tuple[tuple[int, int, int, int], str]]:
@@ -602,8 +646,8 @@ def visual_entities(image: Image.Image, engine: RedactionEngine, *, page: int = 
     return entities
 
 
-def _box_black_ratio(image: Image.Image, box: tuple[int, int, int, int]) -> float:
-    """Fraction of near-black pixels in a box (already-redacted regions score high)."""
+def _box_painted_ratio(image: Image.Image, box: tuple[int, int, int, int]) -> float:
+    """Detect already painted regions on the second PDF pass."""
     import numpy as np
 
     left, top, width, height = box
@@ -613,6 +657,10 @@ def _box_black_ratio(image: Image.Image, box: tuple[int, int, int, int]) -> floa
     arr = np.asarray(crop)
     if arr.size == 0:
         return 0.0
+    # Only a completely blank white area is safe to skip. Faint numbers
+    # on white paper may occupy a very small fraction of the rectangle.
+    if is_certificate_export() and arr.min() == 255:
+        return 1.0
     return float((arr < 40).mean())
 
 
@@ -642,7 +690,7 @@ def page_pixmap_id_entities(
             continue
         boxes = []
         for box in entity.get("boxes") or []:
-            if skip_black is not None and _box_black_ratio(prepared, box) >= skip_black:
+            if skip_black is not None and _box_painted_ratio(prepared, box) >= skip_black:
                 continue
             boxes.append(box)
         if not boxes:
@@ -702,14 +750,13 @@ def _halve_box(box: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
 
 def paint_image_boxes(image: Image.Image, boxes: list[tuple[int, int, int, int]], pad: int = _PAD) -> Image.Image:
     prepared = _to_rgb(image)
-    class _Box:
-        def __init__(self, left, top, width, height):
-            self.left = left
-            self.top = top
-            self.width = width
-            self.height = height
-
-    _paint_padding(prepared, [_Box(*box) for box in boxes], pad)
+    if pad <= 0:
+        return prepared
+    fill = "white" if is_certificate_export() else "black"
+    if is_certificate_export():
+        pad = min(pad, 2)
+    for left, top, width, height in boxes:
+        prepared.paste(fill, (left - pad, top - pad, left + width + pad, top + height + pad))
     return prepared
 
 
@@ -803,19 +850,6 @@ def _counts_from_boxes(boxes) -> dict[str, int]:
         seen.add(key)
         counts[box.entity_type] = counts.get(box.entity_type, 0) + 1
     return counts
-
-
-def _paint_padding(image: Image.Image, boxes, pad: int) -> None:
-    if pad <= 0 or not boxes:
-        return
-    draw = ImageDraw.Draw(image)
-    width, height = image.size
-    for box in boxes:
-        x0 = max(0, int(box.left) - pad)
-        y0 = max(0, int(box.top) - pad)
-        x1 = min(width, int(box.left) + int(box.width) + pad)
-        y1 = min(height, int(box.top) + int(box.height) + pad)
-        draw.rectangle([x0, y0, x1, y1], fill=(0, 0, 0))
 
 
 def _to_rgb(image: Image.Image) -> Image.Image:
@@ -936,7 +970,7 @@ MSG_BAD_IMAGE_AT = "第 {page} 页图 {index} 打不开，没法检查，未写�
 MSG_OCR_FAILED_AT = "第 {page} 页图 {index} 识别文字时出错，没法检查，未写出"
 MSG_OCR_SKIPPED_AT = "第 {page} 页图 {index} 识别文字时出错，图片保留原样，需人工检查"
 MSG_VECTOR = "有 {n} 张矢量图（EMF、WMF 等），没法检查其中文字，未写出"
-MSG_INLINE_FAILED = "有 {n} 张内嵌图没能涂黑，未写出"
+MSG_INLINE_FAILED = "有 {n} 张内嵌图没能遮盖，未写出"
 
 _NO_OCR_PATTERN = re.compile(re.escape(MSG_NO_OCR).replace(re.escape("{n}"), r"\d+"))
 

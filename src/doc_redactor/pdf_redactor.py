@@ -1,4 +1,4 @@
-"""Redact PDF text by deletion, and raster images by OCR plus black boxes.
+"""Redact PDF text by deletion, and raster images by OCR plus opaque masks.
 
 PDF placeholders stay on one line. The full label shrinks down to 6pt.
 If it still does not fit, the category's short code is used. If that does
@@ -18,6 +18,7 @@ import pymupdf
 from PIL import Image
 
 from doc_redactor.engine import Hit, RedactionEngine, merge_counts
+from doc_redactor.export_style import pdf_fill
 from doc_redactor.image_redactor import (
     MSG_BAD_IMAGE,
     MSG_INLINE_FAILED,
@@ -1418,14 +1419,14 @@ def _redact_page_visuals(document, engine: RedactionEngine) -> dict[str, int]:
         entities = visual_entities(image, engine, page=page.number + 1) if want_visual else []
         if needs_id_ocr:
             # Page render OCR catches ID numbers that embedded-xref OCR missed
-            # (color space / scale). Skip boxes already black from image replacement.
+            # (color space / scale). Skip boxes already painted from image replacement.
             entities = list(entities) + page_pixmap_id_entities(image, engine, skip_black=0.85)
         if not entities:
             continue
         for entity in entities:
             for box in entity["boxes"]:
                 rect = pixmap_box_to_pdf_rect(page, box, DETECT_DPI)
-                page.add_redact_annot(pymupdf.Rect(rect), fill=(0, 0, 0), cross_out=False)
+                page.add_redact_annot(pymupdf.Rect(rect), fill=pdf_fill(), cross_out=False)
             counts[entity["category"]] = counts.get(entity["category"], 0) + 1
         page.apply_redactions()
     return counts
@@ -1630,7 +1631,7 @@ def paint_inline_images(page, jobs, *, protected_rects=()) -> None:
 
     ``jobs`` is (image info, pixel size, pixel boxes). MuPDF blanks the
     image samples under each redaction box (PDF_REDACT_IMAGE_PIXELS) and the
-    box is filled black. Text and vector art are left alone. Afterwards the
+    box is filled with an opaque color. Text and vector art are left alone. Afterwards the
     inline images are decoded again: a box whose pixels are not uniform
     means the burn failed, and the file is not written.
     """
@@ -1643,7 +1644,7 @@ def paint_inline_images(page, jobs, *, protected_rects=()) -> None:
             if any(pymupdf.Rect(rect).intersects(area) for area in protected_rects):
                 # MuPDF would also burn an overlapping skipped picture.
                 raise WriteBlocked(MSG_INLINE_FAILED.format(n=1))
-            page.add_redact_annot(pymupdf.Rect(rect), fill=(0, 0, 0), cross_out=False)
+            page.add_redact_annot(pymupdf.Rect(rect), fill=pdf_fill(), cross_out=False)
         placed.append((_inline_key(info), size, boxes))
     page.apply_redactions(
         images=pymupdf.PDF_REDACT_IMAGE_PIXELS,

@@ -37,7 +37,7 @@ ID18_NAME = "身份证号"
 ID15_NAME = "15 位旧身份证号"
 QR_NAME = "二维码"
 PHOTO_NAME = "证件照"
-MANUAL_NAME = "手动涂黑"
+MANUAL_NAME = "手动遮盖"
 HINT_ID15 = "默认不勾；身份证号没勾时不可勾"
 HINT_ID15_CELL = "⚠ 可能误伤 · [ID NUMBER]"
 # v1.0.6 library names. Missing names in an old settings file stay unchecked

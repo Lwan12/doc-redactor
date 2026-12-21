@@ -65,6 +65,7 @@ from doc_redactor.persist import (
     save_session,
     settings_dir,
 )
+from doc_redactor.export_style import certificate_export
 from doc_redactor.output_names import MSG_PREFIX_CLEANED, sanitize_output_prefix
 from doc_redactor.ruleset import (
     KIND_PATTERN,
@@ -1165,7 +1166,7 @@ class App:
             hit_id=next_id,
             category=MANUAL_NAME,
             text=f"{MANUAL_NAME} #{index}",
-            location=f"第 {page + 1} 页 · 手动涂黑 #{index}",
+            location=f"第 {page + 1} 页 · {MANUAL_NAME} #{index}",
             unit=unit,
             boxes=list(boxes),
             rects=list(rects),
@@ -1267,6 +1268,7 @@ class App:
                 hit.enabled = True
         self.refresh()
 
+    @certificate_export()
     def write_files(self, *, retry: bool = False) -> None:
         """Each write gets a new timestamp folder. Retry stays in that folder and skips successes."""
         if not write_allowed(has_fresh_scans=bool(self.scans)) or self.running:

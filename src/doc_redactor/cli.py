@@ -16,6 +16,7 @@ from doc_redactor.image_redactor import (
 )
 from doc_redactor.leak_check import LeakedText, NoHits, gate_output
 from doc_redactor.pdf_redactor import UnlocatedText, redact_pdf
+from doc_redactor.export_style import certificate_export
 from doc_redactor.output_names import MSG_PREFIX_CLEANED, destination_for, report_for, sanitize_output_prefix
 from doc_redactor.scan import KIND_SHEET, MSG_OPEN_FAIL, MSG_UNSUPPORTED, file_kind, scan_path, write_scans
 from doc_redactor.verify_output import (
@@ -183,18 +184,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--watermark",
         action="store_true",
         dest="add_watermark",
-        help="给写出的 PDF 和图片添加页顶处理标识（默认关闭）",
+        help="在写出的 PDF 和图片页顶添加英文筛查说明和处理时间（默认关闭）",
     )
     water.add_argument(
         "--no-watermark",
         action="store_false",
         dest="add_watermark",
-        help="不添加页顶处理标识（默认）",
+        help="不在页顶添加英文筛查说明和处理时间（默认）",
     )
     parser.set_defaults(add_watermark=False)
     return parser
 
 
+@certificate_export()
 def main(argv: list[str] | None = None) -> int:
     _utf8_stdio()
     parser = build_parser()

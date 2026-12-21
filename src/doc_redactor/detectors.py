@@ -323,8 +323,11 @@ def _photo_large_enough(box: tuple[int, int, int, int], width: int, height: int)
     return True
 
 
-def _yunet_faces(image: Image.Image, *, score: float, model_path: str | None) -> list[tuple[int, int, int, int]]:
+def _yunet_faces(
+    image: Image.Image, *, score: float, model_path: str | None, enlarged: bool = False
+) -> list[tuple[int, int, int, int]]:
     import cv2
+    import numpy as np
 
     array = _to_rgb_array(image)
     height, width = array.shape[0], array.shape[1]
@@ -339,8 +342,17 @@ def _yunet_faces(image: Image.Image, *, score: float, model_path: str | None) ->
     for face in faces:
         x, y, w, h = [int(round(v)) for v in face[:4]]
         box = clip_box((x, y, max(1, w), max(1, h)), width, height)
-        if box:
-            boxes.append(box)
+        if not box:
+            continue
+        if enlarged and face[-1] < 0.75:
+            # Enlarged paper grain and printed rules can resemble a face.
+            # Ignore the border and outlying strokes when checking contrast.
+            x, y, w, h = box
+            center = array[y + h//6:y + h - h//6, x + w//6:x + w - w//6]
+            low, high = np.percentile(cv2.cvtColor(center, cv2.COLOR_RGB2GRAY), [20, 80])
+            if high - low < 20:
+                continue
+        boxes.append(box)
     return boxes
 
 
@@ -356,7 +368,7 @@ def _yunet_multiscale(image: Image.Image, *, score: float, model_path: str | Non
         scales.append(2.0)
     for scale in scales:
         work = _scaled(image, scale)
-        for box in _yunet_faces(work, score=score, model_path=model_path):
+        for box in _yunet_faces(work, score=score, model_path=model_path, enlarged=scale > 1):
             mapped = _scale_box(box, scale, image.width, image.height)
             if mapped:
                 found.append(mapped)
@@ -429,7 +441,7 @@ def _mosaic_or_slot_boxes(image: Image.Image) -> list[tuple[int, int, int, int]]
         warm = (red > green + 8) & (green > blue + 4) & (red > 90)
         if warm.mean() < 0.10 or (gray[y:y+h, x:x+w] < 95).mean() < 0.08:
             continue
-        pad = max(4, w // 8)
+        pad = max(2, w // 30)
         box = clip_box((x-pad, y-pad, w+2*pad, h+3*pad), width, height)
         if box:
             found.append(box)
@@ -472,26 +484,20 @@ def _expand_photos(image, faces):
         if face[3] >= height * 0.15:
             grown = expand_face_box(
                 face, width, height, pad_left=0.85, pad_right=0.85, pad_top=0.7,
-                pad_bottom=1.55 if face[1] < height * 0.12 else 0.95,
+                pad_bottom=0.85,
             )
         else:
-            grown = expand_face_box(face, width, height, pad_left=0.77, pad_right=0.77)
-        if snapped and grown:
-            # Union: frame if it covers the face, else the padded box, whichever is larger
-            # but still on-page.
-            sx, sy, sw, sh = snapped
-            gx, gy, gw, gh = grown
-            union = clip_box(
-                (min(sx, gx), min(sy, gy), max(sx + sw, gx + gw) - min(sx, gx), max(sy + sh, gy + gh) - min(sy, gy)),
-                width,
-                height,
-            )
-            if union:
-                expanded.append(union)
-                continue
+            grown = expand_face_box(face, width, height, pad_left=0.77, pad_right=0.77,
+                                    pad_top=0.75, pad_bottom=1.0)
+        # Only trust an enclosing photo frame, never an edge inside the face.
         if snapped:
-            expanded.append(snapped)
-        elif grown:
+            x, y, w, h = snapped
+            fx, fy, fw, fh = face
+            if (x <= fx and y <= fy and x+w >= fx+fw and y+h >= fy+fh
+                    and w >= 1.4 * fw and h >= 1.6 * fh):
+                expanded.append(snapped)
+                continue
+        if grown:
             expanded.append(grown)
     if not expanded:
         expanded.extend(_mosaic_or_slot_boxes(image))

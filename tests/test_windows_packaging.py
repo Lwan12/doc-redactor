@@ -196,3 +196,13 @@ def test_checker_reads_tessdata_beside_symlink(tmp_path: Path):
     link.symlink_to(real)
     checked = _run(CHECK_TOOL, ["--output", str(output), "--tesseract", str(link)])
     assert checked.returncode == 0, checked.stderr
+
+
+def test_release_versions_agree():
+    from doc_redactor import __version__
+
+    tomllib = pytest.importorskip("tomllib")
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    packages = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))["package"]
+    package, = (entry for entry in packages if entry["name"] == project["name"])
+    assert __version__ == project["version"] == package["version"]
