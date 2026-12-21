@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 from PIL import Image, ImageFilter
 
@@ -327,8 +328,9 @@ def _yunet_faces(image: Image.Image, *, score: float, model_path: str | None) ->
 
     array = _to_rgb_array(image)
     height, width = array.shape[0], array.shape[1]
-    path = model_path or str(yunet_model_path())
-    detector = cv2.FaceDetectorYN.create(path, "", (width, height), float(score))
+    # OpenCV's Windows file reader cannot reliably open Unicode paths.
+    path = Path(model_path) if model_path else yunet_model_path()
+    detector = cv2.FaceDetectorYN.create("onnx", path.read_bytes(), b"", (width, height), float(score))
     detector.setInputSize((width, height))
     _retval, faces = detector.detect(cv2.cvtColor(array, cv2.COLOR_RGB2BGR))
     if faces is None or len(faces) == 0:

@@ -29,6 +29,26 @@ def test_frameless_pixelated_portrait_and_round_seal():
     assert all(x > 200 for x, y, w, h in boxes)
 
 
+def test_certificate_scan_from_chinese_install_folder(tmp_path, monkeypatch):
+    import sys
+    from doc_redactor.resources import yunet_model_path
+
+    model = yunet_model_path()
+    bundle = tmp_path / "脱敏 工具"
+    models = bundle / "doc_redactor" / "models"
+    models.mkdir(parents=True)
+    (models / model.name).write_bytes(model.read_bytes())
+    monkeypatch.setattr(sys, "_MEIPASS", str(bundle), raising=False)
+    source = tmp_path / "license.pdf"
+    with pymupdf.open() as doc:
+        doc.new_page().insert_text((50, 80), "DOB: 1997-09-19")
+        doc.save(source)
+    engine = RuleSet.desktop(default_rules()).to_engine()
+    scan = scan_path(source, engine)
+    assert not scan.blocked_reason
+    assert any(hit.category == "出生日期" for hit in scan.hits)
+
+
 def test_desktop_birth_dates_are_contextual():
     engine = RuleSet.desktop(default_rules()).to_engine()
     for field, value in [

@@ -235,6 +235,10 @@ jobs:
             Copy-Item -LiteralPath (Join-Path $repo "samples\$name") -Destination $unicodeInputs
           }
           $unicodeOut = Join-Path $unicodeRoot "输出 文件"
+          # Exercise the bundled photo model as well as OCR in the Chinese install path.
+          $unicodeRules = Join-Path $repo "rules.windows-check.yaml"
+          Copy-Item -LiteralPath (Join-Path $repo "rules.example.yaml") -Destination $unicodeRules
+          Add-Content -LiteralPath $unicodeRules -Encoding utf8 -Value "`ndetectors:`n  - name: 证件照"
           foreach ($name in @("TESSERACT_CMD", "TESSDATA_PREFIX")) {
             if (Test-Path "Env:$name") { Remove-Item "Env:$name" }
           }
@@ -242,7 +246,7 @@ jobs:
             (Join-Path $unicodeInputs "sample.docx"),
             (Join-Path $unicodeInputs "sample.pdf"),
             (Join-Path $unicodeInputs "sample.png"),
-            "-r", (Join-Path $repo "rules.example.yaml"),
+            "-r", $unicodeRules,
             "-o", $unicodeOut
           )
           if ($LASTEXITCODE -ne 0) { throw "Chinese-path packaged CLI failed with exit $LASTEXITCODE" }
