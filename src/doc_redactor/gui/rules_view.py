@@ -573,15 +573,19 @@ class RulesView:
             fill="x", anchor="w", pady=(2, 0)
         )
 
+        ov_cell = row(left, "")
+        self._ov_cell = ov_cell
+        ov = tk.BooleanVar(value=form.get("overwrite", False))
+        self._ov_var = ov
+        ov_btn = ttk.Checkbutton(
+            ov_cell,
+            text=f"覆盖旧的「{form.get('name')}」",
+            variable=ov,
+            command=lambda: self._set("overwrite", ov.get()),
+        )
+        self._ov_btn = ov_btn
         if ev.duplicate:
-            ov = tk.BooleanVar(value=form.get("overwrite", False))
-            ov_cell = row(left, "")
-            ttk.Checkbutton(
-                ov_cell,
-                text=f"覆盖旧的「{form.get('name')}」",
-                variable=ov,
-                command=lambda: self._set("overwrite", ov.get()),
-            ).pack(anchor="w")
+            ov_btn.pack(anchor="w")
 
         adv_open = form.get("adv_open", False)
         adv_btn = ttk.Button(
@@ -726,9 +730,7 @@ class RulesView:
                 self.app.rule_form["advanced"] = None
             self.app.rule_form["guessing"] = False
         # Structural toggles still need a full rebuild.
-        if key in {"template", "adv_open", "match_mode"} or (
-            key == "name" and self._eval().duplicate != prev_dup
-        ):
+        if key in {"template", "adv_open", "match_mode"}:
             if refresh:
                 self.app.root.after_idle(self.refresh)
             return
@@ -765,6 +767,41 @@ class RulesView:
     def _sync_word_incoming(self, widget) -> None:
         try:
             self.app.word_form["incoming"] = widget.get("1.0", "end-1c")
+        except tk.TclError:
+            pass
+
+    def _set_live_message(self, text: str, bg: str, fg: str) -> None:
+        widget = self._live_msg
+        if widget is None:
+            return
+        try:
+            widget.configure(bg=bg)
+        except tk.TclError:
+            pass
+        targets = [widget]
+        try:
+            targets.extend(widget.winfo_children())
+        except tk.TclError:
+            pass
+        for item in targets:
+            try:
+                item.configure(text=text, bg=bg, fg=fg)
+            except tk.TclError:
+                continue
+
+    def _sync_overwrite_check(self, ev) -> None:
+        btn = getattr(self, "_ov_btn", None)
+        if btn is None:
+            return
+        form = self.app.rule_form
+        show = bool(ev.duplicate)
+        try:
+            if show:
+                btn.configure(text=f"覆盖旧的「{form.get('name', '')}」")
+                if not btn.winfo_ismapped():
+                    btn.pack(anchor="w")
+            elif btn.winfo_ismapped():
+                btn.pack_forget()
         except tk.TclError:
             pass
 
@@ -809,7 +846,7 @@ class RulesView:
             bar_bg = {"ok": "#e8f5ed", "warn": "#fdf1e5", "err": "#fcecec", "n": BG_INSET}[ev.tone]
             try:
                 self._live_msg_bar.configure(bg=bar_bg)
-                self._live_msg.configure(text=f"{ev.icon} {ev.message}", bg=bar_bg, fg=tone)
+                self._set_live_message(f"{ev.icon} {ev.message}", bar_bg, tone)
             except tk.TclError:
                 pass
         if self._live_desc is not None:
@@ -833,6 +870,7 @@ class RulesView:
                 self._live_why.configure(text=why)
             except tk.TclError:
                 pass
+        self._sync_overwrite_check(ev)
         self._paint_after_preview()
 
     def _paint_after_preview(self) -> None:
@@ -845,10 +883,11 @@ class RulesView:
             return
         if form.get("locked_system") and form.get("lock_pattern"):
             from doc_redactor.pattern_guess import TestHit
-            import re as _re
+            import regex as _re
 
             pattern = form.get("lock_pattern") or ""
             hits = []
+            preview_error = ""
             if pattern and text:
                 flags = 0 if form.get("case_sensitive") else _re.IGNORECASE
                 try:
@@ -857,7 +896,8 @@ class RulesView:
                         if match.start() == match.end():
                             continue
                         hits.append(TestHit(start=match.start(), end=match.end(), text=match.group(0)))
-                except _re.error:
+                except _re.error as exc:
+                    preview_error = "对照没法计算：" + str(exc)
                     hits = []
             if self._live_test is not None:
                 try:
@@ -865,7 +905,10 @@ class RulesView:
                 except tk.TclError:
                     pass
             repl = form.get("replacement") or ""
-            after = apply_replacement_preview(text, hits, repl) if hits else text
+            if preview_error:
+                after = preview_error
+            else:
+                after = apply_replacement_preview(text, hits, repl) if hits else text
             try:
                 self._live_after.configure(state="normal")
                 self._live_after.delete("1.0", "end")
@@ -873,6 +916,8 @@ class RulesView:
                 self._live_after.configure(state="disabled")
             except tk.TclError:
                 pass
+            if preview_error and self._live_msg is not None:
+                self._set_live_message("✕ " + preview_error, "#fcecec", "#cb2f39")
             return
         ev = self._eval()
         repl = form.get("replacement") or ""

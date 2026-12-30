@@ -722,6 +722,10 @@ class App:
                 "advanced": None,
                 "locked_system": False,
                 "match_mode": match_mode,
+                "orig_pattern": rule.pattern,
+                "orig_examples": "\n".join(rule.examples),
+                "orig_placeholder": rule.placeholder,
+                "orig_match_mode": match_mode,
             }
         )
         self.rules_page = "edit"
@@ -862,18 +866,49 @@ class App:
             return
         examples = [line.strip() for line in form.get("examples", "").splitlines() if line.strip()]
         placeholder = form.get("placeholder", "") if use_placeholder else ""
+        pattern = ev.pattern
+        if form.get("index") is not None and form.get("orig_pattern"):
+            same_examples = (form.get("examples") or "") == (form.get("orig_examples") or "")
+            same_placeholder = (form.get("placeholder") or "") == (form.get("orig_placeholder") or "")
+            same_mode = (form.get("match_mode") or "") == (form.get("orig_match_mode") or "")
+            advanced_untouched = form.get("advanced") is None
+            same_template = True
+            if (form.get("match_mode") or "") == "template":
+                same_template = (
+                    form.get("template_kind") == form.get("orig_template_kind")
+                    and str(form.get("letters")) == str(form.get("orig_letters"))
+                    and (form.get("sep") or "") == (form.get("orig_sep") or "")
+                    and str(form.get("digits")) == str(form.get("orig_digits"))
+                    and str(form.get("digits2")) == str(form.get("orig_digits2"))
+                )
+            if same_examples and same_placeholder and same_mode and advanced_untouched and same_template:
+                pattern = form["orig_pattern"]
         rule = Rule(
             name=form.get("name", "").strip(),
             kind=KIND_PATTERN,
             enabled=True,
             examples=examples if mode == "examples" else (examples[:1] if examples else []),
             placeholder=placeholder,
-            pattern=ev.pattern,
+            pattern=pattern,
             case_sensitive=bool(form.get("case_sensitive")),
             replacement=form.get("replacement") or "",
         )
         if form.get("index") is not None:
             rule.enabled = self.ruleset.rules[form["index"]].enabled
+        target_name = rule.name
+        existing_i = self.ruleset.find_index(target_name)
+        if existing_i is not None:
+            existing = self.ruleset.rules[existing_i]
+            editing_same = form.get("index") is not None and form.get("index") == existing_i
+            if (existing.kind == KIND_DETECTOR or classify_tier(existing) == TIER_SYSTEM_IMAGE) and not editing_same:
+                tip = "「" + existing.name + "」是系统图片识别，不能用新增或覆盖改成普通规则。"
+                if self.toast is not None:
+                    try:
+                        self.toast.destroy()
+                    except tk.TclError:
+                        pass
+                self.toast = show_toast(self.root, tip, None)
+                return
         self._reset_lib_snap = None
         if form.get("index") is not None:
             self.ruleset.replace(form["index"], rule)
@@ -899,7 +934,10 @@ class App:
         self._reset_lib_snap = None
         self.ruleset.replace(index, factory)
         self.persist_now()
-        self.refresh()
+        if self.rules_page == "edit" and self.rule_form.get("index") == index:
+            self.edit_rule(index)
+        else:
+            self.refresh()
         tip = "已恢复「" + rule.name + "」的系统默认。10 分钟内可撤销。"
         if self.toast is not None:
             try:
