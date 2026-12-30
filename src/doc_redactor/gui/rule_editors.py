@@ -320,15 +320,12 @@ def build_builtin_page(view) -> None:
     view._head(f"修改替换词：{rule.name}")
 
     info, actions = action_footer(view.frame)
-    tk.Label(
+    fit_label(
         info,
-        text="只修改命中后的替换文字，系统内置识别逻辑保持不变。点「确定」后生效并自动保存。",
+        "只修改命中后的替换文字，系统内置识别逻辑保持不变。点「确定」后生效并自动保存。",
         bg=BG_SURFACE,
         fg=INK2,
         font=fonts["small"],
-        wraplength=600,
-        justify="left",
-        anchor="w",
     ).pack(side="left", fill="x", expand=True)
     ttk.Button(
         actions,
@@ -349,8 +346,8 @@ def build_builtin_page(view) -> None:
 
     cols = tk.Frame(body, bg=BG_PAGE)
     cols.pack(fill="both", expand=True, padx=12, pady=10)
-    cols.columnconfigure(0, weight=1)
-    cols.columnconfigure(1, weight=1)
+    cols.columnconfigure(0, weight=1, uniform="cols")
+    cols.columnconfigure(1, weight=1, uniform="cols")
     cols.rowconfigure(0, weight=1)
 
     left = tk.Frame(cols, bg=BG_PAGE)
@@ -368,21 +365,20 @@ def build_builtin_page(view) -> None:
     lock_head.pack(fill="x", pady=(0, 6))
     tk.Label(
         lock_head,
-        text="🔒 识别方式 · 系统内置（已锁定，防止误改失效）",
-        bg=BG_LOCKED,
-        fg=LOCKED_FG,
-        font=fonts["bold"],
-        anchor="w",
-    ).pack(side="left")
-    tk.Label(
-        lock_head,
         text=cap.kind_badge,
         bg=BADGE_BUILTIN_BG,
         fg=BADGE_BUILTIN_FG,
         font=fonts["small"],
         padx=6,
         pady=1,
-    ).pack(side="right")
+    ).pack(side="right", anchor="n", padx=(8, 0))
+    fit_label(
+        lock_head,
+        "🔒 识别方式 · 系统内置（已锁定，防止误改失效）",
+        bg=BG_LOCKED,
+        fg=LOCKED_FG,
+        font=fonts["bold"],
+    ).pack(side="left", fill="x", expand=True)
 
     if cap.summary_desc:
         fit_label(lock_in, cap.summary_desc, bg=BG_LOCKED, fg=INK, font=fonts["small"]).pack(
@@ -390,13 +386,12 @@ def build_builtin_page(view) -> None:
         )
     sample_ex = rule.display_example() or rule.name
     if rule.display_example():
-        tk.Label(
+        fit_label(
             lock_in,
-            text=f"识别示例：{rule.display_example()}",
+            f"识别示例：{rule.display_example()}",
             bg=BG_LOCKED,
             fg=INK2,
             font=fonts["small"],
-            anchor="w",
         ).pack(fill="x", anchor="w", pady=(0, 4))
     if cap.edit_scope_hint:
         fit_label(lock_in, cap.edit_scope_hint, bg=BG_LOCKED, fg=LOCKED_FG, font=fonts["small"]).pack(
@@ -441,8 +436,10 @@ def build_builtin_page(view) -> None:
     effect_box.pack(fill="x", pady=(8, 8))
     effect_in = tk.Frame(effect_box, bg=BG_SURFACE)
     effect_in.pack(fill="x", padx=12, pady=8)
-    tk.Label(effect_in, text="替换效果：", bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(side="left")
-    effect_lbl = tk.Label(effect_in, text="", bg=BG_SURFACE, fg=INK, font=fonts["mono_font"], anchor="w")
+    tk.Label(effect_in, text="替换效果：", bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(
+        side="left", anchor="n", pady=1
+    )
+    effect_lbl = fit_label(effect_in, "", bg=BG_SURFACE, fg=INK, font=fonts["mono_font"])
     effect_lbl.pack(side="left", fill="x", expand=True)
 
     fit_label(
@@ -479,12 +476,15 @@ def build_builtin_page(view) -> None:
     preview_slot = tk.Frame(right, bg=BG_PAGE)
     preview_slot.pack(fill="both", expand=True, pady=(0, 4))
 
-    test_text = tk.Text(preview_slot, height=10, font=fonts["ui"], relief="solid", bd=1, wrap="word", undo=True)
+    test_text = tk.Text(
+        preview_slot, width=20, height=10, font=fonts["ui"], relief="solid", bd=1, wrap="word", undo=True
+    )
     test_text.insert("1.0", form.get("test", ""))
     test_text.tag_configure("hit", background=HL, underline=True)
 
     after_text = tk.Text(
         preview_slot,
+        width=20,
         height=10,
         font=fonts["ui"],
         relief="solid",
@@ -495,7 +495,7 @@ def build_builtin_page(view) -> None:
     )
     after_text.tag_configure("repl", background=OK_BG, foreground=OK)
 
-    hit_lbl = tk.Label(right, text="", bg=BG_PAGE, fg=INK2, font=fonts["small"], anchor="w", justify="left")
+    hit_lbl = fit_label(right, "", bg=BG_PAGE, fg=INK2, font=fonts["small"])
     hit_lbl.pack(fill="x", anchor="w", pady=(2, 0))
     tk.Label(
         right,
@@ -517,7 +517,7 @@ def build_builtin_page(view) -> None:
         pmode = mode_var.get()
         form["preview_mode"] = pmode
 
-        effect_lbl.configure(text=f"{sample_ex}  →  {effective_repl}")
+        _set_fit_label(effect_lbl, text=f"{sample_ex}  →  {effective_repl}")
 
         hits = find_rule_test_hits(rule, raw_test)
         paint_hits(test_text, hits)
@@ -535,12 +535,13 @@ def build_builtin_page(view) -> None:
                 test_text.pack(fill="both", expand=True)
 
         if not raw_test:
-            hit_lbl.configure(text="贴一段包含待检信息的文字，即可验证实际命中效果。", fg=INK2)
+            _set_fit_label(hit_lbl, text="贴一段包含待检信息的文字，即可验证实际命中效果。", fg=INK2)
         elif hits:
             suffix = "（当前为替换后预览，切回「原文高亮」可继续编辑）" if pmode == "after" else ""
-            hit_lbl.configure(text=f"✓ 命中 {len(hits)} 处{suffix}", fg=OK)
+            _set_fit_label(hit_lbl, text=f"✓ 命中 {len(hits)} 处{suffix}", fg=OK)
         else:
-            hit_lbl.configure(
+            _set_fit_label(
+                hit_lbl,
                 text="⚠ 这段文字里没有命中。请确认内容格式符合内置校验规则，或换一段文字再试。",
                 fg=WARN,
             )
@@ -572,16 +573,7 @@ def build_custom_edit_page(view) -> None:
 
     # Pack footer BEFORE body so bottom-right buttons never clip at 960x640
     info, actions = action_footer(view.frame)
-    why_lbl = tk.Label(
-        info,
-        text="",
-        bg=BG_SURFACE,
-        fg=INK2,
-        font=fonts["small"],
-        wraplength=580,
-        justify="left",
-        anchor="w",
-    )
+    why_lbl = fit_label(info, "", bg=BG_SURFACE, fg=INK2, font=fonts["small"])
     why_lbl.pack(side="left", fill="x", expand=True)
     save_btn = ttk.Button(
         actions,
@@ -616,8 +608,8 @@ def build_custom_edit_page(view) -> None:
 
     cols = tk.Frame(body, bg=BG_PAGE)
     cols.pack(fill="both", expand=True, padx=12, pady=(8, 4))
-    cols.columnconfigure(0, weight=1)
-    cols.columnconfigure(1, weight=1)
+    cols.columnconfigure(0, weight=1, uniform="cols")
+    cols.columnconfigure(1, weight=1, uniform="cols")
     cols.rowconfigure(0, weight=1)
     left = tk.Frame(cols, bg=BG_PAGE)
     left.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
@@ -684,19 +676,18 @@ def build_custom_edit_page(view) -> None:
     adv_banner = tk.Frame(adv_banner_slot, bg=WARN_BG, highlightthickness=1, highlightbackground=LINE2)
     adv_banner_in = tk.Frame(adv_banner, bg=WARN_BG)
     adv_banner_in.pack(fill="x", padx=10, pady=6)
-    tk.Label(
-        adv_banner_in,
-        text="ⓘ 当前按高级匹配写法生效（基础方式已暂锁）",
-        bg=WARN_BG,
-        fg=WARN,
-        font=fonts["small"],
-        anchor="w",
-    ).pack(side="left", fill="x", expand=True)
     ttk.Button(
         adv_banner_in,
         text="切回基础方式",
         command=lambda: switch_basic_mode(_base_mode_for_form(form)),
     ).pack(side="right", padx=(8, 0))
+    fit_label(
+        adv_banner_in,
+        "ⓘ 当前按高级匹配写法生效（基础方式已暂锁）",
+        bg=WARN_BG,
+        fg=WARN,
+        font=fonts["small"],
+    ).pack(side="left", fill="x", expand=True)
 
     # Basic mode inputs container (only the active basic mode's controls exist)
     basic_inputs_slot = tk.Frame(left, bg=BG_PAGE)
@@ -735,8 +726,8 @@ def build_custom_edit_page(view) -> None:
             c3 = row(basic_inputs, "分隔符")
             sep_var = tk.StringVar(value=form.get("sep", "-"))
             ttk.Entry(c3, textvariable=sep_var, width=6).pack(side="left")
-            tk.Label(c3, text="如 -、/ 或 .（如 2026-09-12）", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
-                side="left", padx=6
+            fit_label(c3, "如 -、/ 或 .（如 2026-09-12）", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
+                side="left", fill="x", expand=True, padx=(6, 0)
             )
         else:
             c2 = row(basic_inputs, "字母几位")
@@ -747,17 +738,19 @@ def build_custom_edit_page(view) -> None:
             c3 = row(basic_inputs, "分隔符")
             sep_var = tk.StringVar(value=form.get("sep", "-"))
             ttk.Entry(c3, textvariable=sep_var, width=6).pack(side="left")
-            tk.Label(c3, text="横线填 -，没有就留空", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
-                side="left", padx=6
+            fit_label(c3, "横线填 -，没有就留空", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
+                side="left", fill="x", expand=True, padx=(6, 0)
             )
 
             c4 = row(basic_inputs, "数字几位")
             digits_var = tk.StringVar(value=str(form.get("digits", 4)))
             digits2_var = tk.StringVar(value=str(form.get("digits2", 3)))
-            ttk.Entry(c4, textvariable=digits_var, width=6).pack(side="left")
-            tk.Label(c4, text="位　再接一段：", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(side="left")
-            ttk.Entry(c4, textvariable=digits2_var, width=6).pack(side="left")
-            tk.Label(c4, text="位（没有就留空）", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(side="left", padx=4)
+            ttk.Entry(c4, textvariable=digits_var, width=5).pack(side="left")
+            tk.Label(c4, text="位，再接：", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(side="left")
+            ttk.Entry(c4, textvariable=digits2_var, width=5).pack(side="left")
+            fit_label(c4, "位（没有留空）", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
+                side="left", fill="x", expand=True, padx=(4, 0)
+            )
     elif base_mode == MODE_PLACEHOLDER:
         ph_cell = row(basic_inputs, "格式写法")
         ph_var = tk.StringVar(value=form.get("placeholder", ""))
@@ -771,16 +764,15 @@ def build_custom_edit_page(view) -> None:
         ).pack(fill="x", anchor="w", pady=(3, 0))
     else:
         ex_cell = row(basic_inputs, "例子")
-        ex_widget = tk.Text(ex_cell, height=3, font=fonts["mono_font"], relief="solid", bd=1, wrap="word")
+        ex_widget = tk.Text(ex_cell, width=20, height=3, font=fonts["mono_font"], relief="solid", bd=1, wrap="word")
         ex_widget.insert("1.0", form.get("examples", ""))
         ex_widget.pack(fill="x")
-        tk.Label(
+        fit_label(
             ex_cell,
-            text="每行贴一个真实例子（1～3 个即可），只在本机用。",
+            "每行贴一个真实例子（1～3 个即可），只在本机用。",
             bg=BG_PAGE,
             fg=INK2,
             font=fonts["small"],
-            anchor="w",
         ).pack(fill="x", anchor="w", pady=(3, 0))
 
     if is_adv_active:
@@ -790,16 +782,7 @@ def build_custom_edit_page(view) -> None:
 
     # Tool-guessed description
     desc_cell = row(left, "工具猜到的")
-    desc_lbl = tk.Label(
-        desc_cell,
-        text="",
-        bg=BG_PAGE,
-        fg=INK,
-        font=fonts["small"],
-        wraplength=360,
-        justify="left",
-        anchor="w",
-    )
+    desc_lbl = fit_label(desc_cell, "", bg=BG_PAGE, fg=INK, font=fonts["small"])
     desc_lbl.pack(fill="x", anchor="w")
 
     # Case sensitive
@@ -888,12 +871,15 @@ def build_custom_edit_page(view) -> None:
     preview_slot = tk.Frame(right, bg=BG_PAGE)
     preview_slot.pack(fill="both", expand=True, pady=(0, 4))
 
-    test_widget = tk.Text(preview_slot, height=9, font=fonts["ui"], relief="solid", bd=1, wrap="word", undo=True)
+    test_widget = tk.Text(
+        preview_slot, width=20, height=9, font=fonts["ui"], relief="solid", bd=1, wrap="word", undo=True
+    )
     test_widget.insert("1.0", form.get("test", ""))
     test_widget.tag_configure("hit", background=HL, underline=True)
 
     after_widget = tk.Text(
         preview_slot,
+        width=20,
         height=9,
         font=fonts["ui"],
         relief="solid",
@@ -914,7 +900,7 @@ def build_custom_edit_page(view) -> None:
         font=fonts["small"],
     )
 
-    hit_lbl = tk.Label(right, text="", bg=BG_PAGE, fg=INK2, font=fonts["small"], anchor="w")
+    hit_lbl = fit_label(right, "", bg=BG_PAGE, fg=INK2, font=fonts["small"])
     hit_lbl.pack(fill="x", anchor="w")
     tk.Label(
         right,
@@ -1003,7 +989,7 @@ def build_custom_edit_page(view) -> None:
             else:
                 desc_text = "—（还没猜）"
                 desc_fg = MUTED
-            desc_lbl.configure(text=desc_text, fg=desc_fg)
+            _set_fit_label(desc_lbl, text=desc_text, fg=desc_fg)
 
             t_fg, t_bg = _TONE_STYLE[cur_ev.tone]
             status_bar.configure(bg=t_bg)
@@ -1035,15 +1021,16 @@ def build_custom_edit_page(view) -> None:
 
             if raw_test and (cur_ev.guess.ok or cur_mode == MODE_ADVANCED) and not cur_ev.invalid:
                 if pmode_var.get() == "after":
-                    hit_lbl.configure(
-                        text=f"命中 {len(cur_ev.hits)} 处（当前为替换后预览，切回「原文高亮」可继续编辑）"
+                    _set_fit_label(
+                        hit_lbl,
+                        text=f"命中 {len(cur_ev.hits)} 处（当前为替换后预览，切回「原文高亮」可继续编辑）",
                     )
                 elif "命中" not in cur_ev.message:
-                    hit_lbl.configure(text=f"命中 {len(cur_ev.hits)} 处")
+                    _set_fit_label(hit_lbl, text=f"命中 {len(cur_ev.hits)} 处")
                 else:
-                    hit_lbl.configure(text="")
+                    _set_fit_label(hit_lbl, text="")
             else:
-                hit_lbl.configure(text="")
+                _set_fit_label(hit_lbl, text="")
 
             if cur_ev.duplicate:
                 ov_chk.configure(text=f"覆盖旧的「{form.get('name', '').strip()}」")
@@ -1057,7 +1044,7 @@ def build_custom_edit_page(view) -> None:
                 if cur_ev.can_save
                 else f"还不能确定：{cur_ev.message}"
             )
-            why_lbl.configure(text=why_text)
+            _set_fit_label(why_lbl, text=why_text)
             save_btn.configure(state=("normal" if cur_ev.can_save else "disabled"))
         finally:
             syncing["busy"] = False
@@ -1110,16 +1097,7 @@ def build_words_page(view) -> None:
 
     # Pack footer BEFORE body so bottom-right buttons never clip at 960x640
     info, actions = action_footer(view.frame)
-    why_lbl = tk.Label(
-        info,
-        text="",
-        bg=BG_SURFACE,
-        fg=INK2,
-        font=fonts["small"],
-        wraplength=540,
-        justify="left",
-        anchor="w",
-    )
+    why_lbl = fit_label(info, "", bg=BG_SURFACE, fg=INK2, font=fonts["small"])
     why_lbl.pack(side="left", fill="x", expand=True)
     save_btn = ttk.Button(
         actions,
@@ -1145,37 +1123,35 @@ def build_words_page(view) -> None:
         banner.pack(fill="x", pady=(0, 8))
         b_in = tk.Frame(banner, bg=BADGE_WARN_BG)
         b_in.pack(fill="x", padx=10, pady=6)
-        tk.Label(
+        fit_label(
             b_in,
-            text="⚠ 词表还是空的，扫描时不会命中任何内容",
+            "⚠ 词表还是空的，扫描时不会命中任何内容",
             bg=BADGE_WARN_BG,
             fg=BADGE_WARN_FG,
             font=fonts["small"],
-            anchor="w",
         ).pack(side="left", fill="x", expand=True)
     elif readiness.state == READY_SAMPLE:
         banner = tk.Frame(outer, bg=BADGE_WARN_BG, highlightthickness=1, highlightbackground=LINE2)
         banner.pack(fill="x", pady=(0, 8))
         b_in = tk.Frame(banner, bg=BADGE_WARN_BG)
         b_in.pack(fill="x", padx=10, pady=6)
-        tk.Label(
-            b_in,
-            text="⚠ 当前只有示例词，扫描真实文档前请换成你的真实名称",
-            bg=BADGE_WARN_BG,
-            fg=BADGE_WARN_FG,
-            font=fonts["small"],
-            anchor="w",
-        ).pack(side="left", fill="x", expand=True)
         ttk.Button(
             b_in,
             text="清除示例词",
             command=app.clear_sample_words,
         ).pack(side="right", padx=(8, 0))
+        fit_label(
+            b_in,
+            "⚠ 当前只有示例词，扫描真实文档前请换成你的真实名称",
+            bg=BADGE_WARN_BG,
+            fg=BADGE_WARN_FG,
+            font=fonts["small"],
+        ).pack(side="left", fill="x", expand=True)
 
     body = tk.Frame(outer, bg=BG_PAGE)
     body.pack(fill="both", expand=True)
-    body.columnconfigure(0, weight=1)
-    body.columnconfigure(1, weight=1)
+    body.columnconfigure(0, weight=1, uniform="cols")
+    body.columnconfigure(1, weight=1, uniform="cols")
     body.rowconfigure(0, weight=1)
 
     left = tk.Frame(body, bg=BG_PAGE)
@@ -1214,15 +1190,12 @@ def build_words_page(view) -> None:
         state=("disabled" if cs_locked else "normal"),
     )
     cs_chk.pack(anchor="w")
-    cs_lock_lbl = tk.Label(
+    cs_lock_lbl = fit_label(
         cs_cell,
-        text=(f"🔒 {cap.case_lock_reason}" if cs_locked and cap.case_lock_reason else ""),
+        f"🔒 {cap.case_lock_reason}" if cs_locked and cap.case_lock_reason else "",
         bg=BG_PAGE,
         fg=LOCKED_FG,
         font=fonts["small"],
-        anchor="w",
-        wraplength=360,
-        justify="left",
     )
     if cs_locked and cap.case_lock_reason:
         cs_lock_lbl.pack(fill="x", anchor="w", pady=(2, 0))
@@ -1237,7 +1210,7 @@ def build_words_page(view) -> None:
     )
 
     add_cell = labeled("加词")
-    add_box = tk.Text(add_cell, height=3, relief="solid", bd=1, wrap="word")
+    add_box = tk.Text(add_cell, width=20, height=3, relief="solid", bd=1, wrap="word")
     add_box.insert("1.0", form.get("incoming", ""))
     add_box.pack(fill="x")
     add_box.bind("<KeyRelease>", lambda _e: form.__setitem__("incoming", add_box.get("1.0", "end-1c")))
@@ -1265,15 +1238,12 @@ def build_words_page(view) -> None:
         tone, text = msg
         color = {"ok": OK, "warn": WARN, "n": INK2, "err": BAD}[tone]
         icon = {"ok": "✓ ", "warn": "⚠ ", "n": "ⓘ ", "err": "✕ "}[tone]
-        tk.Label(
+        fit_label(
             left,
-            text=icon + text,
+            icon + text,
             bg=BG_PAGE,
             fg=color,
             font=fonts["small"],
-            wraplength=380,
-            justify="left",
-            anchor="w",
         ).pack(fill="x", anchor="w", pady=(2, 2))
 
     # Left bottom: Test box with orig / after preview toggle (live in-place!)
@@ -1303,12 +1273,13 @@ def build_words_page(view) -> None:
     preview_slot = tk.Frame(left, bg=BG_PAGE)
     preview_slot.pack(fill="both", expand=True, pady=(0, 2))
 
-    test_widget = tk.Text(preview_slot, height=3, relief="solid", bd=1, wrap="word")
+    test_widget = tk.Text(preview_slot, width=20, height=3, relief="solid", bd=1, wrap="word")
     test_widget.insert("1.0", form.get("test", ""))
     test_widget.tag_configure("hit", background=HL, underline=True)
 
     after_widget = tk.Text(
         preview_slot,
+        width=20,
         height=3,
         relief="solid",
         bd=1,
@@ -1325,15 +1296,15 @@ def build_words_page(view) -> None:
     sel = set(form.get("sel") or [])
     rh = tk.Frame(right, bg=BG_INSET)
     rh.pack(fill="x")
-    tk.Label(rh, text=f"词表 共 {len(words)} 个词", bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(
-        side="left", padx=10, pady=5
-    )
     ttk.Button(
         rh,
         text=f"删除所选（{len(sel)}）" if sel else "删除所选",
         command=app.delete_selected_words,
         state=("normal" if sel else "disabled"),
     ).pack(side="right", padx=8, pady=4)
+    tk.Label(rh, text=f"词表 共 {len(words)} 个词", bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(
+        side="left", padx=10, pady=5
+    )
     if words:
         tree_wrap = tk.Frame(right, bg=BG_SURFACE)
         tree_wrap.pack(fill="both", expand=True)
@@ -1413,7 +1384,7 @@ def build_words_page(view) -> None:
                 form["case_sensitive"] = False
                 cs_chk.configure(state="disabled")
                 if live_cap.case_lock_reason:
-                    cs_lock_lbl.configure(text=f"🔒 {live_cap.case_lock_reason}")
+                    _set_fit_label(cs_lock_lbl, text=f"🔒 {live_cap.case_lock_reason}")
                     if not cs_lock_lbl.winfo_manager():
                         cs_lock_lbl.pack(fill="x", anchor="w", pady=(2, 0))
             else:
@@ -1465,7 +1436,7 @@ def build_words_page(view) -> None:
                 why = f"还不能确定：{MSG_PLAN_EMPTY}。" if plan_now else "还不能确定：词表还是空的，先加几个词。"
             else:
                 why = "点「确定」后这条规则才会改好，并自动保存。没点之前，现有规则不变。"
-            why_lbl.configure(text=why)
+            _set_fit_label(why_lbl, text=why)
             save_btn.configure(state=("disabled" if (not trimmed or not words or dup) else "normal"))
         finally:
             syncing["busy"] = False
