@@ -242,7 +242,7 @@ def test_more_menu_does_not_cover_rule_headings(gui):
     box = (menu.winfo_rootx(), menu.winfo_rooty(), menu.winfo_rootx() + width, menu.winfo_rooty() + height)
     names = [tree.heading(col, "text") for col in tree.cget("columns")]
     rects = app.rules_view.heading_rects()
-    assert names == ["启用", "规则名", "类型", "例子", "替换成", "操作"]
+    assert names == ["启用", "规则名", "类型", "状态 / 示例", "替换成", "操作"]
     assert len(rects) == len(names)
     for name, rect in zip(names, rects):
         assert not rects_overlap(box, rect), f"{name} {rect} overlaps menu {box}"
