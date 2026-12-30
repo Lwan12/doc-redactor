@@ -28,6 +28,16 @@ BAD = "#cb2f39"
 BAD_BG = "#fcecec"
 HL = "#fff3b0"
 HL2 = "#ffd84d"
+BG_LOCKED = "#f3f4f6"
+LOCKED_FG = "#52565e"
+BADGE_BUILTIN_BG = "#eaf2fb"
+BADGE_BUILTIN_FG = "#0b5394"
+BADGE_WORDLIST_BG = "#eef6ee"
+BADGE_WORDLIST_FG = "#1e6b3a"
+BADGE_CUSTOM_BG = "#f3eefb"
+BADGE_CUSTOM_FG = "#5a3299"
+BADGE_WARN_BG = WARN_BG
+BADGE_WARN_FG = WARN
 
 SANS_CANDIDATES = (
     "Microsoft YaHei",
@@ -104,6 +114,17 @@ def setup_style(root: tk.Tk) -> dict:
     style.configure("TCheckbutton", background=BG_SURFACE, foreground=INK, font=font_ui)
     style.configure("TRadiobutton", background=BG_SURFACE, foreground=INK, font=font_ui)
     style.configure(
+        "Mode.TRadiobutton",
+        background=BG_PAGE,
+        foreground=INK,
+        font=font_small,
+    )
+    style.map(
+        "Mode.TRadiobutton",
+        background=[("active", BG_PAGE), ("disabled", BG_PAGE)],
+        foreground=[("disabled", MUTED)],
+    )
+    style.configure(
         "TButton",
         background=BG_HEAD,
         foreground=INK,
@@ -113,6 +134,20 @@ def setup_style(root: tk.Tk) -> dict:
         relief="raised",
     )
     style.map("TButton", background=[("disabled", BG_INSET), ("active", BG_HOVER)])
+    style.configure(
+        "Link.TButton",
+        background=BG_SURFACE,
+        foreground=PRIMARY,
+        font=font_small,
+        padding=(4, 1),
+        borderwidth=0,
+        relief="flat",
+    )
+    style.map(
+        "Link.TButton",
+        background=[("disabled", BG_SURFACE), ("active", BG_INSET)],
+        foreground=[("disabled", MUTED), ("active", PRIMARY_HOVER)],
+    )
     style.configure(
         "Primary.TButton",
         background=PRIMARY,

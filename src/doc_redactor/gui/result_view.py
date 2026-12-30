@@ -85,6 +85,7 @@ MIN_MANUAL_BOX = 8
 CANVAS_LEGEND = (
     "实线框 + ① = 自动命中　　虚线框 +「手」= 手动遮盖　　黄框 = 当前选中　　浅灰框 = 已取消，写出时不涂"
 )
+MSG_DRAW_MODE_HINT = "正在手动补框：在页面上拖出方框即可遮盖，按 Esc 结束"
 
 
 def _can_show_canvas(scan: FileScan) -> bool:
@@ -717,6 +718,7 @@ class ResultView:
             controls = tk.Frame(head, bg=BG_INSET)
             controls.pack(fill="x")
             mode = tk.StringVar(value=self.app.preview_mode)
+            self._preview_mode_var = mode
             if scan.kind == KIND_IMAGE:
                 ttk.Radiobutton(
                     controls, text="画框", value="orig", variable=mode, command=lambda: self._set_mode(mode.get())
@@ -725,9 +727,10 @@ class ResultView:
                     controls, text="遮盖后", value="after", variable=mode, command=lambda: self._set_mode(mode.get())
                 ).pack(side="left")
             else:
-                if _uses_page_canvas(self.app, scan):
+                in_canvas = _uses_page_canvas(self.app, scan)
+                if in_canvas:
                     ttk.Radiobutton(
-                        controls, text="页面图版", value="orig", variable=mode, command=lambda: self._set_mode(mode.get())
+                        controls, text="原图画框", value="orig", variable=mode, command=lambda: self._set_mode(mode.get())
                     ).pack(side="left", padx=(8, 0))
                     ttk.Radiobutton(
                         controls, text="遮盖后", value="after", variable=mode, command=lambda: self._set_mode(mode.get())
@@ -740,11 +743,10 @@ class ResultView:
                         controls, text="替换后", value="after", variable=mode, command=lambda: self._set_mode(mode.get())
                     ).pack(side="left")
                 if scan.kind == KIND_PDF:
-                    view = tk.StringVar(value="canvas" if _uses_page_canvas(self.app, scan) else "text")
                     ttk.Button(
                         controls,
-                        text="页面图版" if view.get() != "canvas" else "原文高亮",
-                        command=lambda: self.app.set_pdf_view("text" if _uses_page_canvas(self.app, scan) else "canvas"),
+                        text="切回文字预览" if in_canvas else "页面图版（切换）",
+                        command=lambda c=in_canvas: self.app.set_pdf_view("text" if c else "canvas"),
                     ).pack(side="left", padx=8)
             if scan.kind == KIND_SHEET:
                 tk.Label(controls, text="公式未改", bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(side="left", padx=8)
@@ -769,23 +771,46 @@ class ResultView:
         if has_prev and _can_show_canvas(scan) and (scan.kind == KIND_IMAGE or _uses_page_canvas(self.app, scan)):
             tools = tk.Frame(head, bg=BG_INSET)
             tools.pack(fill="x", pady=(2, 0))
-            draw_label = "完成补框" if self.app.draw_mode else "手动补框"
-            draw_btn = ttk.Button(tools, text=draw_label, command=self.app.toggle_draw_mode, padding=(12, 6))
+            draw_active = bool(self.app.draw_mode and not self.app.written)
+            draw_label = "完成补框" if draw_active else "手动补框"
+            draw_btn = ttk.Button(
+                tools,
+                text=draw_label,
+                style="Primary.TButton" if draw_active else "TButton",
+                command=self.app.toggle_draw_mode,
+                padding=(12, 6),
+            )
             if self.app.written:
                 draw_btn.state(["disabled"])
             draw_btn.pack(side="left", padx=(8, 4))
-            ttk.Button(
+            cur_hit = self.app.hit_by_id(self.app.current_hit)
+            can_del_manual = (
+                not self.app.written
+                and cur_hit is not None
+                and cur_hit.category == MANUAL_NAME
+            )
+            page_idx = self.app.pdf_page if scan.kind == KIND_PDF else 0
+            page_manual_count = sum(
+                1 for hit in scan.hits if hit.category == MANUAL_NAME and hit.page == page_idx
+            )
+            del_btn = ttk.Button(
                 tools,
                 text="删除此框",
                 command=self.app.delete_current_manual,
                 padding=(12, 6),
-            ).pack(side="left", padx=2)
-            ttk.Button(
+            )
+            if not can_del_manual:
+                del_btn.state(["disabled"])
+            del_btn.pack(side="left", padx=2)
+            clear_btn = ttk.Button(
                 tools,
                 text="清空本页手框",
                 command=lambda s=scan: self._confirm_clear_manual(s),
                 padding=(12, 6),
-            ).pack(side="left", padx=2)
+            )
+            if self.app.written or page_manual_count == 0:
+                clear_btn.state(["disabled"])
+            clear_btn.pack(side="left", padx=2)
             zoom_row = tools
             if self.app.narrow:
                 if self._pdf_pager is not None:
@@ -798,6 +823,16 @@ class ResultView:
             zoom.bind("<<ComboboxSelected>>", lambda e: self.app.set_zoom_mode(zoom.get()))
             zoom.pack(side="right", padx=(0, 8))
             tk.Label(zoom_row, text="缩放", bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(side="right")
+            if draw_active:
+                draw_hint = tk.Frame(head, bg=WARN_BG)
+                draw_hint.pack(fill="x", padx=4, pady=(2, 0))
+                _wrap_label(
+                    draw_hint,
+                    MSG_DRAW_MODE_HINT,
+                    bg=WARN_BG,
+                    fg=WARN,
+                    font=fonts["small"],
+                ).pack(fill="x", padx=6, pady=3)
             _wrap_label(head, CANVAS_LEGEND, bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(
                 fill="x", padx=8, pady=(0, 2)
             )
@@ -1350,9 +1385,12 @@ class ResultView:
         except Exception:
             image = None
         if image is None:
-            tk.Label(parent, text="这一页没法打开图版预览。可以改看原文高亮。", bg=BG_SURFACE, fg=INK2).pack(
-                anchor="w", padx=12, pady=12
-            )
+            tk.Label(
+                parent,
+                text="这一页没法打开图版预览。请点上方「切回文字预览」查看文字。",
+                bg=BG_SURFACE,
+                fg=INK2,
+            ).pack(anchor="w", padx=12, pady=12)
             return
         self._bind_page_canvas(
             parent,
