@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import tkinter as tk
-import tkinter.font as tkfont
 from tkinter import ttk
 
 from doc_redactor.backpath import (
@@ -17,10 +16,25 @@ from doc_redactor.backpath import (
 )
 from doc_redactor.persist import MSG_FIRST, MSG_OUTPUT_REMEMBER
 from doc_redactor.output_names import MSG_PREFIX_HINT
+from doc_redactor.ruleset import (
+    CAP_WORDLIST,
+    READY_EMPTY,
+    READY_OK,
+    READY_SAMPLE,
+    rule_capability,
+    rule_readiness,
+    scan_readiness_issues,
+)
 from doc_redactor.gui.steps import StepBar
 from doc_redactor.gui import hf_text
 from doc_redactor.gui.theme import (
     action_footer,
+    BADGE_BUILTIN_BG,
+    BADGE_BUILTIN_FG,
+    BADGE_WARN_BG,
+    BADGE_WARN_FG,
+    BADGE_WORDLIST_BG,
+    BADGE_WORDLIST_FG,
     BG_INSET,
     BG_PAGE,
     BG_SURFACE,
@@ -286,7 +300,7 @@ class MainView:
         body = tk.Frame(parent, bg=BG_PAGE)
         body.pack(fill="both", expand=True, padx=12, pady=8)
         body.columnconfigure(0, weight=1)
-        body.columnconfigure(1, minsize=270, weight=0)
+        body.columnconfigure(1, minsize=308, weight=0)
         body.rowconfigure(0, weight=1)
         left = tk.Frame(body, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
@@ -335,16 +349,43 @@ class MainView:
         tk.Label(head, text="要遮哪些内容", bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(
             side="left", padx=10, pady=5
         )
-        viewport = tk.Canvas(parent, height=1, width=1, bg=BG_SURFACE, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(parent, orient="vertical", command=viewport.yview)
+        measure_small = fonts["small"].measure
+        issues = scan_readiness_issues(self.app.ruleset.rules)
+        if issues and not running:
+            self._readiness_banner(parent, issues, fonts, measure_small)
+
+        scroll_host = tk.Frame(parent, bg=BG_SURFACE)
+        scroll_host.pack(fill="both", expand=True)
+        viewport = tk.Canvas(scroll_host, height=1, width=276, bg=BG_SURFACE, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(scroll_host, orient="vertical", command=viewport.yview)
         scrollbar.pack(side="right", fill="y")
-        viewport.pack(fill="both", expand=True, padx=12, pady=8)
+        viewport.pack(side="left", fill="both", expand=True, padx=(10, 4), pady=8)
         body = tk.Frame(viewport, bg=BG_SURFACE)
-        viewport.create_window(0, 0, anchor="nw", window=body)
-        self._rule_options(body, fonts, running)
+        window_id = viewport.create_window(0, 0, anchor="nw", window=body)
+        self._rule_options(body, fonts, running, measure_small)
+
+        def update_scrollregion() -> None:
+            req_w = max(viewport.winfo_width(), body.winfo_reqwidth())
+            req_h = max(body.winfo_height(), body.winfo_reqheight())
+            viewport.configure(scrollregion=(0, 0, req_w, req_h))
 
         def size_content(event):
-            viewport.configure(width=event.width, scrollregion=(0, 0, event.width, event.height))
+            if event.widget is not body:
+                return
+            req_w = body.winfo_reqwidth()
+            wanted_w = max(276, min(req_w, 420))
+            if int(float(viewport.cget("width"))) != wanted_w:
+                viewport.configure(width=wanted_w)
+            update_scrollregion()
+
+        def sync_viewport(event):
+            if event.widget is not viewport:
+                return
+            target_w = max(event.width, 276)
+            current_w = int(float(viewport.itemcget(window_id, "width") or 0))
+            if current_w != target_w:
+                viewport.itemconfigure(window_id, width=target_w)
+            update_scrollregion()
 
         def track_scroll(first, last):
             scrollbar.set(first, last)
@@ -352,6 +393,7 @@ class MainView:
 
         previous_top = self._rules_scroll_top
         body.bind("<Configure>", size_content)
+        viewport.bind("<Configure>", sync_viewport)
         viewport.configure(yscrollcommand=track_scroll)
         if previous_top:
             # Restore the row after a checkbox refresh, once the new viewport has its final size.
@@ -373,20 +415,193 @@ class MainView:
             child.bindtags((str(viewport), *child.bindtags()))
             children.extend(child.winfo_children())
 
-    def _rule_options(self, body, fonts, running: bool) -> None:
-        state = "disabled" if running else "normal"
-        for index, rule in enumerate(self.app.ruleset.rules):
-            row = tk.Frame(body, bg=BG_SURFACE)
-            row.pack(fill="x", pady=2)
-            var = tk.BooleanVar(value=rule.enabled)
-            extra = rule.display_example() if rule.kind == "wordlist" else f"例子 {rule.display_example()}"
-            ttk.Checkbutton(
+    def _readiness_banner(self, parent, issues, fonts, measure_small) -> None:
+        from doc_redactor.gui.result_view import wrap_lines  # noqa: PLC0415 - avoids an import cycle
+
+        banner = tk.Frame(
+            parent,
+            bg=BADGE_WARN_BG,
+            highlightthickness=1,
+            highlightbackground="#f0c89c",
+        )
+        banner.pack(fill="x", padx=10, pady=(8, 0))
+        inner = tk.Frame(banner, bg=BADGE_WARN_BG)
+        inner.pack(fill="x", padx=8, pady=6)
+
+        title = f"⚠ {len(issues)} 项词表待填真实内容（不拦扫描）"
+        title_label = tk.Label(
+            inner,
+            text="\n".join(wrap_lines(title, 260, measure_small)),
+            bg=BADGE_WARN_BG,
+            fg=BADGE_WARN_FG,
+            font=fonts["small"],
+            justify="left",
+            anchor="w",
+        )
+        title_label.logical_text = title
+        title_label.pack(fill="x", anchor="w")
+
+        row = tk.Frame(inner, bg=BADGE_WARN_BG)
+        row.pack(fill="x", pady=(4, 0))
+        first_name = issues[0].rule_name
+        ttk.Button(
+            row,
+            text="去填词",
+            width=0,
+            command=lambda name=first_name: self.app.edit_rule_by_name(name, return_to_main=True),
+        ).pack(side="right", padx=(6, 0))
+
+        shown_names = "、".join(issue.rule_name for issue in issues[:3])
+        if len(issues) > 3:
+            shown_names += f" 等 {len(issues)} 项"
+        detail = f"涉及：{shown_names}"
+        detail_label = tk.Label(
+            row,
+            text="\n".join(wrap_lines(detail, 196, measure_small)),
+            bg=BADGE_WARN_BG,
+            fg=INK,
+            font=fonts["small"],
+            justify="left",
+            anchor="w",
+        )
+        detail_label.logical_text = detail
+        detail_label.pack(side="left", fill="x", expand=True)
+
+    def _section_header(self, parent, title: str, *, bg: str, fg: str, fonts, top_pad: int = 0) -> None:
+        bar = tk.Frame(parent, bg=bg)
+        bar.pack(fill="x", pady=(top_pad, 4))
+        tk.Label(
+            bar,
+            text=title,
+            bg=bg,
+            fg=fg,
+            font=fonts["small"],
+            anchor="w",
+            padx=6,
+            pady=3,
+        ).pack(fill="x")
+
+    def _wordlist_row(self, parent, index: int, rule, readiness, fonts, state: str, measure_small) -> None:
+        row = tk.Frame(parent, bg=BG_SURFACE)
+        row.pack(fill="x", pady=3)
+        top = tk.Frame(row, bg=BG_SURFACE)
+        top.pack(fill="x")
+        btn_text = "去填词" if readiness.state == READY_EMPTY else "改词"
+        ttk.Button(
+            top,
+            text=btn_text,
+            style="Link.TButton",
+            width=0,
+            state=state,
+            command=lambda name=rule.name: self.app.edit_rule_by_name(name, return_to_main=True),
+        ).pack(side="right", padx=(4, 0))
+        var = tk.BooleanVar(value=rule.enabled)
+        ttk.Checkbutton(
+            top,
+            text=rule.name,
+            variable=var,
+            state=state,
+            command=lambda i=index, v=var: self.app.toggle_rule(i, v.get()),
+        ).pack(side="left", anchor="w")
+
+        meta = tk.Frame(row, bg=BG_SURFACE)
+        meta.pack(fill="x", padx=(22, 0), pady=(1, 0))
+        if readiness.state == READY_EMPTY:
+            badge_text = "⚠ 待填词"
+            badge_bg = BADGE_WARN_BG if rule.enabled else BG_INSET
+            badge_fg = BADGE_WARN_FG if rule.enabled else INK2
+            detail_text = ""
+        elif readiness.state == READY_SAMPLE:
+            badge_text = "⚠ 示例词"
+            badge_bg = BADGE_WARN_BG if rule.enabled else BG_INSET
+            badge_fg = BADGE_WARN_FG if rule.enabled else INK2
+            detail_text = f"当前：{rule.terms[0]}" if rule.terms else ""
+        elif readiness.state == READY_OK:
+            badge_text = f"{len(rule.terms)} 个词"
+            badge_bg = BADGE_WORDLIST_BG if rule.enabled else BG_INSET
+            badge_fg = BADGE_WORDLIST_FG if rule.enabled else INK2
+            detail_text = rule.terms[0] if rule.terms else ""
+        else:
+            badge_text = f"{len(rule.terms)} 个词"
+            badge_bg = BG_INSET
+            badge_fg = INK2
+            detail_text = ""
+        tk.Label(
+            meta,
+            text=badge_text,
+            bg=badge_bg,
+            fg=badge_fg,
+            font=fonts["small"],
+            padx=5,
+            pady=1,
+        ).pack(side="left")
+        if detail_text:
+            tk.Label(
+                meta,
+                text=_ellipsize(detail_text, 150, measure_small),
+                bg=BG_SURFACE,
+                fg=INK2,
+                font=fonts["small"],
+                anchor="w",
+            ).pack(side="left", padx=(6, 0))
+
+    def _builtin_row(self, parent, index: int, rule, fonts, state: str, measure_small) -> None:
+        row = tk.Frame(parent, bg=BG_SURFACE)
+        row.pack(fill="x", pady=2)
+        var = tk.BooleanVar(value=rule.enabled)
+        ttk.Checkbutton(
+            row,
+            text=rule.name,
+            variable=var,
+            state=state,
+            command=lambda i=index, v=var: self.app.toggle_rule(i, v.get()),
+        ).pack(anchor="w")
+        summary = _rule_summary_text(rule)
+        if summary:
+            tk.Label(
                 row,
-                text=f"{rule.name}  {extra}",
-                variable=var,
-                state=state,
-                command=lambda i=index, v=var: self.app.toggle_rule(i, v.get()),
-            ).pack(anchor="w")
+                text=_ellipsize(summary, 236, measure_small),
+                bg=BG_SURFACE,
+                fg=INK2,
+                font=fonts["small"],
+                anchor="w",
+            ).pack(anchor="w", padx=(22, 0))
+
+    def _rule_options(self, body, fonts, running: bool, measure_small) -> None:
+        state = "disabled" if running else "normal"
+        wordlist_items = []
+        other_items = []
+        for index, rule in enumerate(self.app.ruleset.rules):
+            cap = rule_capability(rule)
+            if cap.tier == CAP_WORDLIST:
+                wordlist_items.append((index, rule, rule_readiness(rule)))
+            else:
+                other_items.append((index, rule))
+
+        if wordlist_items:
+            self._section_header(
+                body,
+                "业务词表（按项目填词）",
+                bg=BADGE_WORDLIST_BG,
+                fg=BADGE_WORDLIST_FG,
+                fonts=fonts,
+                top_pad=0,
+            )
+            for index, rule, readiness in wordlist_items:
+                self._wordlist_row(body, index, rule, readiness, fonts, state, measure_small)
+
+        if other_items:
+            self._section_header(
+                body,
+                "内置识别与格式规则（开箱即用）",
+                bg=BADGE_BUILTIN_BG,
+                fg=BADGE_BUILTIN_FG,
+                fonts=fonts,
+                top_pad=(10 if wordlist_items else 0),
+            )
+            for index, rule in other_items:
+                self._builtin_row(body, index, rule, fonts, state, measure_small)
+
         # 「去掉页眉页脚」: its own line under the rule list, not a rule (方案.md 2.11).
         tk.Frame(body, bg=LINE2, height=1).pack(fill="x", pady=(8, 6))
         hf_var = tk.BooleanVar(value=self.app.remove_hf)
@@ -401,8 +616,8 @@ class MainView:
 
         hint = tk.Label(body, bg=BG_SURFACE, fg=INK2, font=fonts["small"], justify="left", anchor="w")
         # Tk wraps only at the space after "PDF"; lay the CJK lines out ourselves.
-        measure = tkfont.Font(font=hint.cget("font")).measure
-        hint.configure(text="\n".join(wrap_lines(hf_text.BOX_HINT, 260, measure)))
+        hint.configure(text="\n".join(wrap_lines(hf_text.BOX_HINT, 248, measure_small)))
+        hint.logical_text = hf_text.BOX_HINT
         hint.pack(anchor="w", padx=(20, 0))
         water_var = tk.BooleanVar(value=self.app.add_watermark)
         ttk.Checkbutton(
@@ -412,35 +627,26 @@ class MainView:
             state=state,
             command=lambda v=water_var: self.app.set_add_watermark(v.get()),
         ).pack(anchor="w", pady=(8, 0))
+        water_text = "打开后，PDF 每页和图片顶部会以英文标注筛查说明和处理时间。Word 和表格仅在文件名中标注。"
         water_hint = tk.Label(body, bg=BG_SURFACE, fg=INK2, font=fonts["small"], justify="left", anchor="w")
-        water_hint.configure(
-            text="\n".join(
-                wrap_lines(
-                    "打开后，PDF 每页和图片顶部会以英文标注筛查说明和处理时间。Word 和表格仅在文件名中标注。",
-                    260,
-                    measure,
-                )
-            )
-        )
+        water_hint.configure(text="\n".join(wrap_lines(water_text, 248, measure_small)))
+        water_hint.logical_text = water_text
         water_hint.pack(anchor="w", padx=(20, 0))
         tk.Frame(body, bg=LINE2, height=1).pack(fill="x", pady=(8, 0))
         n = len(self.app.ruleset.enabled_rules())
-        tk.Label(
+        summary_text = f"已选 {n} 类。命中文字按规则替换，PDF 位置窄时会先缩小或换成短码，图片用白色遮盖。"
+        summary_label = tk.Label(
             body,
-            text=(
-                f"已选 {n} 类。\n"
-                "命中的内容会换成该类的占位符\n"
-                "(可在规则设置里改)；\n"
-                "PDF 里位置窄时会先缩小，还放不下就换成短码；\n"
-                "图片用白色遮盖。"
-            ),
+            text="\n".join(wrap_lines(summary_text, 264, measure_small)),
             bg=BG_SURFACE,
             fg=INK2,
             font=fonts["small"],
             justify="left",
             anchor="w",
-        ).pack(anchor="w", pady=(12, 8))
-        ttk.Button(body, text="规则设置…", command=self.app.show_rules, state=state).pack(anchor="w")
+        )
+        summary_label.logical_text = summary_text
+        summary_label.pack(anchor="w", pady=(10, 8))
+        ttk.Button(body, text="规则设置…", command=self.app.show_rules, state=state).pack(anchor="w", pady=(0, 4))
 
     def _scan_actions(self, parent, fonts, running: bool) -> None:
         app = self.app
@@ -493,6 +699,32 @@ class MainView:
                 anchor="w",
                 justify="left",
             ).pack(fill="x", pady=(4, 0))
+
+
+def _ellipsize(text: str, max_px: int, measure) -> str:
+    if not text or measure(text) <= max_px:
+        return text
+    ellipsis = "…"
+    budget = max_px - measure(ellipsis)
+    if budget <= 0:
+        return ellipsis
+    low, high = 0, len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if measure(text[:mid]) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low].rstrip() + ellipsis
+
+
+def _rule_summary_text(rule) -> str:
+    example = rule.display_example().strip() if hasattr(rule, "display_example") else ""
+    if rule.kind == "detector":
+        return f"自动识别 · {example}" if example else "自动识别"
+    if example:
+        return f"如 {example}"
+    return "自动识别"
 
 
 def _type_label(suffix: str) -> str:
