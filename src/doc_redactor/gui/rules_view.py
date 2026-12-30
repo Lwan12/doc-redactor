@@ -239,18 +239,6 @@ class RulesView:
 
         # Pack footer BEFORE body so bottom-right buttons never clip at 960x640
         inner, actions = action_footer(self.frame)
-        tk.Label(
-            inner,
-            text=MSG_PERSIST_FOOT,
-            bg=BG_SURFACE,
-            fg=INK2,
-            font=fonts["small"],
-            anchor="w",
-            wraplength=640,
-            justify="left",
-        ).pack(side="left", fill="x", expand=True)
-        ttk.Button(actions, text="‹ 返回", command=self.app.rules_back).pack(side="right")
-        ttk.Button(actions, text=MSG_OPEN_DIR, command=self.app.open_settings_location).pack(side="right", padx=(0, 8))
         if self.app.settings_open_msg:
             tk.Label(
                 inner,
@@ -259,6 +247,15 @@ class RulesView:
                 fg=OK,
                 font=fonts["small"],
             ).pack(side="right", padx=8)
+        fit_label(
+            inner,
+            MSG_PERSIST_FOOT,
+            bg=BG_SURFACE,
+            fg=INK2,
+            font=fonts["small"],
+        ).pack(side="left", fill="x", expand=True)
+        ttk.Button(actions, text="‹ 返回", command=self.app.rules_back).pack(side="right")
+        ttk.Button(actions, text=MSG_OPEN_DIR, command=self.app.open_settings_location).pack(side="right", padx=(0, 8))
 
         body = tk.Frame(self.frame, bg=BG_PAGE)
         body.pack(fill="both", expand=True, padx=12, pady=8)
@@ -462,18 +459,15 @@ class RulesView:
 
         # Pack footer BEFORE body so bottom-right buttons never clip at 960x640
         inner, actions = action_footer(self.frame)
-        tk.Label(
+        fit_label(
             inner,
-            text=(
+            (
                 f"已选 {n} / {len(mains)} 条{extra}。"
                 "「字母加数字」从属「方案号清单」，「15 位旧身份证号」从属「身份证号」，不单独占条数。"
             ),
             bg=BG_SURFACE,
             fg=INK2,
             font=fonts["small"],
-            wraplength=600,
-            justify="left",
-            anchor="w",
         ).pack(side="left", fill="x", expand=True)
         ttk.Button(
             actions,
