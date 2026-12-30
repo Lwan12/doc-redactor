@@ -262,7 +262,18 @@ class App:
             if self.corrupt_name:
                 self.root.after_idle(self._show_corrupt_dialog)
 
+    def _dismiss_toast(self) -> None:
+        if self.toast is None:
+            return
+        try:
+            self.toast.destroy()
+        except tk.TclError:
+            pass
+        self.toast = None
+
     def show(self, name: str) -> None:
+        if name != self.screen:
+            self._dismiss_toast()
         self.screen = name
         self.reached = max(self.reached, self.current_step())
         self.main_view.hide()
@@ -614,10 +625,13 @@ class App:
         self.show("rules")
 
     def show_rules_page(self, page: str) -> None:
+        if page != self.rules_page:
+            self._dismiss_toast()
         self.rules_page = page
         self.show("rules")
 
     def rules_back(self) -> None:
+        self._dismiss_toast()
         if self.rules_page != "list":
             self.rule_form = retain_editor_draft(self.rule_form)
             self.word_form = retain_editor_draft(self.word_form)
@@ -628,11 +642,13 @@ class App:
         self.show("main")
 
     def new_rule(self) -> None:
+        self._dismiss_toast()
         self.rule_form = _empty_rule_form()
         self.rules_page = "edit"
         self.refresh()
 
     def new_words(self) -> None:
+        self._dismiss_toast()
         self.word_form = _empty_word_form()
         self.rules_page = "words"
         self.refresh()
@@ -640,6 +656,8 @@ class App:
     def edit_rule(self, index: int) -> None:
         rule = self.ruleset.rules[index]
         tier = classify_tier(rule)
+        if not (tier == TIER_SYSTEM_IMAGE or rule.kind == KIND_DETECTOR):
+            self._dismiss_toast()
         # Image detectors: toggle only — do not open an editor that can rewrite kind.
         if tier == TIER_SYSTEM_IMAGE or rule.kind == KIND_DETECTOR:
             tip = "「" + rule.name + "」是系统图片识别，只能开关，不能改识别方式。"

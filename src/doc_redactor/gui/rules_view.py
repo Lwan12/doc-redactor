@@ -153,6 +153,7 @@ class RulesView:
         self._live_word_test = None
         self._live_word_hit = None
         self._live_add = None
+        self._live_examples = None
         self._dup_was = None
 
     def present(self) -> None:
@@ -235,11 +236,12 @@ class RulesView:
         ttk.Button(bar, text="新增规则", style="Primary.TButton", command=self.app.new_rule).pack(side="left")
         ttk.Button(bar, text="新增词表", command=self.app.new_words).pack(side="left", padx=6)
         ttk.Button(bar, text="从常用规则库添加", command=self.app.show_library).pack(side="left")
-        ttk.Button(bar, text="导入…", command=self.app.browse_import).pack(side="left", padx=6)
-        ttk.Button(bar, text="导出…", command=self.app.export_rules_dialog).pack(side="left")
         more = ttk.Button(bar, text="更多 ▾", command=self.post_more_menu)
         more.pack(side="right")
         menu = tk.Menu(self.app.root, tearoff=0)
+        menu.add_command(label="导入…", command=self.app.browse_import)
+        menu.add_command(label="导出…", command=self.app.export_rules_dialog)
+        menu.add_separator()
         menu.add_command(label=MSG_RESET_MENU, command=self.app.ask_restore_defaults)
         menu.bind("<Unmap>", lambda _e: self._on_more_unmap())
         self._more_btn = more
@@ -283,7 +285,7 @@ class RulesView:
             tree.heading("act", text="操作")
             tree.column("on", width=80, stretch=False)
             tree.column("name", width=130, stretch=False)
-            tree.column("kind", width=72, stretch=False)
+            tree.column("kind", width=120, stretch=False)
             tree.column("ex", width=180, stretch=True)
             tree.column("repl", width=130, stretch=False)
             tree.column("act", width=140, stretch=False)
@@ -519,6 +521,19 @@ class RulesView:
             tk.Label(c4, text="位（没有就留空）", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(side="left", padx=4)
             d1.trace_add("write", lambda *_: self._set("digits", _int(d1.get(), 4)))
             d2.trace_add("write", lambda *_: self._set("digits2", _int(d2.get(), 0)))
+        elif mode == "placeholder":
+            cell = row(left, "照样写")
+            ph = tk.StringVar(value=form.get("placeholder", ""))
+            ttk.Entry(cell, textvariable=ph, font=fonts["mono_font"]).pack(fill="x")
+            fit_label(
+                cell,
+                "当前按「照样写」生效，如 PROJ-####（# 代表数字，@ 代表字母）。要改例子，请先选上面的「贴例子」。",
+                bg=BG_PAGE,
+                fg=INK2,
+                font=fonts["small"],
+            ).pack(fill="x", anchor="w")
+            ph.trace_add("write", lambda *_: self._set("placeholder", ph.get()))
+            self._live_examples = None
         else:
             cell = row(left, "例子")
             ex = tk.Text(cell, height=4, font=fonts["mono_font"], relief="solid", bd=1, wrap="word")
@@ -526,21 +541,11 @@ class RulesView:
             ex.pack(fill="x")
             hint = tk.Frame(cell, bg=BG_PAGE)
             hint.pack(fill="x", pady=4)
-            tk.Label(hint, text="例子都是你自己手上的，只在本机用。", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
+            tk.Label(hint, text="当前按「贴例子」生效。例子都是你自己手上的，只在本机用。", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
                 side="left"
             )
-            ttk.Button(hint, text="换成模板", command=lambda: self._set("match_mode", "template")).pack(side="right")
-            ph = tk.StringVar(value=form.get("placeholder", ""))
-            ttk.Entry(cell, textvariable=ph, font=fonts["mono_font"]).pack(fill="x", pady=(6, 0))
-            fit_label(
-                cell,
-                "也可以照样写，如 PROJ-####（# 代表数字，@ 代表字母）。写了这一行，就按它来，上面的例子先不用。",
-                bg=BG_PAGE,
-                fg=INK2,
-                font=fonts["small"],
-            ).pack(fill="x", anchor="w")
             ex.bind("<KeyRelease>", lambda _e: self._set("examples", ex.get("1.0", "end-1c")))
-            ph.trace_add("write", lambda *_: self._set("placeholder", ph.get()))
+            self._live_examples = ex
 
         desc_cell = row(left, "工具猜到的")
         desc = ev.guess.description if ev.guess.ok else "—（还没猜）"
