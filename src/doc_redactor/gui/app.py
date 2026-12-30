@@ -67,7 +67,19 @@ from doc_redactor.persist import (
 )
 from doc_redactor.export_style import certificate_export
 from doc_redactor.output_names import MSG_PREFIX_CLEANED, sanitize_output_prefix
+from doc_redactor.rule_ux import (
+    TIER_SYSTEM_IMAGE,
+    TIER_SYSTEM_TEXT,
+    can_delete_rule,
+    can_edit_replacement,
+    case_sensitive_locked,
+    classify_tier,
+    is_system_locked_pattern,
+    library_default_rule,
+    needs_fill_before_scan,
+)
 from doc_redactor.ruleset import (
+    KIND_DETECTOR,
     KIND_PATTERN,
     KIND_WORDLIST,
     LETTER_DIGIT_INNER,
@@ -627,7 +639,19 @@ class App:
 
     def edit_rule(self, index: int) -> None:
         rule = self.ruleset.rules[index]
+        tier = classify_tier(rule)
+        # Image detectors: toggle only — do not open an editor that can rewrite kind.
+        if tier == TIER_SYSTEM_IMAGE or rule.kind == KIND_DETECTOR:
+            tip = "「" + rule.name + "」是系统图片识别，只能开关，不能改识别方式。"
+            if self.toast is not None:
+                try:
+                    self.toast.destroy()
+                except tk.TclError:
+                    pass
+            self.toast = show_toast(self.root, tip, None)
+            return
         if rule.kind == KIND_WORDLIST:
+            locked = case_sensitive_locked(rule.name)
             self.word_form = {
                 "index": index,
                 "name": rule.name,
@@ -637,7 +661,7 @@ class App:
                 "message": None,
                 "snap": None,
                 "snap_at": None,
-                "case_sensitive": rule.case_sensitive,
+                "case_sensitive": False if locked else rule.case_sensitive,
                 "test": "",
                 "kind": "plan" if rule.name == PROTOCOL_LIST_NAME else "words",
                 "replacement": rule.replacement_text(),
@@ -645,6 +669,29 @@ class App:
             self.rules_page = "words"
             self.refresh()
             return
+        if tier == TIER_SYSTEM_TEXT or is_system_locked_pattern(rule):
+            self.rule_form = _empty_rule_form()
+            self.rule_form.update(
+                {
+                    "index": index,
+                    "name": rule.name,
+                    "examples": "\n".join(rule.examples),
+                    "placeholder": rule.placeholder,
+                    "case_sensitive": rule.case_sensitive,
+                    "replacement": rule.replacement_text(),
+                    "advanced": None,
+                    "adv_open": False,
+                    "locked_system": True,
+                    "lock_kind": rule.kind,
+                    "lock_pattern": rule.pattern,
+                    "lock_enabled": rule.enabled,
+                    "match_mode": "examples",
+                }
+            )
+            self.rules_page = "edit"
+            self.refresh()
+            return
+        match_mode = "placeholder" if rule.placeholder.strip() else "examples"
         self.rule_form = _empty_rule_form()
         self.rule_form.update(
             {
@@ -655,12 +702,24 @@ class App:
                 "case_sensitive": rule.case_sensitive,
                 "replacement": rule.replacement_text(),
                 "advanced": None,
+                "locked_system": False,
+                "match_mode": match_mode,
             }
         )
         self.rules_page = "edit"
         self.refresh()
 
     def delete_rule(self, index: int) -> None:
+        rule = self.ruleset.rules[index]
+        if not can_delete_rule(rule):
+            tip = "「" + rule.name + "」是系统识别，不能删除，只能开关。"
+            if self.toast is not None:
+                try:
+                    self.toast.destroy()
+                except tk.TclError:
+                    pass
+            self.toast = show_toast(self.root, tip, None)
+            return
         self._reset_lib_snap = None
         rule = self.ruleset.delete(index)
         self.persist_now()
@@ -728,20 +787,54 @@ class App:
 
     def save_rule(self) -> None:
         form = self.rule_form
+        if form.get("locked_system") and form.get("index") is not None:
+            idx = form["index"]
+            old = self.ruleset.rules[idx]
+            if not can_edit_replacement(old):
+                self.rules_page = "list"
+                self.refresh()
+                return
+            updated = Rule(
+                name=old.name,
+                kind=form.get("lock_kind") or old.kind,
+                enabled=old.enabled,
+                examples=list(old.examples),
+                placeholder=old.placeholder,
+                pattern=form.get("lock_pattern") or old.pattern,
+                case_sensitive=old.case_sensitive,
+                extra_flags=old.extra_flags,
+                replacement=form.get("replacement") or "",
+                terms=list(old.terms),
+                source_path=old.source_path,
+            )
+            self._reset_lib_snap = None
+            self.ruleset.replace(idx, updated)
+            self.persist_now()
+            self.rules_page = "list"
+            self.refresh()
+            return
+        mode = form.get("match_mode") or (
+            "template"
+            if form.get("template")
+            else ("placeholder" if (form.get("placeholder") or "").strip() else "examples")
+        )
+        use_template = mode == "template"
+        use_placeholder = mode == "placeholder"
+        use_advanced = bool(form.get("adv_open")) and form.get("advanced") is not None
         ev = evaluate_rule_form(
             name=form.get("name", ""),
-            examples_text=form.get("examples", ""),
-            placeholder=form.get("placeholder", ""),
+            examples_text=form.get("examples", "") if mode == "examples" else "",
+            placeholder=form.get("placeholder", "") if use_placeholder else "",
             test_text=form.get("test", ""),
             existing_names=self.ruleset.names(),
             overwrite=bool(form.get("overwrite")),
             case_sensitive=bool(form.get("case_sensitive")),
-            template=form.get("template_kind") if form.get("template") else None,
+            template=form.get("template_kind") if use_template else None,
             template_letters=int(form.get("letters") or 3),
             template_sep=form.get("sep", "-"),
             template_digits=int(form.get("digits") or 4),
             template_digits2=int(form.get("digits2") or 0),
-            advanced=form.get("advanced"),
+            advanced=form.get("advanced") if use_advanced else None,
             editing_name=None
             if form.get("index") is None
             else self.ruleset.rules[form["index"]].name,
@@ -750,16 +843,19 @@ class App:
             self.refresh()
             return
         examples = [line.strip() for line in form.get("examples", "").splitlines() if line.strip()]
+        placeholder = form.get("placeholder", "") if use_placeholder else ""
         rule = Rule(
             name=form.get("name", "").strip(),
             kind=KIND_PATTERN,
             enabled=True,
-            examples=examples,
-            placeholder=form.get("placeholder", ""),
+            examples=examples if mode == "examples" else (examples[:1] if examples else []),
+            placeholder=placeholder,
             pattern=ev.pattern,
             case_sensitive=bool(form.get("case_sensitive")),
             replacement=form.get("replacement") or "",
         )
+        if form.get("index") is not None:
+            rule.enabled = self.ruleset.rules[form["index"]].enabled
         self._reset_lib_snap = None
         if form.get("index") is not None:
             self.ruleset.replace(form["index"], rule)
@@ -768,6 +864,42 @@ class App:
         self.persist_now()
         self.rules_page = "list"
         self.refresh()
+
+    def restore_rule_default(self, index: int) -> None:
+        rule = self.ruleset.rules[index]
+        factory = library_default_rule(rule.name)
+        if factory is None:
+            tip = "「" + rule.name + "」没有系统默认可恢复。"
+            if self.toast is not None:
+                try:
+                    self.toast.destroy()
+                except tk.TclError:
+                    pass
+            self.toast = show_toast(self.root, tip, None)
+            return
+        factory.enabled = rule.enabled
+        self._reset_lib_snap = None
+        self.ruleset.replace(index, factory)
+        self.persist_now()
+        self.refresh()
+        tip = "已恢复「" + rule.name + "」的系统默认。10 分钟内可撤销。"
+        if self.toast is not None:
+            try:
+                self.toast.destroy()
+            except tk.TclError:
+                pass
+        self.toast = show_toast(self.root, tip, self.undo_rules)
+        self._arm_undo_expiry()
+
+    def rules_needing_fill(self) -> list:
+        return [r for r in self.ruleset.rules if needs_fill_before_scan(r)]
+
+    def go_fill_words(self, rule_name: str) -> None:
+        idx = self.ruleset.find_index(rule_name)
+        if idx is None:
+            return
+        self.show_rules()
+        self.edit_rule(idx)
 
     def add_word_lines(self, raw: str) -> None:
         form = self.word_form
@@ -928,6 +1060,19 @@ class App:
     def start_scan(self) -> None:
         if not self.files or not self.ruleset.enabled_rules() or self.output_error:
             return
+        needing = self.rules_needing_fill()
+        if needing:
+            names = "、".join(r.name for r in needing[:5])
+            choice = confirm_dialog(
+                self.root,
+                "词表还没就绪",
+                f"这些已勾选规则仍是空词表或示例词：{names}。现在扫描不会按你的业务词命中。要先去填词，还是仍然开始？",
+                [("仍然开始", "scan", True), ("去填词", "fill", False)],
+            )
+            if choice != "scan":
+                if choice == "fill" or choice is None:
+                    self.go_fill_words(needing[0].name)
+                return
         self._check_output()
         if self.output_error:
             self.refresh()
@@ -2025,6 +2170,11 @@ def _empty_rule_form() -> dict:
         "advanced": None,
         "adv_open": False,
         "guessing": False,
+        "match_mode": "examples",
+        "locked_system": False,
+        "lock_kind": None,
+        "lock_pattern": None,
+        "lock_enabled": None,
     }
 
 

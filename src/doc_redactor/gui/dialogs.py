@@ -251,7 +251,8 @@ def prompt_dialog(
 def show_toast(parent: tk.Misc, text: str, undo_cmd, *, delay_ms: int = 10 * 60 * 1000) -> tk.Frame:
     toast = tk.Frame(parent, bg=INK, padx=12, pady=8)
     tk.Label(toast, text=text, bg=INK, fg="#ffffff", wraplength=360, justify="left").pack(side="left")
-    ttk.Button(toast, text="撤销", command=undo_cmd).pack(side="left", padx=(12, 0))
+    if undo_cmd is not None:
+        ttk.Button(toast, text="撤销", command=undo_cmd).pack(side="left", padx=(12, 0))
     toast.place(relx=1, rely=1, x=-16, y=-64, anchor="se")
 
     def hide() -> None:
