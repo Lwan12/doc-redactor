@@ -75,6 +75,43 @@ def _int(value: str, default: int) -> int:
         return default
 
 
+def _keep_var(view, var: tk.Variable):
+    """Hold a strong reference on the view so Tk variables are never garbage-collected early."""
+    if not hasattr(view, "_vars"):
+        view._vars = []
+    view._vars.append(var)
+    return var
+
+
+_EDIT_TEXT_STYLE = {
+    "bg": BG_SURFACE,
+    "fg": INK,
+    "insertbackground": INK,
+    "selectbackground": HL,
+    "selectforeground": INK,
+    "relief": "solid",
+    "bd": 1,
+    "highlightthickness": 0,
+    "padx": 6,
+    "pady": 4,
+    "wrap": "word",
+}
+
+_AFTER_TEXT_STYLE = {
+    "bg": BG_INSET,
+    "fg": INK,
+    "selectbackground": HL,
+    "selectforeground": INK,
+    "relief": "solid",
+    "bd": 1,
+    "highlightthickness": 0,
+    "padx": 6,
+    "pady": 4,
+    "wrap": "word",
+    "state": "disabled",
+}
+
+
 def paint_hits(widget: tk.Text, hits: list[TestHit]) -> None:
     widget.tag_remove("hit", "1.0", "end")
     for hit in hits:
@@ -261,7 +298,7 @@ def build_detector_page(view) -> None:
         return cell
 
     toggle_cell = detail_row("当前状态")
-    enabled_var = tk.BooleanVar(value=bool(rule.enabled))
+    enabled_var = _keep_var(view, tk.BooleanVar(value=bool(rule.enabled)))
     ttk.Checkbutton(
         toggle_cell,
         text="启用此项图片检测（开启后扫描时会自动识别并白色遮盖）",
@@ -425,7 +462,7 @@ def build_builtin_page(view) -> None:
     if initial_repl is None:
         initial_repl = rule.replacement_text()
         form["replacement"] = initial_repl
-    repl_var = tk.StringVar(value=initial_repl)
+    repl_var = _keep_var(view, tk.StringVar(value=initial_repl))
     repl_entry = ttk.Entry(repl_cell, textvariable=repl_var, font=fonts["mono_font"])
     repl_entry.pack(fill="x")
     fit_label(repl_cell, MSG_REPL_HINT, bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
@@ -455,7 +492,9 @@ def build_builtin_page(view) -> None:
     rhead.pack(fill="x", pady=(0, 4))
     tk.Label(rhead, text="试一段真实文字", bg=BG_PAGE, fg=INK, font=fonts["bold"]).pack(side="left")
 
-    mode_var = tk.StringVar(value=form.get("preview_mode") if form.get("preview_mode") in ("orig", "after") else "orig")
+    mode_var = _keep_var(
+        view, tk.StringVar(value=form.get("preview_mode") if form.get("preview_mode") in ("orig", "after") else "orig")
+    )
     toggle_box = tk.Frame(rhead, bg=BG_PAGE)
     toggle_box.pack(side="right")
     ttk.Radiobutton(
@@ -477,21 +516,17 @@ def build_builtin_page(view) -> None:
     preview_slot.pack(fill="both", expand=True, pady=(0, 4))
 
     test_text = tk.Text(
-        preview_slot, width=20, height=10, font=fonts["ui"], relief="solid", bd=1, wrap="word", undo=True
+        preview_slot, width=20, height=10, font=fonts["ui"], undo=True, **_EDIT_TEXT_STYLE
     )
     test_text.insert("1.0", form.get("test", ""))
-    test_text.tag_configure("hit", background=HL, underline=True)
+    test_text.tag_configure("hit", background=HL, foreground=INK, underline=True)
 
     after_text = tk.Text(
         preview_slot,
         width=20,
         height=10,
         font=fonts["ui"],
-        relief="solid",
-        bd=1,
-        wrap="word",
-        bg=BG_INSET,
-        state="disabled",
+        **_AFTER_TEXT_STYLE,
     )
     after_text.tag_configure("repl", background=OK_BG, foreground=OK)
 
@@ -633,14 +668,15 @@ def build_custom_edit_page(view) -> None:
         return cell
 
     # Rule name
-    name_var = tk.StringVar(value=form.get("name", ""))
+    name_var = _keep_var(view, tk.StringVar(value=form.get("name", "")))
     name_entry = ttk.Entry(row(left, "规则名"), textvariable=name_var)
     name_entry.pack(fill="x")
 
     # Explicit 3-way mode selector
     mode_row_cell = row(left, "识别方式")
     base_mode = _base_mode_for_form(form)
-    radio_var = tk.StringVar(value=base_mode)
+    radio_var = _keep_var(view, tk.StringVar(value=base_mode))
+    mode_row_cell._radio_var = radio_var
     is_adv_active = active_mode == MODE_ADVANCED
 
     def switch_basic_mode(chosen: str) -> None:
@@ -703,7 +739,7 @@ def build_custom_edit_page(view) -> None:
 
     if base_mode == MODE_TEMPLATE:
         tpl_cell = row(basic_inputs, "模板")
-        tpl_kind_var = tk.StringVar(value=form.get("template_kind", TEMPLATES[0]))
+        tpl_kind_var = _keep_var(view, tk.StringVar(value=form.get("template_kind", TEMPLATES[0])))
         tpl_box = ttk.Combobox(tpl_cell, values=list(TEMPLATES), textvariable=tpl_kind_var, state="readonly")
         tpl_box.pack(side="left")
 
@@ -719,32 +755,32 @@ def build_custom_edit_page(view) -> None:
         cur_tpl = tpl_kind_var.get()
         if cur_tpl == TEMPLATE_DIGITS:
             c4 = row(basic_inputs, "数字几位")
-            digits_var = tk.StringVar(value=str(form.get("digits", 4)))
+            digits_var = _keep_var(view, tk.StringVar(value=str(form.get("digits", 4))))
             ttk.Entry(c4, textvariable=digits_var, width=6).pack(side="left")
             tk.Label(c4, text="位", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(side="left", padx=4)
         elif cur_tpl == TEMPLATE_DATE:
             c3 = row(basic_inputs, "分隔符")
-            sep_var = tk.StringVar(value=form.get("sep", "-"))
+            sep_var = _keep_var(view, tk.StringVar(value=form.get("sep", "-")))
             ttk.Entry(c3, textvariable=sep_var, width=6).pack(side="left")
             fit_label(c3, "如 -、/ 或 .（如 2026-09-12）", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
                 side="left", fill="x", expand=True, padx=(6, 0)
             )
         else:
             c2 = row(basic_inputs, "字母几位")
-            letters_var = tk.StringVar(value=str(form.get("letters", 3)))
+            letters_var = _keep_var(view, tk.StringVar(value=str(form.get("letters", 3))))
             ttk.Entry(c2, textvariable=letters_var, width=6).pack(side="left")
             tk.Label(c2, text="位", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(side="left", padx=4)
 
             c3 = row(basic_inputs, "分隔符")
-            sep_var = tk.StringVar(value=form.get("sep", "-"))
+            sep_var = _keep_var(view, tk.StringVar(value=form.get("sep", "-")))
             ttk.Entry(c3, textvariable=sep_var, width=6).pack(side="left")
             fit_label(c3, "横线填 -，没有就留空", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
                 side="left", fill="x", expand=True, padx=(6, 0)
             )
 
             c4 = row(basic_inputs, "数字几位")
-            digits_var = tk.StringVar(value=str(form.get("digits", 4)))
-            digits2_var = tk.StringVar(value=str(form.get("digits2", 3)))
+            digits_var = _keep_var(view, tk.StringVar(value=str(form.get("digits", 4))))
+            digits2_var = _keep_var(view, tk.StringVar(value=str(form.get("digits2", 3))))
             ttk.Entry(c4, textvariable=digits_var, width=5).pack(side="left")
             tk.Label(c4, text="位，再接：", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(side="left")
             ttk.Entry(c4, textvariable=digits2_var, width=5).pack(side="left")
@@ -753,7 +789,7 @@ def build_custom_edit_page(view) -> None:
             )
     elif base_mode == MODE_PLACEHOLDER:
         ph_cell = row(basic_inputs, "格式写法")
-        ph_var = tk.StringVar(value=form.get("placeholder", ""))
+        ph_var = _keep_var(view, tk.StringVar(value=form.get("placeholder", "")))
         ttk.Entry(ph_cell, textvariable=ph_var, font=fonts["mono_font"]).pack(fill="x")
         fit_label(
             ph_cell,
@@ -764,7 +800,7 @@ def build_custom_edit_page(view) -> None:
         ).pack(fill="x", anchor="w", pady=(3, 0))
     else:
         ex_cell = row(basic_inputs, "例子")
-        ex_widget = tk.Text(ex_cell, width=20, height=3, font=fonts["mono_font"], relief="solid", bd=1, wrap="word")
+        ex_widget = tk.Text(ex_cell, width=20, height=3, font=fonts["mono_font"], **_EDIT_TEXT_STYLE)
         ex_widget.insert("1.0", form.get("examples", ""))
         ex_widget.pack(fill="x")
         fit_label(
@@ -787,7 +823,7 @@ def build_custom_edit_page(view) -> None:
 
     # Case sensitive
     cs_cell = row(left, "区分大小写")
-    cs_var = tk.BooleanVar(value=bool(form.get("case_sensitive", False)))
+    cs_var = _keep_var(view, tk.BooleanVar(value=bool(form.get("case_sensitive", False))))
     ttk.Checkbutton(
         cs_cell,
         text="区分大小写  默认不区分：宁可多遮，不能漏遮",
@@ -798,7 +834,7 @@ def build_custom_edit_page(view) -> None:
     repl_cell = row(left, "替换成")
     user_edited_repl = {"flag": bool((form.get("replacement") or "").strip())}
     repl_init = form.get("replacement") or redaction_label(form.get("name") or "规则名")
-    repl_var = tk.StringVar(value=repl_init)
+    repl_var = _keep_var(view, tk.StringVar(value=repl_init))
     ttk.Entry(repl_cell, textvariable=repl_var, font=fonts["mono_font"]).pack(fill="x")
     fit_label(repl_cell, MSG_REPL_HINT, bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
         fill="x", anchor="w", pady=(2, 0)
@@ -809,7 +845,7 @@ def build_custom_edit_page(view) -> None:
     dup_slot.pack(fill="x")
     dup_row = tk.Frame(dup_slot, bg=BG_PAGE)
     tk.Label(dup_row, text="", bg=BG_PAGE, width=10).pack(side="left")
-    ov_var = tk.BooleanVar(value=bool(form.get("overwrite", False)))
+    ov_var = _keep_var(view, tk.BooleanVar(value=bool(form.get("overwrite", False))))
     ov_chk = ttk.Checkbutton(
         dup_row,
         text=f"覆盖旧的「{form.get('name', '').strip()}」",
@@ -840,7 +876,7 @@ def build_custom_edit_page(view) -> None:
             font=fonts["small"],
         ).pack(fill="x", anchor="w")
         adv_init = form.get("advanced") if form.get("advanced") is not None else (ev.guess.inner_pattern or "")
-        adv_var = tk.StringVar(value=adv_init)
+        adv_var = _keep_var(view, tk.StringVar(value=adv_init))
         ttk.Entry(left, textvariable=adv_var, font=fonts["mono_font"]).pack(fill="x", pady=3)
 
     # Right pane: Test box + orig/after toggle
@@ -848,8 +884,11 @@ def build_custom_edit_page(view) -> None:
     rhead.pack(fill="x", pady=(0, 4))
     tk.Label(rhead, text="试一段真实文字", bg=BG_PAGE, fg=INK, font=fonts["bold"]).pack(side="left")
 
-    pmode_var = tk.StringVar(
-        value=form.get("preview_mode") if form.get("preview_mode") in ("orig", "after") else "orig"
+    pmode_var = _keep_var(
+        view,
+        tk.StringVar(
+            value=form.get("preview_mode") if form.get("preview_mode") in ("orig", "after") else "orig"
+        ),
     )
     ptoggle = tk.Frame(rhead, bg=BG_PAGE)
     ptoggle.pack(side="right")
@@ -872,21 +911,17 @@ def build_custom_edit_page(view) -> None:
     preview_slot.pack(fill="both", expand=True, pady=(0, 4))
 
     test_widget = tk.Text(
-        preview_slot, width=20, height=9, font=fonts["ui"], relief="solid", bd=1, wrap="word", undo=True
+        preview_slot, width=20, height=9, font=fonts["ui"], undo=True, **_EDIT_TEXT_STYLE
     )
     test_widget.insert("1.0", form.get("test", ""))
-    test_widget.tag_configure("hit", background=HL, underline=True)
+    test_widget.tag_configure("hit", background=HL, foreground=INK, underline=True)
 
     after_widget = tk.Text(
         preview_slot,
         width=20,
         height=9,
         font=fonts["ui"],
-        relief="solid",
-        bd=1,
-        wrap="word",
-        bg=BG_INSET,
-        state="disabled",
+        **_AFTER_TEXT_STYLE,
     )
     after_widget.tag_configure("repl", background=OK_BG, foreground=OK)
 
@@ -1175,13 +1210,13 @@ def build_words_page(view) -> None:
         cell.pack(side="left", fill="x", expand=True, padx=8)
         return cell
 
-    name_var = tk.StringVar(value=form.get("name", ""))
+    name_var = _keep_var(view, tk.StringVar(value=form.get("name", "")))
     ttk.Entry(labeled("词表名"), textvariable=name_var).pack(fill="x")
 
     cs_locked = not cap.can_edit_case_sensitive or cur_name == PROTOCOL_LIST_NAME
     if cs_locked:
         form["case_sensitive"] = False
-    cs_var = tk.BooleanVar(value=False if cs_locked else bool(form.get("case_sensitive", False)))
+    cs_var = _keep_var(view, tk.BooleanVar(value=False if cs_locked else bool(form.get("case_sensitive", False))))
     cs_cell = labeled("区分大小写")
     cs_chk = ttk.Checkbutton(
         cs_cell,
@@ -1202,7 +1237,7 @@ def build_words_page(view) -> None:
 
     user_edited_repl = {"flag": bool((form.get("replacement") or "").strip())}
     repl_init = form.get("replacement") or redaction_label(form.get("name") or "规则名")
-    repl_var = tk.StringVar(value=repl_init)
+    repl_var = _keep_var(view, tk.StringVar(value=repl_init))
     repl_cell = labeled("替换成")
     ttk.Entry(repl_cell, textvariable=repl_var, font=fonts["mono_font"]).pack(fill="x")
     fit_label(repl_cell, MSG_REPL_HINT, bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
@@ -1210,7 +1245,7 @@ def build_words_page(view) -> None:
     )
 
     add_cell = labeled("加词")
-    add_box = tk.Text(add_cell, width=20, height=3, relief="solid", bd=1, wrap="word")
+    add_box = tk.Text(add_cell, width=20, height=3, font=fonts["ui"], **_EDIT_TEXT_STYLE)
     add_box.insert("1.0", form.get("incoming", ""))
     add_box.pack(fill="x")
     add_box.bind("<KeyRelease>", lambda _e: form.__setitem__("incoming", add_box.get("1.0", "end-1c")))
@@ -1250,8 +1285,11 @@ def build_words_page(view) -> None:
     thead = tk.Frame(left, bg=BG_PAGE)
     thead.pack(fill="x", pady=(6, 2))
     tk.Label(thead, text="试一段真实文字", bg=BG_PAGE, fg=INK, font=fonts["bold"]).pack(side="left")
-    pmode_var = tk.StringVar(
-        value=form.get("preview_mode") if form.get("preview_mode") in ("orig", "after") else "orig"
+    pmode_var = _keep_var(
+        view,
+        tk.StringVar(
+            value=form.get("preview_mode") if form.get("preview_mode") in ("orig", "after") else "orig"
+        ),
     )
     ptoggle = tk.Frame(thead, bg=BG_PAGE)
     ptoggle.pack(side="right")
@@ -1273,19 +1311,16 @@ def build_words_page(view) -> None:
     preview_slot = tk.Frame(left, bg=BG_PAGE)
     preview_slot.pack(fill="both", expand=True, pady=(0, 2))
 
-    test_widget = tk.Text(preview_slot, width=20, height=3, relief="solid", bd=1, wrap="word")
+    test_widget = tk.Text(preview_slot, width=20, height=3, font=fonts["ui"], **_EDIT_TEXT_STYLE)
     test_widget.insert("1.0", form.get("test", ""))
-    test_widget.tag_configure("hit", background=HL, underline=True)
+    test_widget.tag_configure("hit", background=HL, foreground=INK, underline=True)
 
     after_widget = tk.Text(
         preview_slot,
         width=20,
         height=3,
-        relief="solid",
-        bd=1,
-        wrap="word",
-        bg=BG_INSET,
-        state="disabled",
+        font=fonts["ui"],
+        **_AFTER_TEXT_STYLE,
     )
     after_widget.tag_configure("repl", background=OK_BG, foreground=OK)
 

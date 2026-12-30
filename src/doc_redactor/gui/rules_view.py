@@ -146,6 +146,7 @@ class RulesView:
         self._menu_gap = None
         self._menu_pane = None
         self._placing_menu = False
+        self._vars: list[tk.Variable] = []
 
     def present(self) -> None:
         self.frame.pack(fill="both", expand=True)
@@ -153,6 +154,7 @@ class RulesView:
 
     def hide(self) -> None:
         self._cancel_jobs()
+        self._vars.clear()
         self.frame.pack_forget()
 
     def _cancel_jobs(self) -> None:
@@ -165,6 +167,7 @@ class RulesView:
 
     def refresh(self) -> None:
         self._cancel_jobs()
+        self._vars.clear()
         for child in self.frame.winfo_children():
             child.destroy()
         page = self.app.rules_page
@@ -674,6 +677,7 @@ class RulesView:
             side="left"
         )
         how = tk.StringVar(value=DUP_SKIP)
+        self._vars.append(how)
         box = ttk.Combobox(
             action_row,
             values=[DUP_SKIP, DUP_RENAME, DUP_OVERWRITE],
