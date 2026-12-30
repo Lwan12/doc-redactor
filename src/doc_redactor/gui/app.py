@@ -45,7 +45,15 @@ from doc_redactor.gui.main_view import MainView
 from doc_redactor.gui.result_view import RESULT_THREE_COLUMN_WIDTH, ResultView
 from doc_redactor.gui.rules_view import RulesView
 from doc_redactor.gui.theme import BG_PAGE, setup_style, marker_for
-from doc_redactor.pattern_guess import evaluate_rule_form
+from doc_redactor.pattern_guess import (
+    MODE_ADVANCED,
+    MODE_EXAMPLES,
+    MODE_PLACEHOLDER,
+    MODE_TEMPLATE,
+    evaluate_rule_form,
+    infer_input_mode,
+    strip_pattern_wrapper,
+)
 from doc_redactor.persist import (
     MSG_BAD_BODY,
     MSG_BAD_FILE,
@@ -68,18 +76,28 @@ from doc_redactor.persist import (
 from doc_redactor.export_style import certificate_export
 from doc_redactor.output_names import MSG_PREFIX_CLEANED, sanitize_output_prefix
 from doc_redactor.ruleset import (
+    CAP_BUILTIN_LOCKED,
+    CAP_CUSTOM_PATTERN,
+    CAP_DETECTOR,
+    CAP_WORDLIST,
+    ID18_NAME,
     KIND_PATTERN,
     KIND_WORDLIST,
     LETTER_DIGIT_INNER,
     LETTER_DIGIT_NAME,
     PROTOCOL_LIST_NAME,
+    QR_NAME,
+    SAMPLE_WORDLIST_DEFAULTS,
     UNDO_TTL_SECONDS,
     Rule,
     RuleSet,
     add_words,
     apply_library_toggle,
+    birth_date_rule,
     common_library,
     default_library_checked,
+    library_item_to_rule,
+    rule_capability,
     word_dup_message,
 )
 from doc_redactor.scan import (
@@ -231,6 +249,9 @@ class App:
         self.rules_page = "list"
         self.rule_form: dict = _empty_rule_form()
         self.word_form: dict = _empty_word_form()
+        self.builtin_form: dict = _empty_builtin_form()
+        self.detector_form: dict = {"index": None}
+        self.rules_return_to_main: bool = False
         self.import_preview = None
         self.cancel_event: Event | None = None
         self.scan_generation = 0
@@ -435,6 +456,7 @@ class App:
         elif target == "rules":
             self.cancelled = False
             self.main_step = 1
+            self.rules_return_to_main = False
             self.rules_page = "list"
             self.show("rules")
 
@@ -598,6 +620,7 @@ class App:
             self.refresh()
 
     def show_rules(self) -> None:
+        self.rules_return_to_main = False
         self.rules_page = "list"
         self.show("rules")
 
@@ -605,13 +628,23 @@ class App:
         self.rules_page = page
         self.show("rules")
 
+    def _exit_rule_editor(self) -> None:
+        if self.rules_return_to_main:
+            self.rules_return_to_main = False
+            self.rules_page = "list"
+            self.main_step = 1
+            self.show("main")
+            return
+        self.rules_page = "list"
+        self.refresh()
+
     def rules_back(self) -> None:
         if self.rules_page != "list":
             self.rule_form = retain_editor_draft(self.rule_form)
             self.word_form = retain_editor_draft(self.word_form)
-            self.rules_page = "list"
-            self.refresh()
+            self._exit_rule_editor()
             return
+        self.rules_return_to_main = False
         self.main_step = 1 if self.files else 0
         self.show("main")
 
@@ -626,8 +659,11 @@ class App:
         self.refresh()
 
     def edit_rule(self, index: int) -> None:
+        if not (0 <= index < len(self.ruleset.rules)):
+            return
         rule = self.ruleset.rules[index]
-        if rule.kind == KIND_WORDLIST:
+        cap = rule_capability(rule)
+        if cap.tier == CAP_WORDLIST:
             self.word_form = {
                 "index": index,
                 "name": rule.name,
@@ -637,7 +673,7 @@ class App:
                 "message": None,
                 "snap": None,
                 "snap_at": None,
-                "case_sensitive": rule.case_sensitive,
+                "case_sensitive": False if rule.name == PROTOCOL_LIST_NAME else bool(rule.case_sensitive),
                 "test": "",
                 "kind": "plan" if rule.name == PROTOCOL_LIST_NAME else "words",
                 "replacement": rule.replacement_text(),
@@ -645,33 +681,149 @@ class App:
             self.rules_page = "words"
             self.refresh()
             return
-        self.rule_form = _empty_rule_form()
-        self.rule_form.update(
-            {
+        if cap.tier == CAP_DETECTOR:
+            self.detector_form = {"index": index}
+            self.rules_page = "detector"
+            self.refresh()
+            return
+        if cap.tier == CAP_BUILTIN_LOCKED:
+            self.builtin_form = {
                 "index": index,
-                "name": rule.name,
-                "examples": "\n".join(rule.examples),
-                "placeholder": rule.placeholder,
-                "case_sensitive": rule.case_sensitive,
                 "replacement": rule.replacement_text(),
-                "advanced": None,
+                "test": "",
+                "preview_mode": "orig",
             }
-        )
-        self.rules_page = "edit"
-        self.refresh()
+            self.rules_page = "builtin"
+            self.refresh()
+            return
+        if cap.tier == CAP_CUSTOM_PATTERN:
+            mode = infer_input_mode(rule)
+            inner = strip_pattern_wrapper(rule.pattern) if mode == MODE_ADVANCED else None
+            self.rule_form = _empty_rule_form()
+            self.rule_form.update(
+                {
+                    "index": index,
+                    "name": rule.name,
+                    "input_mode": mode,
+                    "examples": "\n".join(rule.examples),
+                    "placeholder": rule.placeholder,
+                    "case_sensitive": rule.case_sensitive,
+                    "replacement": rule.replacement_text(),
+                    "template": mode == MODE_TEMPLATE,
+                    "advanced": inner,
+                    "adv_open": mode == MODE_ADVANCED,
+                }
+            )
+            self.rules_page = "edit"
+            self.refresh()
 
-    def delete_rule(self, index: int) -> None:
+    def edit_rule_by_name(self, name: str, *, return_to_main: bool = False) -> None:
+        index = self.ruleset.find_index(name)
+        if index is None:
+            return
+        self.rules_return_to_main = bool(return_to_main)
+        self.edit_rule(index)
+        self.show("rules")
+
+    def save_builtin_rule(self) -> None:
+        index = self.builtin_form.get("index")
+        if index is None or not (0 <= index < len(self.ruleset.rules)):
+            return
+        replacement = (self.builtin_form.get("replacement") or "").strip()
         self._reset_lib_snap = None
-        rule = self.ruleset.delete(index)
+        self.ruleset.update_replacement(index, replacement)
+        self.persist_now()
+        self._arm_undo_expiry()
+        self._exit_rule_editor()
+
+    def toggle_detector_in_form(self, enabled: bool) -> None:
+        index = self.detector_form.get("index")
+        if index is None or not (0 <= index < len(self.ruleset.rules)):
+            return
+        self.ruleset.set_enabled(index, bool(enabled))
         self.persist_now()
         self.refresh()
+
+    def reset_single_rule(self, index: int) -> None:
+        if not self.ruleset.reset_rule(index, desktop=True):
+            return
+        self._reset_lib_snap = None
+        self.persist_now()
+        self._arm_undo_expiry()
+        reloaded = (
+            (self.rules_page == "builtin" and self.builtin_form.get("index") == index)
+            or (self.rules_page == "words" and self.word_form.get("index") == index)
+            or (self.rules_page == "edit" and self.rule_form.get("index") == index)
+            or (self.rules_page == "detector" and self.detector_form.get("index") == index)
+        )
+        if reloaded:
+            self.edit_rule(index)
+        else:
+            self.refresh()
+        label = self.ruleset.undo_label()
+        if label:
+            self._show_toast(label, self.undo_rules)
+
+    def clear_sample_words(self) -> None:
+        form = self.word_form
+        name = (form.get("name") or "").strip()
+        defaults = {w.strip().lower() for w in SAMPLE_WORDLIST_DEFAULTS.get(name, ())}
+        if not defaults:
+            return
+        words = list(form.get("words") or [])
+        remaining = [w for w in words if w.strip().lower() not in defaults]
+        if len(remaining) == len(words):
+            return
+        form["snap"] = words
+        form["snap_at"] = time.monotonic()
+        self._arm_word_undo_expiry()
+        form["words"] = remaining
+        form["sel"] = []
+        form["message"] = ("n", "已清除示例词，请添加你的真实名称。10 分钟内可撤销。")
+        self.refresh()
+
+    def _show_toast(self, text: str, undo_cmd=None, *, delay_ms: int | None = None) -> None:
         if self.toast is not None:
             try:
                 self.toast.destroy()
             except tk.TclError:
                 pass
-        self.toast = show_toast(
-            self.root,
+            self.toast = None
+        if undo_cmd is not None:
+            kwargs = {"delay_ms": delay_ms} if delay_ms is not None else {}
+            self.toast = show_toast(self.root, text, undo_cmd, **kwargs)
+            return
+        from doc_redactor.gui.theme import INK
+
+        toast = tk.Frame(self.root, bg=INK, padx=12, pady=8)
+        tk.Label(toast, text=text, bg=INK, fg="#ffffff", wraplength=380, justify="left").pack(side="left")
+
+        def hide() -> None:
+            try:
+                toast.destroy()
+            except tk.TclError:
+                pass
+            if self.toast is toast:
+                self.toast = None
+
+        ttk.Button(toast, text="知道了", command=hide).pack(side="left", padx=(12, 0))
+        toast.place(relx=1, rely=1, x=-16, y=-64, anchor="se")
+        toast.after(delay_ms if delay_ms is not None else 6000, hide)
+        self.toast = toast
+
+    def delete_rule(self, index: int) -> None:
+        if not (0 <= index < len(self.ruleset.rules)):
+            return
+        cap = rule_capability(self.ruleset.rules[index])
+        if not cap.can_delete:
+            reason = cap.delete_lock_reason or "这条规则为系统必选，不能删除；如需暂不使用请在列表取消勾选。"
+            self._show_toast(reason)
+            return
+        self._reset_lib_snap = None
+        rule = self.ruleset.delete(index)
+        self.persist_now()
+        self.refresh()
+        self._show_toast(
             f"已删除「{rule.name}」。10 分钟内可撤销。",
             self.undo_rules,
         )
@@ -719,15 +871,41 @@ class App:
             except tk.TclError:
                 pass
             self.toast = None
+        if self.screen == "rules" and self.rules_page in {"builtin", "words", "edit", "detector"}:
+            active_form = {
+                "builtin": self.builtin_form,
+                "words": self.word_form,
+                "edit": self.rule_form,
+                "detector": self.detector_form,
+            }[self.rules_page]
+            idx = active_form.get("index")
+            if isinstance(idx, int) and 0 <= idx < len(self.ruleset.rules):
+                self.edit_rule(idx)
+                return
+            self.rules_page = "list"
         self.refresh()
 
     def cancel_rule_edit(self) -> None:
         self.rule_form = retain_editor_draft(self.rule_form)
-        self.rules_page = "list"
-        self.refresh()
+        self.word_form = retain_editor_draft(self.word_form)
+        self._exit_rule_editor()
 
     def save_rule(self) -> None:
         form = self.rule_form
+        index = form.get("index")
+        existing = None
+        if index is not None:
+            if not (0 <= index < len(self.ruleset.rules)):
+                return
+            existing = self.ruleset.rules[index]
+            if not rule_capability(existing).can_edit_matching:
+                return
+        name = form.get("name", "").strip()
+        if index is None and form.get("overwrite") and name:
+            target_idx = self.ruleset.find_index(name)
+            if target_idx is not None and not rule_capability(self.ruleset.rules[target_idx]).can_edit_matching:
+                return
+        mode = _effective_rule_input_mode(form)
         ev = evaluate_rule_form(
             name=form.get("name", ""),
             examples_text=form.get("examples", ""),
@@ -736,38 +914,51 @@ class App:
             existing_names=self.ruleset.names(),
             overwrite=bool(form.get("overwrite")),
             case_sensitive=bool(form.get("case_sensitive")),
-            template=form.get("template_kind") if form.get("template") else None,
+            template=form.get("template_kind") if (mode == MODE_TEMPLATE or form.get("template")) else None,
             template_letters=int(form.get("letters") or 3),
             template_sep=form.get("sep", "-"),
             template_digits=int(form.get("digits") or 4),
             template_digits2=int(form.get("digits2") or 0),
             advanced=form.get("advanced"),
-            editing_name=None
-            if form.get("index") is None
-            else self.ruleset.rules[form["index"]].name,
+            input_mode=mode,
+            editing_name=None if existing is None else existing.name,
         )
         if not ev.can_save:
             self.refresh()
             return
-        examples = [line.strip() for line in form.get("examples", "").splitlines() if line.strip()]
+        raw_examples = [line.strip() for line in form.get("examples", "").splitlines() if line.strip()]
+        if mode == MODE_EXAMPLES:
+            examples = raw_examples
+            placeholder = ""
+        elif mode == MODE_PLACEHOLDER:
+            examples = []
+            placeholder = (form.get("placeholder") or "").strip()
+        elif mode == MODE_TEMPLATE:
+            examples = []
+            placeholder = ""
+        else:
+            examples = raw_examples
+            placeholder = ""
+        enabled = existing.enabled if existing is not None else True
+        extra_flags = existing.extra_flags if existing is not None else 0
         rule = Rule(
-            name=form.get("name", "").strip(),
+            name=name,
             kind=KIND_PATTERN,
-            enabled=True,
+            enabled=enabled,
             examples=examples,
-            placeholder=form.get("placeholder", ""),
+            placeholder=placeholder,
             pattern=ev.pattern,
             case_sensitive=bool(form.get("case_sensitive")),
+            extra_flags=extra_flags,
             replacement=form.get("replacement") or "",
         )
         self._reset_lib_snap = None
-        if form.get("index") is not None:
-            self.ruleset.replace(form["index"], rule)
+        if index is not None:
+            self.ruleset.replace(index, rule)
         else:
             self.ruleset.add(rule, overwrite=bool(form.get("overwrite")))
         self.persist_now()
-        self.rules_page = "list"
-        self.refresh()
+        self._exit_rule_editor()
 
     def add_word_lines(self, raw: str) -> None:
         form = self.word_form
@@ -777,6 +968,8 @@ class App:
             self.refresh()
             return
         form["snap"] = list(form.get("words") or [])
+        form["snap_at"] = time.monotonic()
+        self._arm_word_undo_expiry()
         merged, added, skipped = add_words(form.get("words") or [], lines, case_sensitive=bool(form.get("case_sensitive")))
         form["words"] = merged
         if skipped:
@@ -864,8 +1057,7 @@ class App:
         else:
             self.ruleset.replace(form["index"], rule)
         self.persist_now()
-        self.rules_page = "list"
-        self.refresh()
+        self._exit_rule_editor()
 
     def show_library(self) -> None:
         items = common_library()
@@ -1431,6 +1623,9 @@ class App:
         self.rules_page = "list"
         self.rule_form = _empty_rule_form()
         self.word_form = _empty_word_form()
+        self.builtin_form = _empty_builtin_form()
+        self.detector_form = {"index": None}
+        self.rules_return_to_main = False
         self.import_preview = None
         self.main_step = 0
         self.reached = 0
@@ -1455,6 +1650,7 @@ class App:
         self.selected = 0
         self.ruleset = RuleSet()
         self.ruleset.seed_defaults()
+        self.ruleset = RuleSet.desktop(self.ruleset.rules)
         self.lib_checked = [item.default_checked for item in common_library()]
         if self.toast is not None:
             try:
@@ -1583,6 +1779,18 @@ class App:
             self.pin_step_tip = 0
             self.show("main")
             return
+        if key == "main-rules-readiness":
+            self.main_step = 1
+            plan_i = self.ruleset.find_index(PROTOCOL_LIST_NAME)
+            if plan_i is not None:
+                self.ruleset.rules[plan_i].terms = []
+                self.ruleset.rules[plan_i].enabled = True
+            sponsor_i = self.ruleset.find_index("申办方")
+            if sponsor_i is not None:
+                self.ruleset.rules[sponsor_i].terms = ["Acme Pharma"]
+                self.ruleset.rules[sponsor_i].enabled = True
+            self.show("main")
+            return
         if key == "main-rm":
             self.file_selected = {str(self.files[1]), str(self.files[3])}
             self.show("main")
@@ -1695,60 +1903,118 @@ class App:
             self.show_rules_page("list")
             return
         if key == "rules-deleted":
-            if self.ruleset.rules:
-                self.ruleset.delete(len(self.ruleset.rules) - 1)
+            deletable = [
+                i for i, rule in enumerate(self.ruleset.rules) if rule_capability(rule).can_delete
+            ]
+            if deletable:
+                self.ruleset.delete(deletable[-1])
             self.show_rules_page("list")
-            self.toast = show_toast(self.root, self.ruleset.undo_label() or "已删除。10 分钟内可撤销。", self.undo_rules)
+            self._show_toast(
+                self.ruleset.undo_label() or "已删除。10 分钟内可撤销。",
+                self.undo_rules,
+            )
+            return
+        if key == "rule-builtin-id":
+            from doc_redactor.idcard import checksum_char
+
+            idx = self.ruleset.find_index(ID18_NAME)
+            if idx is None:
+                for item in common_library():
+                    if item.name == ID18_NAME:
+                        self.ruleset.rules.append(library_item_to_rule(item, enabled=True))
+                        idx = len(self.ruleset.rules) - 1
+                        break
+            if idx is not None:
+                self.edit_rule(idx)
+                body17 = "11010119900101001"
+                valid_check = checksum_char(body17)
+                bad_check = "0" if valid_check != "0" else "1"
+                self.builtin_form["test"] = (
+                    f"受试者证件 {body17}{valid_check}，无效号码 {body17}{bad_check}。"
+                )
+            self.show("rules")
+            return
+        if key == "rule-builtin-dob":
+            idx = self.ruleset.find_index("出生日期")
+            if idx is None:
+                self.ruleset.rules.append(birth_date_rule())
+                idx = len(self.ruleset.rules) - 1
+            self.edit_rule(idx)
+            self.builtin_form["test"] = "出生年月：1990.05.12，访视日期：2026-09-12。"
+            self.show("rules")
+            return
+        if key == "rule-detector-qr":
+            idx = self.ruleset.find_index(QR_NAME)
+            if idx is None:
+                for item in common_library():
+                    if item.name == QR_NAME:
+                        self.ruleset.rules.append(library_item_to_rule(item, enabled=True))
+                        idx = len(self.ruleset.rules) - 1
+                        break
+            if idx is not None:
+                self.edit_rule(idx)
+            self.show("rules")
             return
         if key.startswith("rule-") or key == "rule-new":
             self.rule_form = _empty_rule_form()
             self.rules_page = "edit"
             sample = "本次访视按 AAA-0000-000 方案执行，附件 AAA-0000-000-A3 已归档；旧项目 BBB-0000-000 不再使用。访视日期 2026-09-12。"
             if key == "rule-new":
-                pass
+                self.rule_form["input_mode"] = MODE_EXAMPLES
             elif key == "rule-guessing":
+                self.rule_form["input_mode"] = MODE_EXAMPLES
                 self.rule_form["examples"] = "AAA-0000-000"
                 self.rule_form["guessing"] = True
             elif key == "rule-guess":
+                self.rule_form["input_mode"] = MODE_EXAMPLES
                 self.rule_form["name"] = "访视项目号"
                 self.rule_form["examples"] = "AAA-0000-000\nBBB-0000-000"
                 self.rule_form["test"] = sample
             elif key == "rule-unsure":
+                self.rule_form["input_mode"] = MODE_EXAMPLES
                 self.rule_form["name"] = "访视项目号"
                 self.rule_form["examples"] = "AAA-0000-000\n华曜医药\n2026/9/12"
                 self.rule_form["test"] = sample
             elif key == "rule-nohit":
+                self.rule_form["input_mode"] = MODE_EXAMPLES
                 self.rule_form["name"] = "访视项目号"
                 self.rule_form["examples"] = "AAA-0000-000"
                 self.rule_form["test"] = "今天的访视按计划进行，没有新的安全性事件。"
             elif key == "rule-toomany":
+                self.rule_form["input_mode"] = MODE_PLACEHOLDER
                 self.rule_form["name"] = "访视项目号"
                 self.rule_form["placeholder"] = "####"
                 self.rule_form["test"] = "入组编号 " + "、".join(str(1001 + i) for i in range(24)) + "，共 24 例。"
             elif key == "rule-invalid":
+                self.rule_form["input_mode"] = MODE_ADVANCED
                 self.rule_form["name"] = "访视项目号"
                 self.rule_form["examples"] = "AAA-0000-000"
                 self.rule_form["test"] = sample
                 self.rule_form["adv_open"] = True
                 self.rule_form["advanced"] = "AAA-(\\d{4}"
             elif key == "rule-dup":
+                self.rule_form["input_mode"] = MODE_EXAMPLES
                 self.rule_form["name"] = "项目号"
                 self.rule_form["examples"] = "AAA-0000-000"
                 self.rule_form["test"] = sample
             elif key == "rule-placeholder":
+                self.rule_form["input_mode"] = MODE_PLACEHOLDER
                 self.rule_form["name"] = "访视项目号"
                 self.rule_form["placeholder"] = "PROJ-####"
                 self.rule_form["test"] = "PROJ-0000 与 PROJ-0001 已归档，AAA-0000-000 不算。"
             elif key == "rule-tpl":
+                self.rule_form["input_mode"] = MODE_TEMPLATE
                 self.rule_form["name"] = "访视项目号"
                 self.rule_form["template"] = True
                 self.rule_form["test"] = sample
             elif key == "rule-adv":
+                self.rule_form["input_mode"] = MODE_EXAMPLES
                 self.rule_form["name"] = "访视项目号"
                 self.rule_form["examples"] = "AAA-0000-000\nBBB-0000-000"
                 self.rule_form["test"] = sample
                 self.rule_form["adv_open"] = True
             elif key == "rule-letters":
+                self.rule_form["input_mode"] = MODE_ADVANCED
                 self.rule_form["name"] = LETTER_DIGIT_NAME
                 self.rule_form["examples"] = "AA-K0000"
                 self.rule_form["advanced"] = LETTER_DIGIT_INNER
@@ -1851,6 +2117,21 @@ class App:
         if key == "rules-opened":
             self.settings_open_msg = MSG_OPENED
             self.show_rules_page("list")
+            return
+        if key == "words-sample":
+            sponsor_i = self.ruleset.find_index("申办方")
+            if sponsor_i is not None:
+                self.ruleset.rules[sponsor_i].terms = ["Acme Pharma"]
+                self.ruleset.rules[sponsor_i].enabled = True
+                self.edit_rule(sponsor_i)
+            else:
+                self.word_form = _empty_word_form()
+                self.word_form["name"] = "申办方"
+                self.word_form["words"] = ["Acme Pharma"]
+                self.word_form["kind"] = "words"
+                self.rules_page = "words"
+            self.word_form["test"] = "申办方 Acme Pharma 确认。"
+            self.show("rules")
             return
         if key.startswith("words-"):
             sponsors = [
@@ -2006,10 +2287,26 @@ class App:
         self._overlay_frame = mask
 
 
+def _effective_rule_input_mode(form: dict) -> str:
+    mode = form.get("input_mode")
+    if mode in {MODE_EXAMPLES, MODE_PLACEHOLDER, MODE_TEMPLATE, MODE_ADVANCED}:
+        if form.get("adv_open") and form.get("advanced") is not None:
+            return MODE_ADVANCED
+        return mode
+    if form.get("adv_open") and form.get("advanced") is not None:
+        return MODE_ADVANCED
+    if form.get("template"):
+        return MODE_TEMPLATE
+    if (form.get("placeholder") or "").strip() and not (form.get("examples") or "").strip():
+        return MODE_PLACEHOLDER
+    return MODE_EXAMPLES
+
+
 def _empty_rule_form() -> dict:
     return {
         "index": None,
         "name": "",
+        "input_mode": MODE_EXAMPLES,
         "examples": "",
         "placeholder": "",
         "test": "",
@@ -2025,6 +2322,15 @@ def _empty_rule_form() -> dict:
         "advanced": None,
         "adv_open": False,
         "guessing": False,
+    }
+
+
+def _empty_builtin_form() -> dict:
+    return {
+        "index": None,
+        "replacement": "",
+        "test": "",
+        "preview_mode": "orig",
     }
 
 

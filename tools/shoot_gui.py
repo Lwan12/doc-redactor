@@ -114,6 +114,11 @@ STATES = [
     ("82-res-hf-zero", "res-hf-zero"),
     ("83-res-hf-zero-written", "res-hf-zero-written"),
     ("84-res-hf-blocked", "res-hf-blocked"),
+    ("85-rule-builtin-id", "rule-builtin-id"),
+    ("86-rule-builtin-dob", "rule-builtin-dob"),
+    ("87-rule-detector-qr", "rule-detector-qr"),
+    ("88-words-sample", "words-sample"),
+    ("89-main-rules-readiness", "main-rules-readiness"),
 ]
 
 
