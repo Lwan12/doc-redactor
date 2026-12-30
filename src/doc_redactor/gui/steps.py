@@ -31,15 +31,18 @@ class StepBar:
             if index == current:
                 font = fonts["bold"]
                 color = INK
-            elif clickable:
+                text = f"● {index + 1} {name}"
+            elif index < current and clickable:
                 font = fonts["link"]
                 color = INK
+                text = f"✓ {index + 1} {name}"
             else:
                 font = fonts["small"]
                 color = INK2
+                text = f"{index + 1} {name}"
             label = tk.Label(
                 self.frame,
-                text=f"{index + 1} {name}",
+                text=text,
                 bg=BG_SURFACE,
                 fg=color,
                 font=font,
