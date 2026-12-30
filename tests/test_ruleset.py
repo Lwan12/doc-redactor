@@ -3,25 +3,47 @@ from pathlib import Path
 from doc_redactor.pattern_guess import TEST_HIT_WARN
 from doc_redactor.pattern_guess import wrap_pattern
 from doc_redactor.ruleset import (
+    BUILTIN_LOCKED_PATTERN_NAMES,
+    CAP_BUILTIN_LOCKED,
+    CAP_CUSTOM_PATTERN,
+    CAP_DETECTOR,
+    CAP_WORDLIST,
+    DETECTOR_REPLACEMENT_TEXT,
     DUP_SKIP,
     HINT_LETTER_DIGIT,
+    ID15_NAME,
+    ID18_NAME,
+    KIND_DETECTOR,
     KIND_PATTERN,
     KIND_WORDLIST,
     LETTER_DIGIT_INNER,
     LETTER_DIGIT_NAME,
     MSG_IMPORT_FAIL,
     MSG_PLAN_EMPTY,
+    NON_DELETABLE_RULE_NAMES,
+    PHOTO_NAME,
     PROTOCOL_LIST_NAME,
+    QR_NAME,
+    READY_EMPTY,
+    READY_OK,
+    READY_SAMPLE,
+    SAMPLE_WORDLIST_DEFAULTS,
     UNDO_TTL_SECONDS,
     Rule,
     RuleSet,
     add_words,
     apply_library_toggle,
+    birth_date_rule,
     common_library,
+    default_rules,
+    factory_default_rule,
     find_word_hits,
     library_main_items,
     load_rules_file,
     load_ruleset,
+    rule_capability,
+    rule_readiness,
+    scan_readiness_issues,
     word_dup_message,
 )
 from helpers import RULES
@@ -299,3 +321,281 @@ def test_import_bad_flag_uses_match_wording(tmp_path: Path):
 
 def test_threshold_constant_not_in_library_copy():
     assert TEST_HIT_WARN == 20
+
+
+def _assert_no_jargon(text: str) -> None:
+    lowered = text.lower()
+    assert "正则" not in text
+    assert "regex" not in lowered
+    assert "pattern" not in lowered
+
+
+def test_rule_capability_all_tiers_and_lock_reasons():
+    desktop = RuleSet.desktop(default_rules())
+    by_name = {rule.name: rule for rule in desktop.rules}
+
+    for name in (QR_NAME, PHOTO_NAME):
+        rule = by_name[name]
+        cap = rule_capability(rule)
+        assert cap.tier == CAP_DETECTOR
+        assert cap.is_builtin is True
+        assert cap.can_edit_matching is False
+        assert cap.can_edit_terms is False
+        assert cap.can_edit_replacement is False
+        assert cap.can_edit_case_sensitive is False
+        assert cap.can_delete is True
+        assert cap.kind_badge == "图片检测"
+        assert cap.action_primary == "查看"
+        assert rule.display_replacement() == DETECTOR_REPLACEMENT_TEXT
+        _assert_no_jargon(cap.summary_desc)
+        _assert_no_jargon(cap.edit_scope_hint)
+
+    assert BUILTIN_LOCKED_PATTERN_NAMES == frozenset({
+        ID18_NAME,
+        ID15_NAME,
+        "出生日期",
+        "邮箱",
+        "手机号（中国大陆）",
+        LETTER_DIGIT_NAME,
+    })
+    assert NON_DELETABLE_RULE_NAMES == frozenset({"出生日期"})
+    for name in BUILTIN_LOCKED_PATTERN_NAMES:
+        rule = factory_default_rule(name, desktop=True)
+        assert rule is not None
+        cap = rule_capability(rule)
+        assert cap.tier == CAP_BUILTIN_LOCKED
+        assert cap.is_builtin is True
+        assert cap.can_edit_matching is False
+        assert cap.can_edit_terms is False
+        assert cap.can_edit_replacement is True
+        assert cap.can_edit_case_sensitive is False
+        assert cap.kind_badge == "系统内置"
+        assert cap.action_primary == "改替换词"
+        if name == "出生日期":
+            assert cap.can_delete is False
+            assert cap.delete_lock_reason == "系统必选规则，如需暂不使用请在列表取消勾选停用"
+        else:
+            assert cap.can_delete is True
+            assert cap.delete_lock_reason == ""
+        _assert_no_jargon(cap.summary_desc)
+        _assert_no_jargon(cap.edit_scope_hint)
+
+    protocol = by_name[PROTOCOL_LIST_NAME]
+    cap_proto = rule_capability(protocol)
+    assert cap_proto.tier == CAP_WORDLIST
+    assert cap_proto.is_builtin is True
+    assert cap_proto.can_edit_matching is False
+    assert cap_proto.can_edit_terms is True
+    assert cap_proto.can_edit_replacement is True
+    assert cap_proto.can_edit_case_sensitive is False
+    assert cap_proto.can_delete is True
+    assert cap_proto.kind_badge == "业务词表"
+    assert cap_proto.action_primary == "去填词"
+    assert cap_proto.case_lock_reason == "方案号清单固定不区分大小写，防止漏遮大小写变体"
+    _assert_no_jargon(cap_proto.summary_desc)
+    _assert_no_jargon(cap_proto.edit_scope_hint)
+
+    sponsor = by_name["申办方"]
+    cap_sponsor = rule_capability(sponsor)
+    assert cap_sponsor.tier == CAP_WORDLIST
+    assert cap_sponsor.is_builtin is True
+    assert cap_sponsor.can_edit_case_sensitive is True
+    assert cap_sponsor.action_primary == "改词表"
+    assert cap_sponsor.case_lock_reason == ""
+
+    custom_wl = Rule(name="自定义词表", kind=KIND_WORDLIST, terms=["星辰药业"])
+    cap_custom_wl = rule_capability(custom_wl)
+    assert cap_custom_wl.tier == CAP_WORDLIST
+    assert cap_custom_wl.is_builtin is False
+    assert cap_custom_wl.can_edit_case_sensitive is True
+    assert cap_custom_wl.action_primary == "改词表"
+
+    project = by_name["项目号"]
+    cap_proj = rule_capability(project)
+    assert cap_proj.tier == CAP_CUSTOM_PATTERN
+    assert cap_proj.is_builtin is True
+    assert cap_proj.can_edit_matching is True
+    assert cap_proj.can_edit_terms is False
+    assert cap_proj.can_edit_replacement is True
+    assert cap_proj.can_edit_case_sensitive is True
+    assert cap_proj.can_delete is True
+    assert cap_proj.kind_badge == "格式规则"
+    assert cap_proj.action_primary == "修改"
+    assert project.display_replacement() == "[PROTOCOL]"
+    _assert_no_jargon(cap_proj.summary_desc)
+    _assert_no_jargon(cap_proj.edit_scope_hint)
+
+    nct = by_name["NCT 试验登记号"]
+    assert rule_capability(nct).tier == CAP_CUSTOM_PATTERN
+    assert rule_capability(nct).is_builtin is True
+
+    custom_pat = Rule(name="内部编号", kind=KIND_PATTERN, pattern=r"ZX-\d+", examples=["ZX-001"])
+    cap_custom = rule_capability(custom_pat)
+    assert cap_custom.tier == CAP_CUSTOM_PATTERN
+    assert cap_custom.is_builtin is False
+    assert cap_custom.can_edit_matching is True
+    assert cap_custom.can_edit_case_sensitive is True
+    assert cap_custom.can_delete is True
+
+
+def test_rule_readiness_and_scan_readiness_issues():
+    assert SAMPLE_WORDLIST_DEFAULTS == {
+        "申办方": ("Acme Pharma",),
+        "药名": ("Fictizumab",),
+    }
+    empty_wl = Rule(name=PROTOCOL_LIST_NAME, kind=KIND_WORDLIST, enabled=True, terms=[])
+    r_empty = rule_readiness(empty_wl)
+    assert r_empty.state == READY_EMPTY
+    assert r_empty.badge == "待填词"
+    assert r_empty.detail == "还没有词，当前不会命中"
+    assert r_empty.needs_attention is True
+
+    sample_wl = Rule(name="申办方", kind=KIND_WORDLIST, enabled=True, terms=["  acme pharma  "])
+    r_sample = rule_readiness(sample_wl)
+    assert r_sample.state == READY_SAMPLE
+    assert r_sample.badge == "仅示例词"
+    assert r_sample.detail == "仅含示例词（acme pharma），请换成真实名称"
+    assert r_sample.needs_attention is True
+
+    real_wl = Rule(name="申办方", kind=KIND_WORDLIST, enabled=True, terms=["Acme Pharma", "华曜医药"])
+    r_ok = rule_readiness(real_wl)
+    assert r_ok.state == READY_OK
+    assert r_ok.badge == "已就绪"
+    assert r_ok.needs_attention is False
+
+    disabled_empty = Rule(name="备用词表", kind=KIND_WORDLIST, enabled=False, terms=[])
+    rules = [
+        empty_wl,
+        sample_wl,
+        real_wl,
+        disabled_empty,
+        Rule(name=QR_NAME, kind=KIND_DETECTOR, enabled=True),
+        Rule(name="项目号", kind=KIND_PATTERN, enabled=True, examples=["AAA-0000-000"]),
+    ]
+    issues = scan_readiness_issues(rules)
+    assert [(i.rule_name, i.state, i.action_label) for i in issues] == [
+        (PROTOCOL_LIST_NAME, READY_EMPTY, "去填词"),
+        ("申办方", READY_SAMPLE, "改词表"),
+    ]
+    for issue in issues:
+        _assert_no_jargon(issue.message)
+        _assert_no_jargon(issue.action_label)
+
+    # Whitespace-only wordlist counts as empty.
+    blank_wl = Rule(name="空白词表", kind=KIND_WORDLIST, enabled=True, terms=["   "])
+    assert rule_readiness(blank_wl).state == READY_EMPTY
+
+
+def test_factory_default_rule_and_single_rule_reset_with_undo():
+    clock = FakeClock()
+    rules = RuleSet(RuleSet.desktop(default_rules()).rules, clock=clock)
+    assert factory_default_rule("不存在") is None
+    assert factory_default_rule("出生日期", desktop=True) is not None
+    assert factory_default_rule("出生日期", desktop=False) is None
+    email_factory = factory_default_rule("邮箱", desktop=True)
+    assert email_factory is not None
+    assert email_factory.enabled is True
+    assert email_factory.pattern
+
+    assert rules.is_rule_modified(-1) is False
+    assert rules.is_rule_modified(99) is False
+    assert rules.is_rule_modified(0) is False
+    assert rules.reset_rule(0) is False
+    assert rules.undo_label() is None
+
+    # Modify two rules and add a custom rule.
+    proj_idx = rules.find_index("项目号")
+    sponsor_idx = rules.find_index("申办方")
+    birth_idx = rules.find_index("出生日期")
+    assert proj_idx is not None and sponsor_idx is not None and birth_idx is not None
+
+    rules.rules[proj_idx].replacement = "[PRJ-CUSTOM]"
+    rules.rules[sponsor_idx].terms = ["华曜医药"]
+    rules.rules[birth_idx].replacement = "[DOB-CUSTOM]"
+    rules.add(Rule(name="自定义规则", kind=KIND_PATTERN, pattern=r"ZX-\d+", examples=["ZX-1"]))
+    custom_idx = rules.find_index("自定义规则")
+    assert custom_idx is not None
+
+    assert rules.is_rule_modified(proj_idx) is True
+    assert rules.is_rule_modified(sponsor_idx) is True
+    assert rules.is_rule_modified(birth_idx, desktop=True) is True
+    assert rules.is_rule_modified(birth_idx, desktop=False) is False
+    assert rules.is_rule_modified(custom_idx) is False
+    assert rules.reset_rule(custom_idx) is False
+    assert rules.reset_rule(birth_idx, desktop=False) is False
+
+    # Reset ONLY 项目号; 申办方 and 出生日期 remain modified.
+    assert rules.reset_rule(proj_idx) is True
+    assert rules.rules[proj_idx].replacement == "[PROTOCOL]"
+    assert rules.is_rule_modified(proj_idx) is False
+    assert rules.rules[sponsor_idx].terms == ["华曜医药"]
+    assert rules.rules[birth_idx].replacement == "[DOB-CUSTOM]"
+    assert rules.undo_label() is not None
+    _assert_no_jargon(rules.undo_label() or "")
+
+    assert rules.undo() is True
+    assert rules.rules[proj_idx].replacement == "[PRJ-CUSTOM]"
+    assert rules.rules[sponsor_idx].terms == ["华曜医药"]
+
+    assert rules.reset_rule(birth_idx, desktop=True) is True
+    assert rules.rules[birth_idx].pattern == birth_date_rule().pattern
+    assert rules.rules[birth_idx].replacement == ""
+    clock.value = UNDO_TTL_SECONDS + 1
+    assert rules.undo_label() is None
+    assert rules.undo() is False
+
+
+def test_update_replacement_preserves_matching_fields_and_supports_undo():
+    import regex as re
+
+    clock = FakeClock()
+    original = Rule(
+        name="出生日期",
+        kind=KIND_PATTERN,
+        enabled=True,
+        examples=["出生年月：1997.09.19"],
+        placeholder="",
+        pattern=birth_date_rule().pattern,
+        case_sensitive=True,
+        extra_flags=int(re.MULTILINE),
+        replacement="",
+        terms=[],
+    )
+    rules = RuleSet([original], clock=clock)
+    rules.update_replacement(0, "  [BIRTHDAY]  ")
+    updated = rules.rules[0]
+    assert updated.replacement == "[BIRTHDAY]"
+    assert updated.replacement_text() == "[BIRTHDAY]"
+    assert updated.pattern == original.pattern
+    assert updated.kind == KIND_PATTERN
+    assert updated.extra_flags == int(re.MULTILINE)
+    assert updated.examples == ["出生年月：1997.09.19"]
+    assert updated.terms == []
+    assert updated.case_sensitive is True
+    assert rules.undo_label() is not None
+    _assert_no_jargon(rules.undo_label() or "")
+
+    # Blank string clears to "" so redaction_label fallback applies cleanly.
+    rules.update_replacement(0, "   ")
+    assert rules.rules[0].replacement == ""
+    assert rules.rules[0].replacement_text() == "[REDACTED:出生日期]"
+    assert rules.undo() is True
+    assert rules.rules[0].replacement == "[BIRTHDAY]"
+
+
+def test_default_rules_preserved():
+    defaults = default_rules()
+    assert len(defaults) == 8
+    assert [r.name for r in defaults] == [
+        "项目号",
+        PROTOCOL_LIST_NAME,
+        "申办方",
+        "药名",
+        "NCT 试验登记号",
+        ID18_NAME,
+        QR_NAME,
+        PHOTO_NAME,
+    ]
+    terms = [t for r in defaults for t in r.terms]
+    assert "Acme Pharma" in terms
+    assert "Fictizumab" in terms

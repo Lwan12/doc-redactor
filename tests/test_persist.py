@@ -30,6 +30,7 @@ from doc_redactor.persist import (
     parse_payload,
     reset_body,
     reveal_directory,
+    rules_equivalent,
     save_session,
     session_payload,
     settings_dir,
@@ -45,6 +46,7 @@ from doc_redactor.ruleset import (
     default_library_checked,
     default_rules,
     library_main_items,
+    rules_equivalent as ruleset_rules_equivalent,
 )
 from helpers import SECRETS
 
@@ -301,3 +303,4 @@ def test_same_as_defaults_copy():
     assert MSG_FIRST
     assert "{n}" in MSG_IMPORT_FOOT
     assert "备份或换电脑" in MSG_EXPORT_BODY
+    assert rules_equivalent is ruleset_rules_equivalent

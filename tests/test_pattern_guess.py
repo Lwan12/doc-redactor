@@ -1,16 +1,41 @@
+import pytest
+
+from doc_redactor.idcard import checksum_char
 from doc_redactor.pattern_guess import (
+    MODE_ADVANCED,
+    MODE_EXAMPLES,
+    MODE_PLACEHOLDER,
+    MODE_TEMPLATE,
+    MSG_ADVANCED_EMPTY,
     MSG_EMPTY,
     MSG_GUESSED,
     MSG_NO_HIT,
     MSG_TOO_MANY,
     MSG_UNSURE,
+    TEMPLATES,
     TEST_HIT_WARN,
+    TestHit,
     evaluate_rule_form,
+    find_rule_test_hits,
     find_test_hits,
     guess_from_examples,
     guess_from_placeholder,
+    infer_input_mode,
+    preview_replacement,
+    strip_pattern_wrapper,
     too_many_test_hits,
     wrap_pattern,
+)
+from doc_redactor.ruleset import (
+    ID15_NAME,
+    ID18_NAME,
+    KIND_DETECTOR,
+    KIND_PATTERN,
+    KIND_WORDLIST,
+    QR_NAME,
+    Rule,
+    birth_date_rule,
+    factory_default_rule,
 )
 
 
@@ -139,3 +164,213 @@ def test_prompt_strings_match_spec():
 
 def test_wrap_adds_boundaries():
     assert wrap_pattern(r"ABC") == r"(?<![A-Za-z0-9])(?:ABC)(?![A-Za-z0-9])"
+
+
+def test_input_mode_isolation():
+    # MODE_EXAMPLES ignores placeholder, template, and advanced.
+    ev_ex_empty = evaluate_rule_form(
+        name="规则A",
+        examples_text="",
+        placeholder="PROJ-####",
+        template=TEMPLATES[1],
+        advanced=r"ZX-\d+",
+        test_text="PROJ-1234 ZX-9",
+        existing_names=[],
+        input_mode=MODE_EXAMPLES,
+    )
+    assert ev_ex_empty.status == "empty"
+    assert ev_ex_empty.can_save is False
+    assert ev_ex_empty.pattern == ""
+
+    ev_ex = evaluate_rule_form(
+        name="规则A",
+        examples_text="AB-12",
+        placeholder="PROJ-####",
+        template=TEMPLATES[1],
+        advanced=r"ZX-\d+",
+        test_text="AB-12 PROJ-1234 ZX-9",
+        existing_names=[],
+        input_mode=MODE_EXAMPLES,
+    )
+    assert ev_ex.status == "guessed"
+    assert [h.text for h in ev_ex.hits] == ["AB-12"]
+    assert ev_ex.can_save is True
+
+    # MODE_PLACEHOLDER ignores examples, template, and advanced.
+    ev_ph = evaluate_rule_form(
+        name="规则B",
+        examples_text="AB-12",
+        placeholder="PROJ-####",
+        template=TEMPLATES[1],
+        advanced=r"ZX-\d+",
+        test_text="AB-12 PROJ-1234 ZX-9",
+        existing_names=[],
+        input_mode=MODE_PLACEHOLDER,
+    )
+    assert ev_ph.status == "guessed"
+    assert [h.text for h in ev_ph.hits] == ["PROJ-1234"]
+    assert ev_ph.can_save is True
+
+    # MODE_TEMPLATE ignores examples, placeholder, and advanced; defaults to TEMPLATES[0].
+    ev_tpl = evaluate_rule_form(
+        name="规则C",
+        examples_text="AB-12",
+        placeholder="PROJ-####",
+        template=None,
+        template_letters=2,
+        template_sep="-",
+        template_digits=3,
+        template_digits2=0,
+        advanced=r"ZX-\d+",
+        test_text="AB-123 PROJ-1234 ZX-9",
+        existing_names=[],
+        input_mode=MODE_TEMPLATE,
+    )
+    assert ev_tpl.status == "guessed"
+    assert [h.text for h in ev_tpl.hits] == ["AB-123"]
+    assert ev_tpl.can_save is True
+
+    # MODE_ADVANCED ignores examples/placeholder/template (even unsure examples).
+    ev_adv_empty = evaluate_rule_form(
+        name="规则D",
+        examples_text="AB-12",
+        placeholder="PROJ-####",
+        template=TEMPLATES[0],
+        advanced="   ",
+        test_text="AB-12",
+        existing_names=[],
+        input_mode=MODE_ADVANCED,
+    )
+    assert ev_adv_empty.status == "empty"
+    assert ev_adv_empty.message == MSG_ADVANCED_EMPTY
+    assert ev_adv_empty.can_save is False
+
+    ev_adv_ok = evaluate_rule_form(
+        name="规则D",
+        examples_text="ABC-2026-001\n华曜医药",
+        placeholder="PROJ-####",
+        template=TEMPLATES[1],
+        advanced=wrap_pattern(r"ZX-\d{3}"),
+        test_text="编号 ZX-007 与 PROJ-1234",
+        existing_names=[],
+        input_mode=MODE_ADVANCED,
+    )
+    assert ev_adv_ok.status == "guessed"
+    assert ev_adv_ok.guess.description == "按高级匹配写法识别"
+    assert ev_adv_ok.pattern == wrap_pattern(r"ZX-\d{3}")
+    assert [h.text for h in ev_adv_ok.hits] == ["ZX-007"]
+    assert ev_adv_ok.can_save is True
+    assert "正则" not in ev_adv_ok.message
+    assert "regex" not in ev_adv_ok.message.lower()
+    assert "pattern" not in ev_adv_ok.message.lower()
+
+    ev_adv_bad = evaluate_rule_form(
+        name="规则D",
+        examples_text="ABC-2026-001",
+        placeholder="PROJ-####",
+        template=TEMPLATES[0],
+        advanced=r"ZX-(\d{3}",
+        test_text="ZX-007",
+        existing_names=[],
+        input_mode=MODE_ADVANCED,
+    )
+    assert ev_adv_bad.status == "invalid"
+    assert ev_adv_bad.invalid is True
+    assert ev_adv_bad.can_save is False
+    assert "括号没有配对" in ev_adv_bad.message
+
+    with pytest.raises(ValueError):
+        evaluate_rule_form(
+            name="x",
+            examples_text="",
+            placeholder="",
+            test_text="",
+            existing_names=[],
+            input_mode="bogus",
+        )
+
+
+def test_strip_pattern_wrapper_no_double_wrap_and_balanced_guard():
+    inner = r"[A-Za-z]{3}-\d{4}-\d{3}"
+    wrapped = wrap_pattern(inner)
+    assert strip_pattern_wrapper(wrapped) == inner
+    assert strip_pattern_wrapper(wrap_pattern(wrapped)) == inner
+    assert wrap_pattern(strip_pattern_wrapper(wrapped)) == wrapped
+    assert strip_pattern_wrapper(inner) == inner
+    assert strip_pattern_wrapper("") == ""
+
+    # Must NOT strip when the inner ')' closes the outer '(?:' early.
+    tricky = r"(?<![A-Za-z0-9])(?:foo)|(?:bar)(?![A-Za-z0-9])"
+    assert strip_pattern_wrapper(tricky) == tricky
+
+    # Character class containing literal ')' must not confuse balance tracking.
+    with_class = wrap_pattern(r"A[)]B")
+    assert strip_pattern_wrapper(with_class) == r"A[)]B"
+
+
+def test_infer_input_mode():
+    # Placeholder wins.
+    assert infer_input_mode(Rule(name="项目号", kind=KIND_PATTERN, placeholder="AAA-####-###", examples=["AAA-0000-000"])) == MODE_PLACEHOLDER
+
+    # Matching examples -> examples mode.
+    guessed = guess_from_examples(["ABC-2026-001"])
+    assert infer_input_mode(Rule(name="例", kind=KIND_PATTERN, examples=["ABC-2026-001"], pattern=wrap_pattern(guessed.inner_pattern))) == MODE_EXAMPLES
+    assert infer_input_mode(Rule(name="例空", kind=KIND_PATTERN, examples=["ABC-2026-001"], pattern="")) == MODE_EXAMPLES
+
+    # Custom pattern that doesn't match examples -> advanced mode.
+    assert infer_input_mode(Rule(name="高", kind=KIND_PATTERN, examples=["ABC-12"], pattern=wrap_pattern(r"ABC-\d{2,5}"))) == MODE_ADVANCED
+    assert infer_input_mode(Rule(name="高2", kind=KIND_PATTERN, pattern=wrap_pattern(r"ZX-\d+"))) == MODE_ADVANCED
+
+    # Blank rule falls back to examples mode.
+    assert infer_input_mode(Rule(name="空", kind=KIND_PATTERN)) == MODE_EXAMPLES
+
+
+def test_preview_replacement():
+    text = "编号 AAA-1 与 BBB-2 已归档。"
+    hits = [TestHit(3, 8, "AAA-1"), TestHit(11, 16, "BBB-2")]
+    assert preview_replacement(text, hits, "[ID]") == "编号 [ID] 与 [ID] 已归档。"
+    # Unsorted / overlapping spans stay safe.
+    messy = [TestHit(11, 16, "BBB-2"), TestHit(3, 6, "AAA"), TestHit(3, 8, "AAA-1"), TestHit(0, 0, "")]
+    assert preview_replacement(text, messy, "[X]") == "编号 [X] 与 [X] 已归档。"
+    assert preview_replacement(text, [], "[X]") == text
+    assert preview_replacement("", hits, "[X]") == ""
+
+
+def test_find_rule_test_hits_matches_production():
+    body = "11010119900101123"
+    valid_check = checksum_char(body)
+    valid_id = body + valid_check
+    bad_check = "0" if valid_check != "0" else "1"
+    invalid_id = body + bad_check
+
+    id18 = factory_default_rule(ID18_NAME)
+    assert id18 is not None
+    text = f"有效 {valid_id}，无效 {invalid_id}。"
+    hits18 = find_rule_test_hits(id18, text)
+    assert [h.text for h in hits18] == [valid_id]
+
+    # Disabled rule still previews hits without mutating the rule object.
+    id18.enabled = False
+    assert [h.text for h in find_rule_test_hits(id18, text)] == [valid_id]
+    assert id18.enabled is False
+
+    # 15-digit ID ignores 15-digit substring inside a valid 18-digit ID.
+    id15 = factory_default_rule(ID15_NAME)
+    assert id15 is not None
+    hits15 = find_rule_test_hits(id15, f"旧号 110101900101123 与新号 {valid_id}")
+    assert [h.text for h in hits15] == ["110101900101123"]
+
+    # 出生日期 uses lookbehind so the field label stays unredacted.
+    birth = birth_date_rule()
+    birth_text = "出生年月：1997.09.19，DOB: 2000-01-02"
+    birth_hits = find_rule_test_hits(birth, birth_text)
+    assert [h.text for h in birth_hits] == ["1997.09.19", "2000-01-02"]
+    assert preview_replacement(birth_text, birth_hits, "[DOB]") == "出生年月：[DOB]，DOB: [DOB]"
+
+    # Wordlist matches case-insensitively and handles CJK boundaries.
+    wl = Rule(name="申办方", kind=KIND_WORDLIST, terms=["星辰药业", "Acme Pharma"], case_sensitive=False)
+    wl_hits = find_rule_test_hits(wl, "由星辰药业有限公司及 acme pharma 申办。")
+    assert [h.text for h in wl_hits] == ["星辰药业", "acme pharma"]
+
+    # Detector has no text hits.
+    assert find_rule_test_hits(Rule(name=QR_NAME, kind=KIND_DETECTOR), "anything") == []
