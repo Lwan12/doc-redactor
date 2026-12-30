@@ -608,3 +608,65 @@ def test_zero_jargon_in_rendered_ui_across_states(gui):
                         if JARGON_RE.search(sv):
                             hits.append((state, "TreeCell", sv))
     assert not hits, hits
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "rule-builtin-id",
+        "rule-builtin-dob",
+        "rule-guess",
+        "rule-placeholder",
+        "rule-tpl",
+        "words-sample",
+        "plan-empty",
+    ],
+)
+def test_rule_editor_text_widgets_explicit_light_colors(gui, state):
+    import tkinter as tk
+
+    from doc_redactor.gui.theme import BG_INSET, BG_SURFACE, HL, INK
+
+    app = gui
+    app.apply_shoot_state(state)
+    _settle(app)
+    texts = [w for w in _walk(app.rules_view.frame) if isinstance(w, tk.Text)]
+    assert texts
+    for widget in texts:
+        bg = str(widget.cget("bg")).lower()
+        fg = str(widget.cget("fg")).lower()
+        assert bg in {BG_SURFACE.lower(), BG_INSET.lower()}, (state, bg)
+        assert fg == INK.lower(), (state, fg)
+        if str(widget.cget("state")) == "normal":
+            assert str(widget.cget("insertbackground")).lower() == INK.lower(), state
+        if "hit" in widget.tag_names():
+            assert str(widget.tag_cget("hit", "background")).lower() == HL.lower(), state
+            assert str(widget.tag_cget("hit", "foreground")).lower() == INK.lower(), state
+
+
+@pytest.mark.parametrize(
+    ("state", "expected_label"),
+    [
+        ("rule-guess", "贴几个例子"),
+        ("rule-placeholder", "照样写格式"),
+        ("rule-tpl", "选模板"),
+    ],
+)
+def test_mode_radios_survive_gc_without_alternate_state(gui, state, expected_label):
+    import gc
+    from tkinter import ttk
+
+    app = gui
+    app.apply_shoot_state(state)
+    gc.collect()
+    _settle(app)
+
+    radios = [w for w in _walk(app.rules_view.frame) if isinstance(w, ttk.Radiobutton)]
+    checks = [w for w in _walk(app.rules_view.frame) if isinstance(w, ttk.Checkbutton)]
+    assert radios
+    for widget in radios + checks:
+        assert "alternate" not in widget.state(), (state, widget.cget("text"), widget.state())
+
+    mode_radios = [w for w in radios if str(w.cget("text")) in {"贴几个例子", "照样写格式", "选模板"}]
+    selected = [str(w.cget("text")) for w in mode_radios if w.instate(["selected"])]
+    assert selected == [expected_label], (state, selected)
