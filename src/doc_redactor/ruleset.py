@@ -40,6 +40,28 @@ PHOTO_NAME = "证件照"
 MANUAL_NAME = "手动遮盖"
 HINT_ID15 = "默认不勾；身份证号没勾时不可勾"
 HINT_ID15_CELL = "⚠ 可能误伤 · [ID NUMBER]"
+
+CAP_DETECTOR = "detector"
+CAP_BUILTIN_LOCKED = "builtin_locked"
+CAP_WORDLIST = "wordlist"
+CAP_CUSTOM_PATTERN = "custom_pattern"
+READY_OK = "ready"
+READY_EMPTY = "empty"
+READY_SAMPLE = "sample"
+DETECTOR_REPLACEMENT_TEXT = "白色遮盖（无占位词）"
+BUILTIN_LOCKED_PATTERN_NAMES = frozenset({
+    ID18_NAME,
+    ID15_NAME,
+    "出生日期",
+    "邮箱",
+    "手机号（中国大陆）",
+    LETTER_DIGIT_NAME,
+})
+NON_DELETABLE_RULE_NAMES = frozenset({"出生日期"})
+SAMPLE_WORDLIST_DEFAULTS = {
+    "申办方": ("Acme Pharma",),
+    "药名": ("Fictizumab",),
+}
 # v1.0.6 library names. Missing names in an old settings file stay unchecked
 # unless they were added in a later release (see NEW_LIBRARY_NAMES).
 LEGACY_LIBRARY_NAMES = frozenset({
@@ -107,11 +129,49 @@ class Rule:
             return self.replacement
         return redaction_label(self.name)
 
+    def display_replacement(self) -> str:
+        if self.kind == KIND_DETECTOR:
+            return DETECTOR_REPLACEMENT_TEXT
+        return self.replacement_text()
+
     def compile_flags(self) -> int:
         flags = self.extra_flags
         if self.case_sensitive:
             return flags & ~int(re.IGNORECASE)
         return flags | int(re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class RuleCapability:
+    tier: str
+    is_builtin: bool
+    can_edit_matching: bool
+    can_edit_terms: bool
+    can_edit_replacement: bool
+    can_edit_case_sensitive: bool
+    can_delete: bool
+    kind_badge: str
+    action_primary: str
+    summary_desc: str
+    edit_scope_hint: str
+    case_lock_reason: str = ""
+    delete_lock_reason: str = ""
+
+
+@dataclass(frozen=True)
+class RuleReadiness:
+    state: str
+    badge: str
+    detail: str
+    needs_attention: bool
+
+
+@dataclass(frozen=True)
+class ReadinessIssue:
+    rule_name: str
+    state: str
+    message: str
+    action_label: str
 
 
 @dataclass
@@ -431,6 +491,196 @@ def word_dup_message(skipped: list[str], added: list[str]) -> str:
     return text
 
 
+def rule_capability(rule: Rule) -> RuleCapability:
+    library_names = {item.name for item in common_library()}
+    if rule.kind == KIND_DETECTOR:
+        if rule.name == QR_NAME:
+            summary = "自动识别并遮盖页面上的二维码"
+        elif rule.name == PHOTO_NAME:
+            summary = "自动识别并遮盖证件或证书上的免冠照"
+        else:
+            summary = "自动识别并遮盖图片中的敏感区域"
+        return RuleCapability(
+            tier=CAP_DETECTOR,
+            is_builtin=True,
+            can_edit_matching=False,
+            can_edit_terms=False,
+            can_edit_replacement=False,
+            can_edit_case_sensitive=False,
+            can_delete=True,
+            kind_badge="图片检测",
+            action_primary="查看",
+            summary_desc=summary,
+            edit_scope_hint="图片检测由系统自动识别，采用白色遮盖且无占位词；可在此停用或删除。",
+        )
+    if rule.kind == KIND_PATTERN and rule.name in BUILTIN_LOCKED_PATTERN_NAMES:
+        descriptions = {
+            ID18_NAME: "按 18 位身份证号校验规则识别（含空格或换行容错）",
+            ID15_NAME: "按 15 位旧身份证号格式识别（无校验位，可能误伤）",
+            "出生日期": "仅遮盖「出生日期」「DOB」等标签后的日期，保留标签本身",
+            "邮箱": "识别常见电子邮箱地址",
+            "手机号（中国大陆）": "识别中国大陆 11 位手机号（支持空格或横线分隔）",
+            LETTER_DIGIT_NAME: "识别「字母加数字」类编号，抓不全且可能误伤",
+        }
+        delete_lock = (
+            "系统必选规则，如需暂不使用请在列表取消勾选停用"
+            if rule.name in NON_DELETABLE_RULE_NAMES
+            else ""
+        )
+        return RuleCapability(
+            tier=CAP_BUILTIN_LOCKED,
+            is_builtin=True,
+            can_edit_matching=False,
+            can_edit_terms=False,
+            can_edit_replacement=True,
+            can_edit_case_sensitive=False,
+            can_delete=(rule.name not in NON_DELETABLE_RULE_NAMES),
+            kind_badge="系统内置",
+            action_primary="改替换词",
+            summary_desc=descriptions[rule.name],
+            edit_scope_hint="系统内置匹配逻辑已锁定，避免误改导致漏遮；你可以安全修改替换词。",
+            delete_lock_reason=delete_lock,
+        )
+    if rule.kind == KIND_WORDLIST:
+        terms = [term.strip() for term in rule.terms if term and term.strip()]
+        is_protocol = rule.name == PROTOCOL_LIST_NAME
+        summary = (
+            "按词表精确遮盖，目前还没有词"
+            if not terms
+            else f"按词表精确遮盖，当前共 {len(terms)} 个词"
+        )
+        return RuleCapability(
+            tier=CAP_WORDLIST,
+            is_builtin=(rule.name in library_names),
+            can_edit_matching=False,
+            can_edit_terms=True,
+            can_edit_replacement=True,
+            can_edit_case_sensitive=(not is_protocol),
+            can_delete=True,
+            kind_badge="业务词表",
+            action_primary=("去填词" if not terms else "改词表"),
+            summary_desc=summary,
+            edit_scope_hint="可随时增删或导入词语，也可修改替换词。",
+            case_lock_reason=(
+                "方案号清单固定不区分大小写，防止漏遮大小写变体"
+                if is_protocol
+                else ""
+            ),
+        )
+    example = rule.display_example()
+    summary = f"按格式识别，示例：{example}" if example else "按自定义格式识别文本"
+    return RuleCapability(
+        tier=CAP_CUSTOM_PATTERN,
+        is_builtin=(rule.name in library_names),
+        can_edit_matching=True,
+        can_edit_terms=False,
+        can_edit_replacement=True,
+        can_edit_case_sensitive=True,
+        can_delete=True,
+        kind_badge="格式规则",
+        action_primary="修改",
+        summary_desc=summary,
+        edit_scope_hint="可修改匹配方式、示例、大小写设置和替换词，并在右侧试一段文字。",
+    )
+
+
+def rule_readiness(rule: Rule) -> RuleReadiness:
+    if rule.kind == KIND_WORDLIST:
+        terms = [term.strip() for term in rule.terms if term and term.strip()]
+        if not terms:
+            return RuleReadiness(
+                state=READY_EMPTY,
+                badge="待填词",
+                detail="还没有词，当前不会命中",
+                needs_attention=True,
+            )
+        sample = SAMPLE_WORDLIST_DEFAULTS.get(rule.name)
+        if sample is not None:
+            term_set = {term.lower() for term in terms}
+            sample_set = {term.strip().lower() for term in sample if term and term.strip()}
+            if term_set == sample_set:
+                return RuleReadiness(
+                    state=READY_SAMPLE,
+                    badge="仅示例词",
+                    detail=f"仅含示例词（{terms[0]}），请换成真实名称",
+                    needs_attention=True,
+                )
+        detail = (
+            f"1 个词（{terms[0]}）"
+            if len(terms) == 1
+            else f"共 {len(terms)} 个词（如 {terms[0]}）"
+        )
+        return RuleReadiness(
+            state=READY_OK,
+            badge="已就绪",
+            detail=detail,
+            needs_attention=False,
+        )
+    if rule.kind == KIND_DETECTOR:
+        return RuleReadiness(
+            state=READY_OK,
+            badge="已就绪",
+            detail=rule.display_example() or DETECTOR_REPLACEMENT_TEXT,
+            needs_attention=False,
+        )
+    example = rule.display_example()
+    return RuleReadiness(
+        state=READY_OK,
+        badge="已就绪",
+        detail=f"示例：{example}" if example else "已配置匹配格式",
+        needs_attention=False,
+    )
+
+
+def scan_readiness_issues(rules: list[Rule]) -> list[ReadinessIssue]:
+    issues: list[ReadinessIssue] = []
+    for rule in rules:
+        if not rule.enabled:
+            continue
+        readiness = rule_readiness(rule)
+        if not readiness.needs_attention:
+            continue
+        cap = rule_capability(rule)
+        issues.append(
+            ReadinessIssue(
+                rule_name=rule.name,
+                state=readiness.state,
+                message=f"「{rule.name}」{readiness.detail}",
+                action_label=cap.action_primary,
+            )
+        )
+    return issues
+
+
+def rules_equivalent(left: Rule, right: Rule) -> bool:
+    return (
+        left.name == right.name
+        and left.kind == right.kind
+        and bool(left.enabled) == bool(right.enabled)
+        and bool(left.case_sensitive) == bool(right.case_sensitive)
+        and list(left.terms) == list(right.terms)
+        and list(left.examples) == list(right.examples)
+        and (left.pattern or "") == (right.pattern or "")
+        and (left.placeholder or "") == (right.placeholder or "")
+        and left.replacement_text() == right.replacement_text()
+        and int(left.extra_flags or 0) == int(right.extra_flags or 0)
+    )
+
+
+def factory_default_rule(name: str, *, desktop: bool = True) -> Rule | None:
+    for rule in default_rules():
+        if rule.name == name:
+            return rule
+    if desktop:
+        birth = birth_date_rule()
+        if birth.name == name:
+            return birth
+    for item in common_library():
+        if item.name == name:
+            return library_item_to_rule(item, enabled=True)
+    return None
+
+
 def birth_date_rule() -> Rule:
     # Look behind the value so the field name remains readable.
     label = (r"(?:出\s*生(?:\s*年\s*月(?:\s*日)?|\s*日\s*期|\s*年\s*份?|\s*日)?"
@@ -502,9 +752,35 @@ class RuleSet:
         self.rules[index] = copy.deepcopy(rule)
 
     def delete(self, index: int) -> Rule:
+        """Remove the rule at ``index``. UI callers enforce ``rule_capability(rule).can_delete``."""
         rule = self.rules[index]
         self._push(f"已删除「{rule.name}」。10 分钟内可撤销。")
         return self.rules.pop(index)
+
+    def update_replacement(self, index: int, replacement: str) -> None:
+        rule = self.rules[index]
+        self._push(f"已修改「{rule.name}」的替换词。")
+        rule.replacement = replacement.strip()
+
+    def is_rule_modified(self, index: int, *, desktop: bool = True) -> bool:
+        if index < 0 or index >= len(self.rules):
+            return False
+        rule = self.rules[index]
+        factory = factory_default_rule(rule.name, desktop=desktop)
+        if factory is None:
+            return False
+        return not rules_equivalent(rule, factory)
+
+    def reset_rule(self, index: int, *, desktop: bool = True) -> bool:
+        if index < 0 or index >= len(self.rules):
+            return False
+        rule = self.rules[index]
+        factory = factory_default_rule(rule.name, desktop=desktop)
+        if factory is None or rules_equivalent(rule, factory):
+            return False
+        self._push(f"已恢复「{rule.name}」为默认。")
+        self.rules[index] = copy.deepcopy(factory)
+        return True
 
     def set_enabled(self, index: int, enabled: bool) -> None:
         self.rules[index].enabled = enabled
@@ -904,12 +1180,26 @@ __all__ = [
     "KIND_PATTERN",
     "KIND_WORDLIST",
     "KIND_DETECTOR",
+    "CAP_DETECTOR",
+    "CAP_BUILTIN_LOCKED",
+    "CAP_WORDLIST",
+    "CAP_CUSTOM_PATTERN",
+    "READY_OK",
+    "READY_EMPTY",
+    "READY_SAMPLE",
+    "DETECTOR_REPLACEMENT_TEXT",
+    "BUILTIN_LOCKED_PATTERN_NAMES",
+    "NON_DELETABLE_RULE_NAMES",
+    "SAMPLE_WORDLIST_DEFAULTS",
     "UNDO_TTL_SECONDS",
     "DUP_SKIP",
     "DUP_RENAME",
     "DUP_OVERWRITE",
     "MSG_IMPORT_FAIL",
     "Rule",
+    "RuleCapability",
+    "RuleReadiness",
+    "ReadinessIssue",
     "RuleSet",
     "LibraryItem",
     "ImportPreview",
@@ -923,6 +1213,11 @@ __all__ = [
     "find_word_hits",
     "add_words",
     "word_dup_message",
+    "rule_capability",
+    "rule_readiness",
+    "scan_readiness_issues",
+    "rules_equivalent",
+    "factory_default_rule",
     "load_ruleset",
     "compile_pattern",
     "PROTOCOL_LIST_NAME",

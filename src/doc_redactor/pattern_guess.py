@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass, field
 
 import regex as re
 
 TEST_HIT_WARN = 20
 
+MODE_EXAMPLES = "examples"
+MODE_PLACEHOLDER = "placeholder"
+MODE_TEMPLATE = "template"
+MODE_ADVANCED = "advanced"
+
 MSG_EMPTY = "请粘贴 1～3 个例子，比如「AAA-0000-000」，或照样写 AAA-####-###。"
+MSG_ADVANCED_EMPTY = "请填写高级匹配写法。"
+MSG_ADVANCED_DESC = "按高级匹配写法识别"
 MSG_GUESSING = "正在根据例子找规律…"
 MSG_GUESSED = "找到了：{desc}。请在右边试一段文字。"
 MSG_GUESSED_HITS = "找到了：{desc}。命中 {n} 处。"
@@ -183,8 +191,115 @@ def tokens_to_pattern(tokens: tuple[ShapeToken, ...] | list[ShapeToken]) -> str:
     return "".join(parts)
 
 
+_WRAP_PREFIX = "(?<![A-Za-z0-9])(?:"
+_WRAP_SUFFIX = ")(?![A-Za-z0-9])"
+
+
 def wrap_pattern(inner: str) -> str:
-    return rf"(?<![A-Za-z0-9])(?:{inner})(?![A-Za-z0-9])"
+    return rf"{_WRAP_PREFIX}{inner}{_WRAP_SUFFIX}"
+
+
+def _outer_group_balanced(inner: str) -> bool:
+    """True when parentheses inside ``inner`` never close the outer ``(?: ... )`` early."""
+    depth = 0
+    in_class = False
+    index = 0
+    while index < len(inner):
+        ch = inner[index]
+        if ch == "\\" and index + 1 < len(inner):
+            index += 2
+            continue
+        if in_class:
+            if ch == "]":
+                in_class = False
+            index += 1
+            continue
+        if ch == "[":
+            in_class = True
+            index += 1
+            if inner[index : index + 1] == "^":
+                index += 1
+            if inner[index : index + 1] == "]":
+                index += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+        index += 1
+    return depth == 0 and not in_class
+
+
+def strip_pattern_wrapper(pattern: str) -> str:
+    """Strip outer ``(?<![A-Za-z0-9])(?: ... )(?![A-Za-z0-9])`` without breaking inner groups."""
+    current = pattern or ""
+    while current.startswith(_WRAP_PREFIX) and current.endswith(_WRAP_SUFFIX):
+        end = len(current) - len(_WRAP_SUFFIX)
+        if end < len(_WRAP_PREFIX):
+            break
+        inner = current[len(_WRAP_PREFIX) : end]
+        if not _outer_group_balanced(inner):
+            break
+        current = inner
+    return current
+
+
+def infer_input_mode(rule) -> str:
+    placeholder = (getattr(rule, "placeholder", "") or "").strip()
+    if placeholder:
+        return MODE_PLACEHOLDER
+    examples = list(getattr(rule, "examples", None) or [])
+    pattern = getattr(rule, "pattern", "") or ""
+    if examples:
+        if not pattern:
+            return MODE_EXAMPLES
+        guessed = guess_from_examples(examples)
+        if guessed.ok and (
+            wrap_pattern(guessed.inner_pattern) == pattern
+            or guessed.inner_pattern == pattern
+        ):
+            return MODE_EXAMPLES
+    if pattern:
+        return MODE_ADVANCED
+    return MODE_EXAMPLES
+
+
+def preview_replacement(text: str, hits: list[TestHit], replacement: str) -> str:
+    if not text or not hits:
+        return text
+    ordered = sorted(
+        (hit for hit in hits if 0 <= hit.start < hit.end <= len(text)),
+        key=lambda item: (item.start, -(item.end - item.start)),
+    )
+    kept: list[TestHit] = []
+    last_end = -1
+    for hit in ordered:
+        if hit.start >= last_end:
+            kept.append(hit)
+            last_end = hit.end
+    out = text
+    for hit in reversed(kept):
+        out = out[: hit.start] + replacement + out[hit.end :]
+    return out
+
+
+def find_rule_test_hits(rule, text: str) -> list[TestHit]:
+    if not text:
+        return []
+    from doc_redactor.ruleset import KIND_DETECTOR, RuleSet
+
+    if rule.kind == KIND_DETECTOR:
+        return []
+    probe = copy.deepcopy(rule)
+    probe.enabled = True
+    engine = RuleSet([probe]).to_engine()
+    return [
+        TestHit(start=hit.start, end=hit.end, text=hit.text)
+        for hit in engine.find_hits(text)
+        if hit.category == rule.name
+    ]
 
 
 def compile_pattern(inner: str, *, case_sensitive: bool) -> re.Pattern:
@@ -232,6 +347,7 @@ def evaluate_rule_form(
     advanced: str | None = None,
     guessing: bool = False,
     editing_name: str | None = None,
+    input_mode: str | None = None,
 ) -> FormEval:
     guess = GuessResult(empty=True)
     if guessing:
@@ -243,20 +359,53 @@ def evaluate_rule_form(
             guess=guess,
         )
 
-    if template:
+    empty_message = MSG_EMPTY
+    active_advanced: str | None = advanced
+    if input_mode is None:
+        if template:
+            guess = guess_from_template(
+                template,
+                letters=template_letters,
+                sep=template_sep,
+                digits=template_digits,
+                digits2=template_digits2,
+            )
+        elif placeholder.strip():
+            guess = guess_from_placeholder(placeholder)
+        else:
+            guess = guess_from_examples(examples_from_text(examples_text))
+    elif input_mode == MODE_EXAMPLES:
+        active_advanced = None
+        guess = guess_from_examples(examples_from_text(examples_text))
+    elif input_mode == MODE_PLACEHOLDER:
+        active_advanced = None
+        guess = guess_from_placeholder(placeholder)
+    elif input_mode == MODE_TEMPLATE:
+        active_advanced = None
         guess = guess_from_template(
-            template,
+            template or TEMPLATES[0],
             letters=template_letters,
             sep=template_sep,
             digits=template_digits,
             digits2=template_digits2,
         )
-    elif placeholder.strip():
-        guess = guess_from_placeholder(placeholder)
+    elif input_mode == MODE_ADVANCED:
+        raw_advanced = (advanced or "").strip()
+        if not raw_advanced:
+            active_advanced = None
+            empty_message = MSG_ADVANCED_EMPTY
+            guess = GuessResult(empty=True)
+        else:
+            active_advanced = strip_pattern_wrapper(raw_advanced)
+            guess = GuessResult(
+                ok=True,
+                description=MSG_ADVANCED_DESC,
+                inner_pattern=active_advanced,
+            )
     else:
-        guess = guess_from_examples(examples_from_text(examples_text))
+        raise ValueError(f"unsupported input_mode: {input_mode}")
 
-    inner = advanced if advanced is not None else (guess.inner_pattern if guess.ok else "")
+    inner = active_advanced if active_advanced is not None else (guess.inner_pattern if guess.ok else "")
     pattern = wrap_pattern(inner) if inner else ""
 
     if inner:
@@ -277,12 +426,12 @@ def evaluate_rule_form(
     if guess.empty and not inner:
         return FormEval(
             status="empty",
-            message=MSG_EMPTY,
+            message=empty_message,
             icon="ⓘ",
             tone="n",
             guess=guess,
         )
-    if guess.unsure and advanced is None:
+    if guess.unsure and active_advanced is None:
         return FormEval(
             status="unsure",
             message=MSG_UNSURE,
@@ -320,15 +469,9 @@ def evaluate_rule_form(
                 pattern=pattern,
             )
 
-    can_save = bool(trimmed) and bool(inner) and guess.ok or (bool(trimmed) and bool(inner) and advanced is not None)
-    if not guess.ok and advanced is None:
-        can_save = False
+    can_save = bool(trimmed) and bool(inner) and (guess.ok or active_advanced is not None)
     if duplicate and not overwrite:
         can_save = False
-    if trimmed and inner and (guess.ok or advanced is not None):
-        can_save = True
-        if duplicate and not overwrite:
-            can_save = False
 
     if not test_text:
         desc = guess.description or "—"

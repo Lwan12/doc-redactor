@@ -18,6 +18,7 @@ from doc_redactor.ruleset import (
     common_library,
     default_library_checked,
     default_rules,
+    rules_equivalent,
 )
 
 SETTINGS_VERSION = 1
@@ -217,21 +218,6 @@ def upgrade_rules(rules: list[Rule], checked: list[bool]) -> list[Rule]:
             continue
         out.append(library_item_to_rule(item, enabled=enabled))
     return out
-
-
-def rules_equivalent(left: Rule, right: Rule) -> bool:
-    return (
-        left.name == right.name
-        and left.kind == right.kind
-        and bool(left.enabled) == bool(right.enabled)
-        and bool(left.case_sensitive) == bool(right.case_sensitive)
-        and list(left.terms) == list(right.terms)
-        and list(left.examples) == list(right.examples)
-        and (left.pattern or "") == (right.pattern or "")
-        and (left.placeholder or "") == (right.placeholder or "")
-        and left.replacement_text() == right.replacement_text()
-        and int(left.extra_flags or 0) == int(right.extra_flags or 0)
-    )
 
 
 def changed_from_defaults(rules: list[Rule], *, desktop: bool = False) -> tuple[int, int]:
