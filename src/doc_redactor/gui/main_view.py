@@ -18,6 +18,7 @@ from doc_redactor.backpath import (
 from doc_redactor.persist import MSG_FIRST, MSG_OUTPUT_REMEMBER
 from doc_redactor.output_names import MSG_PREFIX_HINT
 from doc_redactor.gui.steps import StepBar
+from doc_redactor.rule_ux import needs_fill_before_scan, readiness_label, tier_label
 from doc_redactor.gui import hf_text
 from doc_redactor.gui.theme import (
     action_footer,
@@ -379,14 +380,25 @@ class MainView:
             row = tk.Frame(body, bg=BG_SURFACE)
             row.pack(fill="x", pady=2)
             var = tk.BooleanVar(value=rule.enabled)
+            ready = readiness_label(rule)
+            tier = tier_label(rule)
             extra = rule.display_example() if rule.kind == "wordlist" else f"例子 {rule.display_example()}"
+            tag = f"[{tier}]"
+            if ready:
+                tag = f"[{tier}·{ready}]"
             ttk.Checkbutton(
                 row,
-                text=f"{rule.name}  {extra}",
+                text=f"{tag} {rule.name}  {extra}",
                 variable=var,
                 state=state,
                 command=lambda i=index, v=var: self.app.toggle_rule(i, v.get()),
-            ).pack(anchor="w")
+            ).pack(side="left", anchor="w")
+            if needs_fill_before_scan(rule) and state == "normal":
+                ttk.Button(
+                    row,
+                    text="去填词",
+                    command=lambda n=rule.name: self.app.go_fill_words(n),
+                ).pack(side="left", padx=8)
         # 「去掉页眉页脚」: its own line under the rule list, not a rule (方案.md 2.11).
         tk.Frame(body, bg=LINE2, height=1).pack(fill="x", pady=(8, 6))
         hf_var = tk.BooleanVar(value=self.app.remove_hf)
@@ -476,6 +488,26 @@ class MainView:
         ).pack(side="right", fill="y")
         if not app.ruleset.enabled_rules():
             tk.Label(row, text="至少选一类规则", bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(side="left", padx=8)
+        needing = [r for r in app.ruleset.rules if needs_fill_before_scan(r)]
+        if needing:
+            names = "、".join(r.name for r in needing[:3])
+            more = f"等{len(needing)}条" if len(needing) > 3 else ""
+            warn = tk.Frame(inner, bg="#fdf1e5")
+            warn.pack(fill="x", pady=(4, 0))
+            tk.Label(
+                warn,
+                text=f"⚠ 已勾选但未就绪：{names}{more}。空词表或仍是示例词时不会按你的业务词命中。",
+                bg="#fdf1e5",
+                fg="#c04700",
+                font=fonts["small"],
+                wraplength=520,
+                justify="left",
+            ).pack(side="left", padx=8, pady=4)
+            ttk.Button(
+                warn,
+                text="去填词",
+                command=lambda n=needing[0].name: self.app.go_fill_words(n),
+            ).pack(side="right", padx=8, pady=4)
         ttk.Button(actions, text="‹ 返回选文件", command=app.back_to_files).pack(side="right", padx=(0, 8))
         tk.Label(row, text=MSG_BACK_FILES, bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(side="left", padx=8)
         if app.cancelled:

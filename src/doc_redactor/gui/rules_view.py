@@ -35,6 +35,14 @@ from doc_redactor.persist import (
     MSG_RESET_MENU,
     MSG_SAVE_FAIL,
 )
+from doc_redactor.rule_ux import (
+    ACTION_TOGGLE_ONLY,
+    apply_replacement_preview,
+    case_sensitive_locked,
+    readiness_label,
+    row_actions,
+    tier_label,
+)
 from doc_redactor.ruleset import (
     DUP_OVERWRITE,
     DUP_RENAME,
@@ -134,6 +142,19 @@ class RulesView:
         self._menu_gap = None
         self._menu_pane = None
         self._placing_menu = False
+        self._live_test = None
+        self._live_msg = None
+        self._live_msg_bar = None
+        self._live_save = None
+        self._live_hit = None
+        self._live_after = None
+        self._live_desc = None
+        self._live_why = None
+        self._live_word_test = None
+        self._live_word_hit = None
+        self._live_add = None
+        self._live_examples = None
+        self._dup_was = None
 
     def present(self) -> None:
         self.frame.pack(fill="both", expand=True)
@@ -215,11 +236,12 @@ class RulesView:
         ttk.Button(bar, text="新增规则", style="Primary.TButton", command=self.app.new_rule).pack(side="left")
         ttk.Button(bar, text="新增词表", command=self.app.new_words).pack(side="left", padx=6)
         ttk.Button(bar, text="从常用规则库添加", command=self.app.show_library).pack(side="left")
-        ttk.Button(bar, text="导入…", command=self.app.browse_import).pack(side="left", padx=6)
-        ttk.Button(bar, text="导出…", command=self.app.export_rules_dialog).pack(side="left")
         more = ttk.Button(bar, text="更多 ▾", command=self.post_more_menu)
         more.pack(side="right")
         menu = tk.Menu(self.app.root, tearoff=0)
+        menu.add_command(label="导入…", command=self.app.browse_import)
+        menu.add_command(label="导出…", command=self.app.export_rules_dialog)
+        menu.add_separator()
         menu.add_command(label=MSG_RESET_MENU, command=self.app.ask_restore_defaults)
         menu.bind("<Unmap>", lambda _e: self._on_more_unmap())
         self._more_btn = more
@@ -263,14 +285,19 @@ class RulesView:
             tree.heading("act", text="操作")
             tree.column("on", width=80, stretch=False)
             tree.column("name", width=130, stretch=False)
-            tree.column("kind", width=50, stretch=False)
+            tree.column("kind", width=120, stretch=False)
             tree.column("ex", width=180, stretch=True)
             tree.column("repl", width=130, stretch=False)
-            tree.column("act", width=110, stretch=False)
+            tree.column("act", width=140, stretch=False)
             tree.tag_configure("on", foreground="#008035")
             tree.tag_configure("off", foreground=MUTED)
             for i, rule in enumerate(self.app.ruleset.rules):
                 on_label = "☑ ✓ 启用" if rule.enabled else "☐ ⊘ 停用"
+                actions = row_actions(rule)
+                ready = readiness_label(rule)
+                ex = rule.display_example()
+                if ready:
+                    ex = f"{ready} · {ex}"
                 tree.insert(
                     "",
                     "end",
@@ -278,10 +305,10 @@ class RulesView:
                     values=(
                         on_label,
                         rule.name,
-                        rule.display_kind(),
-                        rule.display_example(),
-                        rule.replacement_text(),
-                        "修改   删除",
+                        tier_label(rule),
+                        ex,
+                        rule.replacement_text() if actions.primary != ACTION_TOGGLE_ONLY else "—",
+                        actions.cell_text(),
                     ),
                     tags=("on" if rule.enabled else "off",),
                 )
@@ -297,8 +324,14 @@ class RulesView:
                     self.app.toggle_rule(index, not self.app.ruleset.rules[index].enabled)
                     self.refresh()
                 elif col == "#6":
+                    actions = row_actions(self.app.ruleset.rules[index])
+                    if actions.primary == ACTION_TOGGLE_ONLY:
+                        return
                     x = event.x
                     bbox = tree.bbox(row, "act")
+                    if not actions.allow_delete:
+                        self.app.edit_rule(index)
+                        return
                     if bbox and x < bbox[0] + bbox[2] / 2:
                         self.app.edit_rule(index)
                     else:
@@ -372,12 +405,102 @@ class RulesView:
             name_entry.configure()  # keep
         name_var.trace_add("write", lambda *_: self._set("name", name_var.get()))
 
-        if form.get("template"):
+        if form.get("locked_system"):
+            name_entry.configure(state="disabled")
+            fit_label(
+                left,
+                "识别方式由系统锁定，防改坏。这里只能改替换文字；开关请回列表点启用。",
+                bg=BG_PAGE,
+                fg="#c04700",
+                font=fonts["small"],
+            ).pack(fill="x", anchor="w", pady=6)
+            repl_cell = row(left, "替换成")
+            repl = tk.StringVar(value=form.get("replacement") or redaction_label(form.get("name") or "规则名"))
+            ttk.Entry(repl_cell, textvariable=repl, font=fonts["mono_font"]).pack(fill="x")
+            repl.trace_add(
+                "write",
+                lambda *_: (
+                    self._set("replacement", repl.get(), refresh=False),
+                    self.app.root.after_idle(self._paint_after_preview),
+                ),
+            )
+            fit_label(repl_cell, MSG_REPL_HINT, bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
+                fill="x", anchor="w", pady=(2, 0)
+            )
+            tk.Label(right, text="试一段真实文字", bg=BG_PAGE, fg=INK, font=fonts["bold"]).pack(anchor="w")
+            test = tk.Text(right, height=6, font=fonts["ui"], relief="solid", bd=1, wrap="word", undo=True)
+            test.insert("1.0", form.get("test", ""))
+            test.pack(fill="both", expand=True, pady=4)
+            test.tag_configure("hit", background=HL, underline=True)
+            self._live_test = test
+            test.bind("<KeyRelease>", lambda _e: self._debounce_test(test))
+            self._live_hit = tk.Label(right, text="", bg=BG_PAGE, fg=INK2, font=fonts["small"])
+            self._live_hit.pack(anchor="w")
+            tk.Label(right, text="替换后对照", bg=BG_PAGE, fg=INK, font=fonts["bold"]).pack(anchor="w", pady=(8, 0))
+            after = tk.Text(right, height=4, font=fonts["ui"], relief="solid", bd=1, wrap="word")
+            after.pack(fill="both", expand=True, pady=4)
+            after.configure(state="disabled")
+            self._live_after = after
+            self._paint_after_preview()
+            bar = tk.Frame(body, bg=BG_INSET)
+            bar.pack(fill="x", padx=12, pady=(0, 8))
+            msg = fit_label(bar, "系统识别 · 只改替换文字，点确定后生效。", bg=BG_INSET, fg=INK2, font=fonts["small"])
+            msg.pack(fill="x", padx=10, pady=6)
+            self._live_msg_bar = bar
+            self._live_msg = msg
+            inner, actions = action_footer(self.frame)
+            why_lbl = tk.Label(
+                inner,
+                text="点「确定」后替换文字才会改好并自动保存。识别方式由系统锁定，不会被改坏。",
+                bg=BG_SURFACE,
+                fg=INK2,
+                font=fonts["small"],
+                wraplength=620,
+                justify="left",
+            )
+            why_lbl.pack(side="left")
+            self._live_why = why_lbl
+            save_btn = ttk.Button(actions, text="确定", style="Primary.TButton", command=self.app.save_rule)
+            save_btn.pack(side="right", fill="y")
+            self._live_save = save_btn
+            ttk.Button(actions, text="取消", command=self.app.cancel_rule_edit).pack(side="right", padx=(0, 8))
+            if form.get("index") is not None:
+                ttk.Button(
+                    actions,
+                    text="恢复默认",
+                    command=lambda: self.app.restore_rule_default(form["index"]),
+                ).pack(side="right", padx=(0, 8))
+            body.pack(fill="both", expand=True)
+            return
+
+        mode = form.get("match_mode") or (
+            "template" if form.get("template") else (
+                "placeholder" if (form.get("placeholder") or "").strip() else "examples"
+            )
+        )
+        form["match_mode"] = mode
+        form["template"] = mode == "template"
+        mode_cell = row(left, "怎么写")
+        mode_var = tk.StringVar(value=mode)
+
+        def set_mode() -> None:
+            self._set("match_mode", mode_var.get())
+
+        for value, label in (
+            ("examples", "贴例子"),
+            ("placeholder", "照样写"),
+            ("template", "选模板"),
+        ):
+            ttk.Radiobutton(mode_cell, text=label, value=value, variable=mode_var, command=set_mode).pack(
+                side="left", padx=(0, 8)
+            )
+
+        if mode == "template":
             cell = row(left, "模板")
             kind = tk.StringVar(value=form.get("template_kind", TEMPLATES[0]))
             box = ttk.Combobox(cell, values=list(TEMPLATES), textvariable=kind, state="readonly")
             box.pack(side="left")
-            ttk.Button(cell, text="改回贴例子", command=lambda: self._set("template", False)).pack(side="left", padx=8)
+            ttk.Button(cell, text="改回贴例子", command=lambda: self._set("match_mode", "examples")).pack(side="left", padx=8)
             kind.trace_add("write", lambda *_: self._set("template_kind", kind.get()))
             c2 = row(left, "字母几位")
             letters = tk.StringVar(value=str(form.get("letters", 3)))
@@ -398,6 +521,19 @@ class RulesView:
             tk.Label(c4, text="位（没有就留空）", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(side="left", padx=4)
             d1.trace_add("write", lambda *_: self._set("digits", _int(d1.get(), 4)))
             d2.trace_add("write", lambda *_: self._set("digits2", _int(d2.get(), 0)))
+        elif mode == "placeholder":
+            cell = row(left, "照样写")
+            ph = tk.StringVar(value=form.get("placeholder", ""))
+            ttk.Entry(cell, textvariable=ph, font=fonts["mono_font"]).pack(fill="x")
+            fit_label(
+                cell,
+                "当前按「照样写」生效，如 PROJ-####（# 代表数字，@ 代表字母）。要改例子，请先选上面的「贴例子」。",
+                bg=BG_PAGE,
+                fg=INK2,
+                font=fonts["small"],
+            ).pack(fill="x", anchor="w")
+            ph.trace_add("write", lambda *_: self._set("placeholder", ph.get()))
+            self._live_examples = None
         else:
             cell = row(left, "例子")
             ex = tk.Text(cell, height=4, font=fonts["mono_font"], relief="solid", bd=1, wrap="word")
@@ -405,27 +541,17 @@ class RulesView:
             ex.pack(fill="x")
             hint = tk.Frame(cell, bg=BG_PAGE)
             hint.pack(fill="x", pady=4)
-            tk.Label(hint, text="例子都是你自己手上的，只在本机用。", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
+            tk.Label(hint, text="当前按「贴例子」生效。例子都是你自己手上的，只在本机用。", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
                 side="left"
             )
-            ttk.Button(hint, text="换成模板", command=lambda: self._set("template", True)).pack(side="right")
-            ph = tk.StringVar(value=form.get("placeholder", ""))
-            ttk.Entry(cell, textvariable=ph, font=fonts["mono_font"]).pack(fill="x", pady=(6, 0))
-            fit_label(
-                cell,
-                "也可以照样写，如 PROJ-####（# 代表数字，@ 代表字母）。写了这一行，就按它来，上面的例子先不用。",
-                bg=BG_PAGE,
-                fg=INK2,
-                font=fonts["small"],
-            ).pack(fill="x", anchor="w")
             ex.bind("<KeyRelease>", lambda _e: self._set("examples", ex.get("1.0", "end-1c")))
-            ph.trace_add("write", lambda *_: self._set("placeholder", ph.get()))
+            self._live_examples = ex
 
         desc_cell = row(left, "工具猜到的")
         desc = ev.guess.description if ev.guess.ok else "—（还没猜）"
-        tk.Label(desc_cell, text=desc, bg=BG_PAGE, fg=INK if ev.guess.ok else MUTED, wraplength=360, justify="left").pack(
-            anchor="w"
-        )
+        desc_lbl = tk.Label(desc_cell, text=desc, bg=BG_PAGE, fg=INK if ev.guess.ok else MUTED, wraplength=360, justify="left")
+        desc_lbl.pack(anchor="w")
+        self._live_desc = desc_lbl
 
         cs_cell = row(left, "区分大小写")
         cs = tk.BooleanVar(value=form.get("case_sensitive", False))
@@ -439,20 +565,27 @@ class RulesView:
         repl_cell = row(left, "替换成")
         repl = tk.StringVar(value=form.get("replacement") or redaction_label(form.get("name") or "规则名"))
         ttk.Entry(repl_cell, textvariable=repl, font=fonts["mono_font"]).pack(fill="x")
-        repl.trace_add("write", lambda *_: self._set("replacement", repl.get(), refresh=False))
+        repl.trace_add(
+            "write",
+            lambda *_: (self._set("replacement", repl.get(), refresh=False), self.app.root.after_idle(self._paint_after_preview)),
+        )
         fit_label(repl_cell, MSG_REPL_HINT, bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
             fill="x", anchor="w", pady=(2, 0)
         )
 
+        ov_cell = row(left, "")
+        self._ov_cell = ov_cell
+        ov = tk.BooleanVar(value=form.get("overwrite", False))
+        self._ov_var = ov
+        ov_btn = ttk.Checkbutton(
+            ov_cell,
+            text=f"覆盖旧的「{form.get('name')}」",
+            variable=ov,
+            command=lambda: self._set("overwrite", ov.get()),
+        )
+        self._ov_btn = ov_btn
         if ev.duplicate:
-            ov = tk.BooleanVar(value=form.get("overwrite", False))
-            ov_cell = row(left, "")
-            ttk.Checkbutton(
-                ov_cell,
-                text=f"覆盖旧的「{form.get('name')}」",
-                variable=ov,
-                command=lambda: self._set("overwrite", ov.get()),
-            ).pack(anchor="w")
+            ov_btn.pack(anchor="w")
 
         adv_open = form.get("adv_open", False)
         adv_btn = ttk.Button(
@@ -464,9 +597,9 @@ class RulesView:
         if adv_open:
             fit_label(
                 left,
-                "直接改匹配写法，右边的高亮会跟着变。不会写就别动，用例子或模板就行。",
+                "当前以高级写法生效。直接改匹配写法，右边的高亮会跟着变。不会写就别动，用上面的贴例子/照样写/选模板。",
                 bg=BG_PAGE,
-                fg=INK2,
+                fg="#c04700",
                 font=fonts["small"],
             ).pack(fill="x", anchor="w")
             adv = tk.StringVar(value=form.get("advanced") if form.get("advanced") is not None else (ev.guess.inner_pattern or ""))
@@ -474,12 +607,13 @@ class RulesView:
             adv.trace_add("write", lambda *_: self._set("advanced", adv.get()))
 
         tk.Label(right, text="试一段真实文字", bg=BG_PAGE, fg=INK, font=fonts["bold"]).pack(anchor="w")
-        test = tk.Text(right, height=10, font=fonts["ui"], relief="solid", bd=1, wrap="word", undo=True)
+        test = tk.Text(right, height=6, font=fonts["ui"], relief="solid", bd=1, wrap="word", undo=True)
         test.insert("1.0", form.get("test", ""))
         test.pack(fill="both", expand=True, pady=4)
         test.tag_configure("hit", background=HL, underline=True)
         self._paint_hits(test, ev.hits)
         test.bind("<KeyRelease>", lambda _e: self._debounce_test(test))
+        self._live_test = test
 
         if form.get("name") == LETTER_DIGIT_NAME:
             fit_label(
@@ -489,8 +623,20 @@ class RulesView:
                 fg="#c04700",
                 font=fonts["small"],
             ).pack(fill="x", anchor="w", pady=(0, 4))
+        hit_lbl = tk.Label(right, text="", bg=BG_PAGE, fg=INK2, font=fonts["small"])
         if form.get("test") and ev.guess.ok and "命中" not in ev.message:
-            tk.Label(right, text=f"命中 {len(ev.hits)} 处", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(anchor="w")
+            hit_lbl.configure(text=f"命中 {len(ev.hits)} 处")
+        hit_lbl.pack(anchor="w")
+        self._live_hit = hit_lbl
+
+        tk.Label(right, text="替换后对照", bg=BG_PAGE, fg=INK, font=fonts["bold"]).pack(anchor="w", pady=(8, 0))
+        after = tk.Text(right, height=4, font=fonts["ui"], relief="solid", bd=1, wrap="word")
+        after.pack(fill="both", expand=True, pady=4)
+        after.insert("1.0", "（输入试文字后这里显示替换后的样子）")
+        after.configure(state="disabled")
+        self._live_after = after
+        self._paint_after_preview()
+
         tk.Label(right, text="提示：试的文字只在这个窗口里，不会存下来。", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
             anchor="w", pady=(8, 0)
         )
@@ -499,13 +645,16 @@ class RulesView:
         bar_bg = {"ok": "#e8f5ed", "warn": "#fdf1e5", "err": "#fcecec", "n": BG_INSET}[ev.tone]
         bar = tk.Frame(body, bg=bar_bg)
         bar.pack(fill="x", padx=12, pady=(0, 8))
-        fit_label(
+        msg = fit_label(
             bar,
             f"{ev.icon} {ev.message}",
             bg=bar_bg,
             fg=tone,
             font=fonts["small"],
-        ).pack(fill="x", padx=10, pady=6)
+        )
+        msg.pack(fill="x", padx=10, pady=6)
+        self._live_msg_bar = bar
+        self._live_msg = msg
 
         inner, actions = action_footer(self.frame)
         why = (
@@ -513,17 +662,25 @@ class RulesView:
             if ev.can_save
             else f"还不能确定：{ev.message}"
         )
-        tk.Label(inner, text=why, bg=BG_SURFACE, fg=INK2, font=fonts["small"], wraplength=620, justify="left").pack(
-            side="left"
-        )
-        ttk.Button(
+        why_lbl = tk.Label(inner, text=why, bg=BG_SURFACE, fg=INK2, font=fonts["small"], wraplength=620, justify="left")
+        why_lbl.pack(side="left")
+        self._live_why = why_lbl
+        save_btn = ttk.Button(
             actions,
             text="确定",
             style="Primary.TButton",
             command=self.app.save_rule,
-            state=("normal" if ev.can_save else "disabled"),
-        ).pack(side="right", fill="y")
+            state=("normal" if (ev.can_save or form.get("locked_system")) else "disabled"),
+        )
+        save_btn.pack(side="right", fill="y")
+        self._live_save = save_btn
         ttk.Button(actions, text="取消", command=self.app.cancel_rule_edit).pack(side="right", padx=(0, 8))
+        if form.get("index") is not None and form.get("locked_system"):
+            ttk.Button(
+                actions,
+                text="恢复默认",
+                command=lambda: self.app.restore_rule_default(form["index"]),
+            ).pack(side="right", padx=(0, 8))
         body.pack(fill="both", expand=True)
 
     def _eval(self):
@@ -532,16 +689,22 @@ class RulesView:
         editing = None
         if form.get("index") is not None:
             editing = self.app.ruleset.rules[form["index"]].name
-        advanced = form.get("advanced")
+        mode = form.get("match_mode") or (
+            "template"
+            if form.get("template")
+            else ("placeholder" if (form.get("placeholder") or "").strip() else "examples")
+        )
+        use_advanced = bool(form.get("adv_open")) and form.get("advanced") is not None
+        advanced = form.get("advanced") if use_advanced else None
         return evaluate_rule_form(
             name=form.get("name", ""),
-            examples_text=form.get("examples", ""),
-            placeholder=form.get("placeholder", ""),
+            examples_text=form.get("examples", "") if mode == "examples" else "",
+            placeholder=form.get("placeholder", "") if mode == "placeholder" else "",
             test_text=form.get("test", ""),
             existing_names=names,
             overwrite=bool(form.get("overwrite")),
             case_sensitive=bool(form.get("case_sensitive")),
-            template=form.get("template_kind") if form.get("template") else None,
+            template=form.get("template_kind") if mode == "template" else None,
             template_letters=int(form.get("letters") or 3),
             template_sep=form.get("sep", "-"),
             template_digits=int(form.get("digits") or 4),
@@ -554,23 +717,255 @@ class RulesView:
     def _set(self, key, value, refresh=True) -> None:
         if self.app.rule_form.get(key) == value:
             return
+        prev_dup = None
+        if key == "name":
+            prev_dup = self._eval().duplicate
         self.app.rule_form[key] = value
-        if key in {"examples", "placeholder", "template", "template_kind", "letters", "sep", "digits", "digits2"}:
-            self.app.rule_form["advanced"] = None
+        if key == "match_mode":
+            self.app.rule_form["template"] = value == "template"
+            if value != "placeholder":
+                pass  # keep placeholder text as draft; eval ignores it unless mode says so
+        if key in {"examples", "placeholder", "template", "template_kind", "letters", "sep", "digits", "digits2", "match_mode"}:
+            if not self.app.rule_form.get("adv_open"):
+                self.app.rule_form["advanced"] = None
             self.app.rule_form["guessing"] = False
+        # Structural toggles still need a full rebuild.
+        if key in {"template", "adv_open", "match_mode"}:
+            if refresh:
+                self.app.root.after_idle(self.refresh)
+            return
         if refresh:
-            self.app.root.after_idle(self.refresh)
+            self.app.root.after_idle(self._live_refresh_edit)
 
     def _debounce_test(self, widget) -> None:
         if self._eval_job:
             self.app.root.after_cancel(self._eval_job)
-        self._eval_job = self.app.root.after(250, lambda: self._set("test", widget.get("1.0", "end-1c")))
+        self._eval_job = self.app.root.after(
+            250, lambda: self._commit_test(widget.get("1.0", "end-1c"))
+        )
+
+    def _commit_test(self, text: str) -> None:
+        self._eval_job = None
+        if self.app.rule_form.get("test") == text:
+            self._live_refresh_edit()
+            return
+        self.app.rule_form["test"] = text
+        self._live_refresh_edit()
 
     def _set_word_test(self, text: str) -> None:
+        if self._live_add is not None:
+            try:
+                self.app.word_form["incoming"] = self._live_add.get("1.0", "end-1c")
+            except tk.TclError:
+                pass
         if self.app.word_form.get("test") == text:
+            self._live_refresh_words()
             return
         self.app.word_form["test"] = text
-        self.app.root.after_idle(self.refresh)
+        self._live_refresh_words()
+
+    def _sync_word_incoming(self, widget) -> None:
+        try:
+            self.app.word_form["incoming"] = widget.get("1.0", "end-1c")
+        except tk.TclError:
+            pass
+
+    def _set_live_message(self, text: str, bg: str, fg: str) -> None:
+        widget = self._live_msg
+        if widget is None:
+            return
+        try:
+            widget.configure(bg=bg)
+        except tk.TclError:
+            pass
+        targets = [widget]
+        try:
+            targets.extend(widget.winfo_children())
+        except tk.TclError:
+            pass
+        for item in targets:
+            try:
+                item.configure(text=text, bg=bg, fg=fg)
+            except tk.TclError:
+                continue
+
+    def _sync_overwrite_check(self, ev) -> None:
+        btn = getattr(self, "_ov_btn", None)
+        if btn is None:
+            return
+        form = self.app.rule_form
+        show = bool(ev.duplicate)
+        try:
+            if show:
+                btn.configure(text=f"覆盖旧的「{form.get('name', '')}」")
+                if not btn.winfo_ismapped():
+                    btn.pack(anchor="w")
+            elif btn.winfo_ismapped():
+                btn.pack_forget()
+        except tk.TclError:
+            pass
+
+    def _live_refresh_edit(self) -> None:
+        """Update hits / messages / save state without destroying the form (keeps focus)."""
+        if self.app.rules_page != "edit":
+            return
+        form = self.app.rule_form
+        if form.get("locked_system"):
+            # Replacement-only: just keep form state; no pattern re-eval needed for hits from lock.
+            if self._live_why is not None:
+                try:
+                    self._live_why.configure(
+                        text="点「确定」后替换文字才会改好并自动保存。识别方式由系统锁定，不会被改坏。"
+                    )
+                except tk.TclError:
+                    pass
+            if self._live_save is not None:
+                try:
+                    self._live_save.configure(state="normal")
+                except tk.TclError:
+                    pass
+            self._paint_after_preview()
+            return
+        ev = self._eval()
+        test = self._live_test
+        if test is not None:
+            try:
+                self._paint_hits(test, ev.hits)
+            except tk.TclError:
+                pass
+        if self._live_hit is not None:
+            try:
+                if form.get("test") and ev.guess.ok and "命中" not in ev.message:
+                    self._live_hit.configure(text=f"命中 {len(ev.hits)} 处")
+                else:
+                    self._live_hit.configure(text="")
+            except tk.TclError:
+                pass
+        if self._live_msg is not None and self._live_msg_bar is not None:
+            tone = {"ok": "#008035", "warn": "#c04700", "err": "#cb2f39", "n": INK2}[ev.tone]
+            bar_bg = {"ok": "#e8f5ed", "warn": "#fdf1e5", "err": "#fcecec", "n": BG_INSET}[ev.tone]
+            try:
+                self._live_msg_bar.configure(bg=bar_bg)
+                self._set_live_message(f"{ev.icon} {ev.message}", bar_bg, tone)
+            except tk.TclError:
+                pass
+        if self._live_desc is not None:
+            try:
+                desc = ev.guess.description if ev.guess.ok else "—（还没猜）"
+                self._live_desc.configure(text=desc, fg=INK if ev.guess.ok else MUTED)
+            except tk.TclError:
+                pass
+        if self._live_save is not None:
+            try:
+                self._live_save.configure(state=("normal" if ev.can_save else "disabled"))
+            except tk.TclError:
+                pass
+        if self._live_why is not None:
+            why = (
+                "点「确定」后这条规则才会改好，并自动保存。没点之前，现有规则和原文件都不会变。"
+                if ev.can_save
+                else f"还不能确定：{ev.message}"
+            )
+            try:
+                self._live_why.configure(text=why)
+            except tk.TclError:
+                pass
+        self._sync_overwrite_check(ev)
+        self._paint_after_preview()
+
+    def _paint_after_preview(self) -> None:
+        if self._live_after is None or self._live_test is None:
+            return
+        form = self.app.rule_form
+        try:
+            text = self._live_test.get("1.0", "end-1c")
+        except tk.TclError:
+            return
+        if form.get("locked_system") and form.get("lock_pattern"):
+            from doc_redactor.pattern_guess import TestHit
+            import regex as _re
+
+            pattern = form.get("lock_pattern") or ""
+            hits = []
+            preview_error = ""
+            if pattern and text:
+                flags = 0 if form.get("case_sensitive") else _re.IGNORECASE
+                try:
+                    compiled = _re.compile(pattern, flags)
+                    for match in compiled.finditer(text):
+                        if match.start() == match.end():
+                            continue
+                        hits.append(TestHit(start=match.start(), end=match.end(), text=match.group(0)))
+                except _re.error as exc:
+                    preview_error = "对照没法计算：" + str(exc)
+                    hits = []
+            if self._live_test is not None:
+                try:
+                    self._paint_hits(self._live_test, hits)
+                except tk.TclError:
+                    pass
+            repl = form.get("replacement") or ""
+            if preview_error:
+                after = preview_error
+            else:
+                after = apply_replacement_preview(text, hits, repl) if hits else text
+            try:
+                self._live_after.configure(state="normal")
+                self._live_after.delete("1.0", "end")
+                self._live_after.insert("1.0", after or "（输入试文字后这里显示替换后的样子）")
+                self._live_after.configure(state="disabled")
+            except tk.TclError:
+                pass
+            if preview_error and self._live_msg is not None:
+                self._set_live_message("✕ " + preview_error, "#fcecec", "#cb2f39")
+            return
+        ev = self._eval()
+        repl = form.get("replacement") or ""
+        after = apply_replacement_preview(text, ev.hits, repl) if ev.hits else text
+        try:
+            self._live_after.configure(state="normal")
+            self._live_after.delete("1.0", "end")
+            self._live_after.insert("1.0", after if text else "（输入试文字后这里显示替换后的样子）")
+            self._live_after.configure(state="disabled")
+        except tk.TclError:
+            pass
+
+    def _live_refresh_words(self) -> None:
+        if self.app.rules_page != "words":
+            return
+        form = self.app.word_form
+        words = form.get("words") or []
+        test = self._live_word_test
+        if test is None:
+            return
+        try:
+            text = test.get("1.0", "end-1c")
+        except tk.TclError:
+            return
+        form["test"] = text
+        hits = find_word_hits(words, text, case_sensitive=bool(form.get("case_sensitive")))
+        from doc_redactor.pattern_guess import TestHit
+
+        try:
+            self._paint_hits(test, [TestHit(start=s, end=e, text=t) for s, e, t in hits])
+        except tk.TclError:
+            pass
+        if self._live_word_hit is not None:
+            try:
+                if text:
+                    if hits:
+                        self._live_word_hit.configure(
+                            text=f"✓ 命中 {len(hits)} 处。", fg="#008035"
+                        )
+                    else:
+                        self._live_word_hit.configure(
+                            text="⚠ 这段文字里没有命中。请检查词表里有没有这个词，或换一段文字再试。",
+                            fg="#c04700",
+                        )
+                else:
+                    self._live_word_hit.configure(text="")
+            except tk.TclError:
+                pass
 
     def _paint_hits(self, widget, hits) -> None:
         widget.tag_remove("hit", "1.0", "end")
@@ -604,13 +999,30 @@ class RulesView:
         name_var = tk.StringVar(value=form.get("name", ""))
         ttk.Entry(labeled("词表名"), textvariable=name_var).pack(fill="x")
         name_var.trace_add("write", lambda *_: form.__setitem__("name", name_var.get()))
-        cs = tk.BooleanVar(value=form.get("case_sensitive", False))
-        ttk.Checkbutton(
-            labeled("区分大小写"),
-            text="区分大小写  默认不区分：宁可多遮，不能漏遮",
-            variable=cs,
-            command=lambda: form.__setitem__("case_sensitive", cs.get()),
-        ).pack(anchor="w")
+        lock_reason = case_sensitive_locked(form.get("name") or "")
+        cs = tk.BooleanVar(value=False if lock_reason else form.get("case_sensitive", False))
+        cs_cell = labeled("区分大小写")
+        if lock_reason:
+            form["case_sensitive"] = False
+            ttk.Checkbutton(
+                cs_cell,
+                text="区分大小写（已锁定）",
+                variable=cs,
+                state="disabled",
+            ).pack(anchor="w")
+            fit_label(cs_cell, lock_reason, bg=BG_PAGE, fg="#c04700", font=fonts["small"]).pack(
+                fill="x", anchor="w", pady=(2, 0)
+            )
+        else:
+            ttk.Checkbutton(
+                cs_cell,
+                text="区分大小写  默认不区分：宁可多遮，不能漏遮",
+                variable=cs,
+                command=lambda: (
+                    form.__setitem__("case_sensitive", cs.get()),
+                    self._live_refresh_words(),
+                ),
+            ).pack(anchor="w")
         repl_var = tk.StringVar(value=form.get("replacement") or redaction_label(form.get("name") or "规则名"))
         repl_cell = labeled("替换成")
         ttk.Entry(repl_cell, textvariable=repl_var, font=fonts["mono_font"]).pack(fill="x")
@@ -623,6 +1035,8 @@ class RulesView:
         box = tk.Text(add_cell, height=5, relief="solid", bd=1, wrap="word")
         box.insert("1.0", form.get("incoming", ""))
         box.pack(fill="x")
+        self._live_add = box
+        box.bind("<KeyRelease>", lambda _e: self._sync_word_incoming(box))
         fit_label(
             add_cell,
             "每行写一个方案号，比如 AAA0000。可以一次粘贴一整列。"
@@ -688,6 +1102,11 @@ class RulesView:
                 else:
                     current.add(i)
                 form["sel"] = list(current)
+                if self._live_add is not None:
+                    try:
+                        form["incoming"] = self._live_add.get("1.0", "end-1c")
+                    except tk.TclError:
+                        pass
                 self.refresh()
 
             tree.bind("<Button-1>", toggle)
@@ -720,27 +1139,23 @@ class RulesView:
         test.tag_configure("hit", background=HL, underline=True)
         hits = find_word_hits(words, form.get("test") or "", case_sensitive=bool(form.get("case_sensitive")))
         self._paint_hits(test, [TestHit(start=s, end=e, text=t) for s, e, t in hits])
+        self._live_word_test = test
         test.bind(
             "<KeyRelease>",
             lambda _e: self._set_word_test(test.get("1.0", "end-1c")),
         )
+        hit_msg = ""
+        hit_fg = INK2
         if form.get("test"):
             if hits:
-                tk.Label(
-                    left,
-                    text=f"✓ 命中 {len(hits)} 处。",
-                    bg=BG_PAGE,
-                    fg="#008035",
-                    font=fonts["small"],
-                ).pack(anchor="w")
+                hit_msg = f"✓ 命中 {len(hits)} 处。"
+                hit_fg = "#008035"
             else:
-                fit_label(
-                    left,
-                    "⚠ 这段文字里没有命中。请检查词表里有没有这个词，或换一段文字再试。",
-                    bg=BG_PAGE,
-                    fg="#c04700",
-                    font=fonts["small"],
-                ).pack(fill="x", anchor="w")
+                hit_msg = "⚠ 这段文字里没有命中。请检查词表里有没有这个词，或换一段文字再试。"
+                hit_fg = "#c04700"
+        word_hit = tk.Label(left, text=hit_msg, bg=BG_PAGE, fg=hit_fg, font=fonts["small"], wraplength=360, justify="left")
+        word_hit.pack(anchor="w")
+        self._live_word_hit = word_hit
 
         inner, actions = action_footer(self.frame)
         name = form.get("name", "").strip()
@@ -766,6 +1181,11 @@ class RulesView:
         ttk.Button(actions, text="取消", command=self.app.cancel_rule_edit).pack(side="right", padx=(0, 8))
 
     def _touch_words(self) -> None:
+        if self._live_add is not None:
+            try:
+                self.app.word_form["incoming"] = self._live_add.get("1.0", "end-1c")
+            except tk.TclError:
+                pass
         self.app.root.after_idle(self.refresh)
 
     def _lib(self) -> None:
