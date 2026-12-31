@@ -32,12 +32,14 @@ from doc_redactor.backpath import (
     decide_leave,
     decide_written,
     discard_scan_results,
+    files_signature,
     hit_list_payload,
     is_current,
     is_write_failure,
     merge_kept,
     protect_written,
     retain_editor_draft,
+    rules_signature,
     session_signature,
     step_clickable,
     unchecked_count,
@@ -45,6 +47,10 @@ from doc_redactor.backpath import (
     write_allowed,
 )
 from doc_redactor.gui.dialogs import confirm_dialog, prompt_dialog, radio_dialog, show_toast
+try:
+    from doc_redactor.gui.dialogs import show_notice_toast
+except ImportError:  # pragma: no cover - fallback until dialogs.show_notice_toast is merged
+    show_notice_toast = None
 from doc_redactor.gui.main_view import MainView
 from doc_redactor.gui.result_view import RESULT_THREE_COLUMN_WIDTH, ResultView
 from doc_redactor.gui.rules_view import RulesView
@@ -129,6 +135,69 @@ except ImportError:  # pragma: no cover - fallback until scan.toggle_cell is mer
 _EXPORT_CHOICES = (("全部规则", "all"), ("只导出勾选的几条", "enabled"))
 _SHOOT_OUTPUT_DIR = r"D:\脱敏输出"
 _SUPPORTED_FILES_HINT = "支持 Word（.docx）、PDF、图片（.png/.jpg/.jpeg）和表格（.xlsx/.xls/.csv）。"
+_CONFIGURE_HYSTERESIS_PX = 24
+_CONFIGURE_DEBOUNCE_MS = 100
+_WORD_UNDO_STACK_MAX = 20
+
+
+def _safe_int(value, default: int) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, str):
+        value = value.strip()
+        if not value:
+            return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _widget_alive(widget) -> bool:
+    if widget is None:
+        return False
+    exists = getattr(widget, "winfo_exists", None)
+    if callable(exists):
+        try:
+            return bool(exists())
+        except tk.TclError:
+            return False
+    return True
+
+
+def _invoke_drag_cb(cb, event=None) -> None:
+    if not callable(cb):
+        return
+    try:
+        sig = inspect.signature(cb)
+        accepts_arg = any(
+            p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.VAR_POSITIONAL,
+            )
+            for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_arg = False
+    try:
+        if accepts_arg:
+            cb(event)
+        else:
+            cb()
+    except Exception:
+        pass
+
+
+def _sync_word_undo_fields(form: dict) -> None:
+    stack = form.get("snap_stack")
+    if isinstance(stack, list) and stack:
+        form["snap"] = stack[-1][0]
+        form["snap_at"] = stack[-1][1]
+    else:
+        form["snap"] = None
+        form["snap_at"] = None
 
 
 def _norm_path_key(path: Path) -> str:
@@ -202,6 +271,9 @@ class App:
     _scan_poll_job = None
     _write_poll_job = None
     _output_check_job = None
+    _configure_job = None
+    _scan_spinner_job = None
+    scan_progress_visible: bool = True
     scan_started_at: float | None = None
     scan_current_file: str = ""
     scan_detail: str = ""
@@ -219,8 +291,32 @@ class App:
     _editor_drafts: dict | None = None
     _file_undo = None
     _file_undo_job = None
+    _uncheck_files_sig: str | None = None
+    _uncheck_rules_sig: str | None = None
+    _undo_toast = None
+    _notice_toast = None
     _closing: bool = False
     shoot: bool = False
+
+    @property
+    def toast(self):
+        undo = self._undo_toast
+        if undo is not None and not _widget_alive(undo):
+            self._undo_toast = None
+            undo = None
+        notice = self._notice_toast
+        if notice is not None and not _widget_alive(notice):
+            self._notice_toast = None
+            notice = None
+        return undo or notice
+
+    @toast.setter
+    def toast(self, value) -> None:
+        if value is None:
+            self._undo_toast = None
+            self._notice_toast = None
+        else:
+            self._notice_toast = value
 
     @property
     def phase(self) -> AppPhase:
@@ -292,6 +388,8 @@ class App:
         self.reached = 0
         self.from_result = False
         self.uncheck_memory = None
+        self._uncheck_files_sig: str | None = None
+        self._uncheck_rules_sig: str | None = None
         self.note_cleared = False
         self.write_errors: dict[str, str] = {}
         self.write_notes: dict[str, str] = {}
@@ -367,6 +465,9 @@ class App:
         self._scan_poll_job = None
         self._write_poll_job = None
         self._output_check_job = None
+        self._configure_job = None
+        self._scan_spinner_job = None
+        self.scan_progress_visible: bool = True
         self.scan_started_at: float | None = None
         self.scan_current_file: str = ""
         self.scan_detail: str = ""
@@ -385,7 +486,8 @@ class App:
         self._file_undo = None
         self._file_undo_job = None
         self._closing: bool = False
-        self.toast = None
+        self._undo_toast = None
+        self._notice_toast = None
         self._undo_job = None
         self._word_undo_job = None
         self._drop_bound = set()
@@ -438,20 +540,43 @@ class App:
         finally:
             self._refreshing = False
 
-    def bind_drop(self, widget) -> None:
+    def bind_drop(self, widget, on_drag_enter=None, on_drag_leave=None) -> None:
         if not self.dnd_ok or id(widget) in self._drop_bound:
             return
         try:
             widget.drop_target_register(self.dnd_type)
 
             def on_drop(event):
+                _invoke_drag_cb(on_drag_leave, event)
                 paths = self.root.tk.splitlist(event.data)
                 self.add_files(paths)
+                return getattr(event, "action", None)
 
             widget.dnd_bind("<<Drop>>", on_drop)
+            if callable(on_drag_enter):
+                def _on_enter(event):
+                    _invoke_drag_cb(on_drag_enter, event)
+                    return getattr(event, "action", None)
+
+                try:
+                    widget.dnd_bind("<<DropEnter>>", _on_enter)
+                except Exception:
+                    pass
+            if callable(on_drag_leave):
+                def _on_leave(event):
+                    _invoke_drag_cb(on_drag_leave, event)
+
+                try:
+                    widget.dnd_bind("<<DropLeave>>", _on_leave)
+                except Exception:
+                    pass
             self._drop_bound.add(id(widget))
         except Exception:
             self.dnd_ok = False
+            try:
+                self.root.after_idle(self.refresh)
+            except (AttributeError, tk.TclError):
+                pass
 
     def _cancel_job(self, attr: str) -> None:
         job = getattr(self, attr, None)
@@ -564,12 +689,7 @@ class App:
     def _expire_file_undo(self) -> None:
         self._file_undo_job = None
         self._file_undo = None
-        if self.toast is not None:
-            try:
-                self.toast.destroy()
-            except tk.TclError:
-                pass
-            self.toast = None
+        self._destroy_toast("_undo_toast")
 
     def undo_remove_files(self) -> bool:
         if self.running or self.writing:
@@ -581,23 +701,13 @@ class App:
         self._cancel_job("_file_undo_job")
         self._file_undo = None
         if time.monotonic() - float(saved_at) > UNDO_TTL_SECONDS:
-            if self.toast is not None:
-                try:
-                    self.toast.destroy()
-                except tk.TclError:
-                    pass
-                self.toast = None
+            self._destroy_toast("_undo_toast")
             return False
         self.files = list(files)
         self.file_sizes = list(sizes)
         self.file_status = list(status)
         self.file_selected = set()
-        if self.toast is not None:
-            try:
-                self.toast.destroy()
-            except tk.TclError:
-                pass
-            self.toast = None
+        self._destroy_toast("_undo_toast")
         self.refresh()
         return True
 
@@ -617,8 +727,6 @@ class App:
             return STEP_RESULT
         if self.running:
             return STEP_SCAN
-        if self.cancelled and self.main_step != 0:
-            return STEP_SCAN
         if self.main_step == 1:
             return STEP_RULES
         return STEP_FILES
@@ -634,6 +742,18 @@ class App:
         if self.uncheck_memory is None:
             return True
         return session_signature(self.files, self.ruleset.rules, self.remove_hf) == self.uncheck_memory.signature
+
+    def signature_diff_flags(self) -> tuple[bool, bool]:
+        if (
+            self.uncheck_memory is None
+            or self._uncheck_files_sig is None
+            or self._uncheck_rules_sig is None
+        ):
+            return (False, False)
+        files_changed = files_signature(self.files) != self._uncheck_files_sig
+        rules_sig = rules_signature(self.ruleset.rules) + "||hf=" + str(bool(self.remove_hf))
+        rules_changed = rules_sig != self._uncheck_rules_sig
+        return (files_changed, rules_changed)
 
     def remembered_unchecks(self) -> int:
         if self.uncheck_memory is None:
@@ -678,6 +798,8 @@ class App:
     def _clear_preview(self) -> None:
         signature = session_signature(self.files, self.ruleset.rules, self.remove_hf)
         self.uncheck_memory = capture_unchecks(self.scans, signature)
+        self._uncheck_files_sig = files_signature(self.files)
+        self._uncheck_rules_sig = rules_signature(self.ruleset.rules) + "||hf=" + str(bool(self.remove_hf))
         self.scans = []
         self.from_result = True
         self.note_cleared = False
@@ -923,7 +1045,8 @@ class App:
 
     def toggle_file_hf(self, scan) -> None:  # noqa: D401
         """Per-file box on the result page. Not remembered, and not a rule change."""
-        if self.written or self.writing or not scan.hf_found:
+        already_written = self.written and str(scan.path) not in self.write_errors
+        if already_written or self.writing or not scan.hf_found:
             return
         scan.hf_keep = not scan.hf_keep
         self.refresh()
@@ -933,7 +1056,8 @@ class App:
         Not remembered, not a rule change; nothing changes once written."""
         if self.writing:
             return
-        set_file_hf_confirmed(scan, not scan.hf_confirmed, written=self.written)
+        already_written = self.written and str(scan.path) not in self.write_errors
+        set_file_hf_confirmed(scan, not scan.hf_confirmed, written=already_written)
         self.refresh()
 
     def apply_prefix_input(self, *, update_notice: bool = True) -> str:
@@ -1137,6 +1261,7 @@ class App:
                     "message": None,
                     "snap": None,
                     "snap_at": None,
+                    "snap_stack": [],
                     "case_sensitive": False if rule.name == PROTOCOL_LIST_NAME else bool(rule.case_sensitive),
                     "test": "",
                     "kind": "plan" if rule.name == PROTOCOL_LIST_NAME else "words",
@@ -1320,25 +1445,132 @@ class App:
         remaining = [w for w in words if w.strip().lower() not in defaults]
         if len(remaining) == len(words):
             return
-        form["snap"] = words
-        form["snap_at"] = time.monotonic()
-        self._arm_word_undo_expiry()
+        self._push_word_undo(form, words)
         form["words"] = remaining
         form["sel"] = []
         form["message"] = ("n", "已清除示例词，请添加你的真实名称。10 分钟内可撤销。")
         self.refresh()
 
-    def _show_toast(self, text: str, undo_cmd=None, *, delay_ms: int | None = None) -> None:
-        if self.toast is not None:
+    def _destroy_toast(self, attr: str) -> None:
+        toast = getattr(self, attr, None)
+        if toast is not None:
             try:
-                self.toast.destroy()
+                toast.destroy()
             except tk.TclError:
                 pass
-            self.toast = None
+            setattr(self, attr, None)
+
+    def _measure_footer_height(self) -> int:
+        candidates = []
+        screen = getattr(self, "screen", "main")
+        if screen == "main":
+            mv = getattr(self, "main_view", None)
+            if mv is not None:
+                if getattr(self, "main_step", 0) == 0:
+                    anchor = getattr(mv, "_next_btn", None)
+                    if anchor is not None:
+                        try:
+                            candidates.append(anchor.master.master.master)
+                        except AttributeError:
+                            pass
+                else:
+                    inner = getattr(mv, "_scan_inner", None)
+                    if inner is not None:
+                        try:
+                            candidates.append(inner.master)
+                        except AttributeError:
+                            pass
+        for foot in candidates:
+            if not _widget_alive(foot):
+                continue
+            try:
+                if not foot.winfo_ismapped():
+                    continue
+                h = int(foot.winfo_height())
+                if h <= 1:
+                    h = int(foot.winfo_reqheight())
+                if 40 <= h <= 240:
+                    return h
+            except (tk.TclError, TypeError, ValueError):
+                continue
+        return 0
+
+    def _toast_y_offset(self, *, above_undo: bool = False) -> int:
+        is_step1 = getattr(self, "screen", "main") == "main" and getattr(self, "main_step", 0) == 0
+        default_y = -92 if is_step1 else -68
+        footer_h = self._measure_footer_height()
+        base_y = min(default_y, -(footer_h + 10)) if footer_h > 0 else default_y
+        if above_undo and _widget_alive(self._undo_toast):
+            try:
+                undo_h = int(self._undo_toast.winfo_reqheight())
+            except (tk.TclError, AttributeError, TypeError, ValueError):
+                undo_h = 40
+            return base_y - max(40, undo_h) - 8
+        return base_y
+
+    def _show_toast(self, text: str, undo_cmd=None, *, delay_ms: int | None = None) -> None:
         if undo_cmd is not None:
-            kwargs = {"delay_ms": delay_ms} if delay_ms is not None else {}
-            self.toast = show_toast(self.root, text, undo_cmd, **kwargs)
+            self._destroy_toast("_undo_toast")
+            y_offset = self._toast_y_offset(above_undo=False)
+            created: list = []
+
+            def on_undo_close() -> None:
+                if created and self._undo_toast is created[0]:
+                    self._undo_toast = None
+
+            base_kwargs = {"delay_ms": delay_ms} if delay_ms is not None else {}
+            try:
+                toast = show_toast(
+                    self.root,
+                    text,
+                    undo_cmd,
+                    y_offset=y_offset,
+                    on_close=on_undo_close,
+                    **base_kwargs,
+                )
+            except TypeError:
+                toast = show_toast(self.root, text, undo_cmd, **base_kwargs)
+                try:
+                    toast.place_configure(y=y_offset)
+                except tk.TclError:
+                    pass
+            created.append(toast)
+            self._undo_toast = toast
+            if _widget_alive(self._notice_toast):
+                try:
+                    self._notice_toast.place_configure(y=self._toast_y_offset(above_undo=True))
+                except tk.TclError:
+                    pass
             return
+
+        self._destroy_toast("_notice_toast")
+        y_offset = self._toast_y_offset(above_undo=True)
+        created_notice: list = []
+
+        def on_notice_close() -> None:
+            if created_notice and self._notice_toast is created_notice[0]:
+                self._notice_toast = None
+
+        if show_notice_toast is not None:
+            notice_kwargs = {"delay_ms": delay_ms} if delay_ms is not None else {}
+            try:
+                toast = show_notice_toast(
+                    self.root,
+                    text,
+                    y_offset=y_offset,
+                    on_close=on_notice_close,
+                    **notice_kwargs,
+                )
+            except TypeError:
+                toast = show_notice_toast(self.root, text, **notice_kwargs)
+                try:
+                    toast.place_configure(y=y_offset)
+                except tk.TclError:
+                    pass
+            created_notice.append(toast)
+            self._notice_toast = toast
+            return
+
         from doc_redactor.gui.theme import INK
 
         toast = tk.Frame(self.root, bg=INK, padx=12, pady=8)
@@ -1349,13 +1581,13 @@ class App:
                 toast.destroy()
             except tk.TclError:
                 pass
-            if self.toast is toast:
-                self.toast = None
+            on_notice_close()
 
         ttk.Button(toast, text="知道了", command=hide).pack(side="left", padx=(12, 0))
-        toast.place(relx=1, rely=1, x=-16, y=-64, anchor="se")
+        toast.place(relx=1, rely=1, x=-16, y=y_offset, anchor="se")
         toast.after(delay_ms if delay_ms is not None else 6000, hide)
-        self.toast = toast
+        created_notice.append(toast)
+        self._notice_toast = toast
 
     def delete_rule(self, index: int) -> None:
         if not (0 <= index < len(self.ruleset.rules)):
@@ -1386,12 +1618,7 @@ class App:
     def _expire_undo(self) -> None:
         self._undo_job = None
         self.ruleset.undo_label()
-        if self.toast is not None:
-            try:
-                self.toast.destroy()
-            except tk.TclError:
-                pass
-            self.toast = None
+        self._destroy_toast("_undo_toast")
         if self.screen == "rules":
             self.refresh()
 
@@ -1412,12 +1639,7 @@ class App:
             except tk.TclError:
                 pass
             self._undo_job = None
-        if self.toast is not None:
-            try:
-                self.toast.destroy()
-            except tk.TclError:
-                pass
-            self.toast = None
+        self._destroy_toast("_undo_toast")
         if self.screen == "rules" and self.rules_page in {"builtin", "words", "edit", "detector"}:
             active_form = {
                 "builtin": self.builtin_form,
@@ -1461,10 +1683,10 @@ class App:
             overwrite=bool(form.get("overwrite")),
             case_sensitive=bool(form.get("case_sensitive")),
             template=form.get("template_kind") if (mode == MODE_TEMPLATE or form.get("template")) else None,
-            template_letters=int(form.get("letters") or 3),
+            template_letters=_safe_int(form.get("letters"), 3),
             template_sep=form.get("sep", "-"),
-            template_digits=int(form.get("digits") or 4),
-            template_digits2=int(form.get("digits2") or 0),
+            template_digits=_safe_int(form.get("digits"), 4),
+            template_digits2=_safe_int(form.get("digits2"), 0),
             advanced=form.get("advanced"),
             input_mode=mode,
             editing_name=None if existing is None else existing.name,
@@ -1507,6 +1729,24 @@ class App:
         self.persist_now()
         self._exit_rule_editor()
 
+    def _push_word_undo(self, form: dict, words: list[str]) -> None:
+        now = time.monotonic()
+        stack = form.get("snap_stack")
+        if not isinstance(stack, list):
+            stack = []
+            if form.get("snap") is not None:
+                legacy_at = form.get("snap_at")
+                ts = float(legacy_at) if legacy_at is not None else now
+                if now - ts < UNDO_TTL_SECONDS:
+                    stack.append((list(form["snap"]), ts))
+            form["snap_stack"] = stack
+        stack[:] = [entry for entry in stack if now - float(entry[1]) < UNDO_TTL_SECONDS]
+        stack.append((list(words), now))
+        if len(stack) > _WORD_UNDO_STACK_MAX:
+            del stack[:-_WORD_UNDO_STACK_MAX]
+        _sync_word_undo_fields(form)
+        self._arm_word_undo_expiry()
+
     def add_word_lines(self, raw: str) -> None:
         form = self.word_form
         lines = [line.strip() for line in raw.splitlines() if line.strip()]
@@ -1514,9 +1754,7 @@ class App:
             form["message"] = ("n", "请先写要加的词，每行一个。")
             self.refresh()
             return
-        form["snap"] = list(form.get("words") or [])
-        form["snap_at"] = time.monotonic()
-        self._arm_word_undo_expiry()
+        self._push_word_undo(form, list(form.get("words") or []))
         merged, added, skipped = add_words(form.get("words") or [], lines, case_sensitive=bool(form.get("case_sensitive")))
         form["words"] = merged
         if skipped:
@@ -1532,47 +1770,82 @@ class App:
         sel = set(form.get("sel") or [])
         if not sel:
             return
-        form["snap"] = list(form.get("words") or [])
-        words = form.get("words") or []
+        words = list(form.get("words") or [])
+        self._push_word_undo(form, words)
         n = len(sel)
         form["words"] = [w for i, w in enumerate(words) if i not in sel]
         form["sel"] = []
         form["message"] = ("n", f"已删除 {n} 个词。10 分钟内可撤销。")
-        form["snap_at"] = time.monotonic()
-        self._arm_word_undo_expiry()
         self.refresh()
 
-    def _arm_word_undo_expiry(self) -> None:
-        if self._word_undo_job is not None:
-            try:
-                self.root.after_cancel(self._word_undo_job)
-            except tk.TclError:
-                pass
-        self._word_undo_job = self.root.after(int(UNDO_TTL_SECONDS * 1000), self._expire_word_undo)
+    def _arm_word_undo_expiry(self, delay_ms: int | None = None) -> None:
+        self._cancel_job("_word_undo_job")
+        if delay_ms is None:
+            form = self.word_form
+            stack = form.get("snap_stack")
+            if isinstance(stack, list) and stack:
+                remaining = UNDO_TTL_SECONDS - (time.monotonic() - float(stack[0][1]))
+                delay_ms = max(1, int(remaining * 1000))
+            else:
+                delay_ms = int(UNDO_TTL_SECONDS * 1000)
+        try:
+            self._word_undo_job = self.root.after(max(1, int(delay_ms)), self._expire_word_undo)
+        except (AttributeError, tk.TclError):
+            self._word_undo_job = None
 
     def _expire_word_undo(self) -> None:
         self._word_undo_job = None
         form = self.word_form
-        form["snap"] = None
-        form["snap_at"] = None
+        now = time.monotonic()
+        stack = form.get("snap_stack")
+        if isinstance(stack, list):
+            stack[:] = [entry for entry in stack if now - float(entry[1]) < UNDO_TTL_SECONDS]
+            _sync_word_undo_fields(form)
+            if stack:
+                remaining = UNDO_TTL_SECONDS - (now - float(stack[0][1]))
+                self._arm_word_undo_expiry(max(1, int(remaining * 1000)))
+        else:
+            snap_at = form.get("snap_at")
+            if snap_at is None or now - float(snap_at) >= UNDO_TTL_SECONDS:
+                form["snap"] = None
+                form["snap_at"] = None
         if self.screen == "rules" and self.rules_page == "words":
             self.refresh()
 
     def undo_words(self) -> None:
         form = self.word_form
-        if form.get("snap") is None:
+        now = time.monotonic()
+        restored: list[str] | None = None
+        stack = form.get("snap_stack")
+        if isinstance(stack, list) and stack:
+            while stack:
+                words_snap, saved_at = stack.pop()
+                if now - float(saved_at) < UNDO_TTL_SECONDS:
+                    restored = list(words_snap)
+                    break
+            stack[:] = [entry for entry in stack if now - float(entry[1]) < UNDO_TTL_SECONDS]
+            _sync_word_undo_fields(form)
+        elif form.get("snap") is not None:
+            saved_at = form.get("snap_at")
+            if saved_at is None or now - float(saved_at) < UNDO_TTL_SECONDS:
+                restored = list(form["snap"])
+            form["snap"] = None
+            form["snap_at"] = None
+        else:
             return
-        form["words"] = form["snap"]
-        form["snap"] = None
-        form["snap_at"] = None
+        if restored is None:
+            self._cancel_job("_word_undo_job")
+            if self.screen == "rules" and self.rules_page == "words":
+                self.refresh()
+            return
+        form["words"] = restored
         form["sel"] = []
         form["message"] = ("n", "已撤销上一步。")
-        if self._word_undo_job is not None:
-            try:
-                self.root.after_cancel(self._word_undo_job)
-            except tk.TclError:
-                pass
-            self._word_undo_job = None
+        if isinstance(stack, list) and stack:
+            remaining = UNDO_TTL_SECONDS - (now - float(stack[0][1]))
+            self._arm_word_undo_expiry(max(1, int(remaining * 1000)))
+        else:
+            self._cancel_job("_word_undo_job")
         self.refresh()
 
     def import_word_file(self) -> None:
@@ -1603,7 +1876,13 @@ class App:
         form = self.word_form
         name = (form.get("name") or "").strip()
         words = form.get("words") or []
-        if not name or not words:
+        if not name:
+            form["message"] = ("err", "请先填写词表名。")
+            self.refresh()
+            return
+        if not words:
+            form["message"] = ("err", "词表里还没有词，请先添加至少一个词。")
+            self.refresh()
             return
         if name == PROTOCOL_LIST_NAME:
             form["case_sensitive"] = False
@@ -1702,6 +1981,7 @@ class App:
             self.refresh()
             return
         self._cancel_job("_scan_poll_job")
+        self._cancel_job("_scan_spinner_job")
         self.scan_generation = bump_generation(self.scan_generation)
         ticket = ScanTicket(self.scan_generation)
         cancel_event = Event()
@@ -1721,6 +2001,15 @@ class App:
         self.scan_current_file = paths[0].name if paths else ""
         self.scan_detail = ""
         self._last_scan_tick_sec = 0
+        if not self.shoot:
+            self.scan_progress_visible = False
+            try:
+                self._scan_spinner_job = self.root.after(150, self._reveal_scan_progress)
+            except (AttributeError, tk.TclError):
+                self._scan_spinner_job = None
+                self.scan_progress_visible = True
+        else:
+            self.scan_progress_visible = True
         self.show("main")
         engine = self.ruleset.to_engine()
         remove_hf = self.remove_hf
@@ -1828,7 +2117,15 @@ class App:
             except tk.TclError:
                 pass
 
+    def _reveal_scan_progress(self) -> None:
+        self._scan_spinner_job = None
+        if self.running and not self.scan_progress_visible:
+            self.scan_progress_visible = True
+            self.refresh()
+
     def _clear_scan_progress_state(self) -> None:
+        self._cancel_job("_scan_spinner_job")
+        self.scan_progress_visible = True
         self.scan_started_at = None
         self.scan_current_file = ""
         self.scan_detail = ""
@@ -1873,6 +2170,8 @@ class App:
         outcome = apply_unchecks(results, self.uncheck_memory, signature)
         self.note_cleared = outcome == "cleared"
         self.uncheck_memory = None
+        self._uncheck_files_sig = None
+        self._uncheck_rules_sig = None
         self.from_result = False
         self.scans = results
         self.file_status = [
@@ -2503,10 +2802,12 @@ class App:
         self._closing = True
         for attr in (
             "_scan_poll_job",
+            "_scan_spinner_job",
             "_write_poll_job",
             "_output_poll_job",
             "_folder_poll_job",
             "_output_check_job",
+            "_configure_job",
             "_persist_job",
             "_undo_job",
             "_word_undo_job",
@@ -2535,16 +2836,48 @@ class App:
         self.scans = []
         self.root.destroy()
 
-    def _on_configure(self, event) -> None:
-        if event.widget is not self.root:
+    def _apply_configure_width(self, width: int) -> None:
+        self._configure_job = None
+        if width <= 1:
             return
-        if event.width <= 1:
-            return
-        narrow = event.width < RESULT_THREE_COLUMN_WIDTH
+        if self.narrow:
+            narrow = width < RESULT_THREE_COLUMN_WIDTH + _CONFIGURE_HYSTERESIS_PX
+        else:
+            narrow = width < RESULT_THREE_COLUMN_WIDTH
         if narrow != self.narrow:
             self.narrow = narrow
             if self.screen == "result":
                 self.refresh()
+
+    def _on_configure(self, event) -> None:
+        if event.widget is not self.root:
+            return
+        width = event.width
+        if width <= 1:
+            return
+        if self.narrow:
+            narrow = width < RESULT_THREE_COLUMN_WIDTH + _CONFIGURE_HYSTERESIS_PX
+        else:
+            narrow = width < RESULT_THREE_COLUMN_WIDTH
+        if self.shoot:
+            self._cancel_job("_configure_job")
+            if narrow != self.narrow:
+                self.narrow = narrow
+                if self.screen == "result":
+                    self.refresh()
+            return
+        if narrow == self.narrow:
+            self._cancel_job("_configure_job")
+            return
+        self._cancel_job("_configure_job")
+        try:
+            self._configure_job = self.root.after(
+                _CONFIGURE_DEBOUNCE_MS,
+                lambda w=width: self._apply_configure_width(w),
+            )
+        except (AttributeError, tk.TclError):
+            self._configure_job = None
+            self._apply_configure_width(width)
 
     def apply_shoot_state(self, key: str) -> None:
         from doc_redactor.gui.demo import demo_files, demo_scans
@@ -2595,6 +2928,8 @@ class App:
         self.reached = 0
         self.from_result = False
         self.uncheck_memory = None
+        self._uncheck_files_sig = None
+        self._uncheck_rules_sig = None
         self.note_cleared = False
         self.write_errors = {}
         self.write_notes = {}
@@ -2608,8 +2943,10 @@ class App:
             "_output_check_job",
             "_output_poll_job",
             "_scan_poll_job",
+            "_scan_spinner_job",
             "_write_poll_job",
             "_folder_poll_job",
+            "_configure_job",
             "_persist_job",
             "_file_undo_job",
         ):
@@ -2636,12 +2973,8 @@ class App:
         self.ruleset.seed_defaults()
         self.ruleset = RuleSet.desktop(self.ruleset.rules)
         self.lib_checked = [item.default_checked for item in common_library()]
-        if self.toast is not None:
-            try:
-                self.toast.destroy()
-            except tk.TclError:
-                pass
-            self.toast = None
+        self._destroy_toast("_undo_toast")
+        self._destroy_toast("_notice_toast")
 
         self.remove_hf = True
         self.remove_hf_var.set(True)
@@ -2787,8 +3120,11 @@ class App:
             self.main_step = 1
             self.from_result = True
             signature = session_signature(self.files, self.ruleset.rules, self.remove_hf)
+            self._uncheck_files_sig = files_signature(self.files)
+            self._uncheck_rules_sig = rules_signature(self.ruleset.rules) + "||hf=" + str(bool(self.remove_hf))
             if key == "main-rules-changed":
                 signature = "changed"
+                self._uncheck_rules_sig = "changed"
             self.uncheck_memory = UncheckMemory(signature=signature, keys=(("kept-1",), ("kept-2",)))
             self.show("main")
             return
@@ -3367,6 +3703,7 @@ def _empty_word_form() -> dict:
         "message": None,
         "snap": None,
         "snap_at": None,
+        "snap_stack": [],
         "case_sensitive": False,
         "test": "",
         "kind": "words",
