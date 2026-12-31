@@ -195,6 +195,12 @@ def test_yellow_cell_unchecks_and_shows_under_the_column(gui):
     x1, y1, x2, y2 = canvas.bbox("c-0-0")
     canvas.event_generate("<Button-1>", x=(x1 + x2) // 2, y=(y1 + y2) // 2)
     app.root.update()
+    # UX-10: clicking an unchecked highlighted cell toggles it back on.
+    assert _enabled(scan, 1) is True
+    canvas = app.result_view._sheet_canvas
+    x1, y1, x2, y2 = canvas.bbox("c-0-0")
+    canvas.event_generate("<Button-1>", x=(x1 + x2) // 2, y=(y1 + y2) // 2)
+    app.root.update()
     assert _enabled(scan, 1) is False
     book = app.result_view._sheet_book
     book.select(1)
@@ -237,7 +243,8 @@ def test_all_files_list_stays_flat_and_a_cell_click_does_not_turn_back_on(gui):
     assert _enabled(scan, 1) is False
     assert _enabled(scan, 2) is True
     _click_tree(app, "1")
-    assert _enabled(scan, 1) is False
+    # UX-10: cell clicks now toggle bidirectionally via toggle_cell.
+    assert _enabled(scan, 1) is True
     _show(app, [scan, word], selected=1)
     assert _notebooks(app) == []
     assert app.result_view.loc_tree.exists("11")

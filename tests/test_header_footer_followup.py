@@ -146,7 +146,7 @@ def test_confirm_bar_names_the_fixed_rows():
     assert "含 2 行固定文字" in bar["text"] and bar["text"].endswith("现在不删。")
     assert bar["fixed"] == 2 and bar["button"] == hf_text.CONFIRM_BUTTON
     done = hf_text.confirm_bar(_scan(2, True), True, False)
-    assert done["status"] == hf_text.CONFIRMED and done["text"].endswith("虚线框含 2 行固定文字。")
+    assert done["status"] == hf_text.CONFIRMED and done["text"].endswith("标出区域含 2 行固定文字。")
 
 
 def test_confirm_bar_without_fixed_rows_is_unchanged():
@@ -182,4 +182,4 @@ def test_scan_path_to_confirm_bar_counts_fixed_rows(tmp_path):
     assert "Version" not in bar["text"]
     set_file_hf_confirmed(scan, True)
     done = hf_text.confirm_bar(scan, True, False)
-    assert done["status"] == hf_text.CONFIRMED and done["text"].endswith("虚线框含 1 行固定文字。")
+    assert done["status"] == hf_text.CONFIRMED and done["text"].endswith("标出区域含 1 行固定文字。")
