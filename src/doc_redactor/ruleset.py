@@ -6,6 +6,7 @@ import copy
 import time
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path
 
 import regex as re
@@ -387,21 +388,50 @@ def apply_library_toggle(items: list[LibraryItem], checked: list[bool], index: i
     return checked
 
 
+_WORD_HIT_CHUNK_SIZE = 500
+
+
+@lru_cache(maxsize=64)
+def _compile_word_patterns(
+    sorted_terms: tuple[str, ...], case_sensitive: bool
+) -> tuple[re.Pattern, ...]:
+    flags = 0 if case_sensitive else re.IGNORECASE
+    return tuple(
+        re.compile(
+            "(?:" + "|".join(re.escape(term) for term in sorted_terms[i : i + _WORD_HIT_CHUNK_SIZE]) + ")",
+            flags,
+        )
+        for i in range(0, len(sorted_terms), _WORD_HIT_CHUNK_SIZE)
+    )
+
+
 def find_word_hits(terms: list[str], text: str, *, case_sensitive: bool) -> list[tuple[int, int, str]]:
     if not terms or not text:
         return []
-    flags = 0 if case_sensitive else re.IGNORECASE
-    found: list[tuple[int, int, str]] = []
-    for term in sorted({item for item in terms if item}, key=len, reverse=True):
-        for match in re.finditer(re.escape(term), text, flags):
-            found.append((match.start(), match.end(), match.group(0)))
-    found.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    sorted_terms = tuple(sorted({item for item in terms if item}, key=lambda item: (-len(item), item)))
+    if not sorted_terms:
+        return []
+    patterns = _compile_word_patterns(sorted_terms, case_sensitive)
+    if len(patterns) == 1:
+        return [(match.start(), match.end(), match.group(0)) for match in patterns[0].finditer(text)]
     out: list[tuple[int, int, str]] = []
-    last_end = -1
-    for start, end, token in found:
-        if start >= last_end:
-            out.append((start, end, token))
-            last_end = end
+    pos = 0
+    text_len = len(text)
+    while pos < text_len:
+        best: tuple[int, int, int, str] | None = None
+        for pattern in patterns:
+            match = pattern.search(text, pos)
+            if match is None:
+                continue
+            cand = (match.start(), -(match.end() - match.start()), match.end(), match.group(0))
+            if best is None or cand < best:
+                best = cand
+            if case_sensitive and match.start() == pos:
+                break
+        if best is None:
+            break
+        out.append((best[0], best[2], best[3]))
+        pos = best[2]
     return out
 
 
@@ -887,7 +917,9 @@ class RuleSet:
         return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
 
     def save(self, path: str | Path, *, only_enabled: bool = False) -> None:
-        Path(path).write_text(self.export_yaml(only_enabled=only_enabled), encoding="utf-8")
+        from doc_redactor.persist import atomic_write
+
+        atomic_write(Path(path), self.export_yaml(only_enabled=only_enabled))
 
     def preview_import(self, path: str | Path) -> ImportPreview:
         target = Path(path)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 import regex as re
 
@@ -288,6 +289,11 @@ def preview_replacement(text: str, hits: list[TestHit], replacement: str) -> str
     return out
 
 
+@lru_cache(maxsize=64)
+def _compile_rule_regex(pattern: str, flags: int) -> re.Pattern:
+    return re.compile(pattern, flags)
+
+
 def find_rule_test_hits(
     rule,
     text: str,
@@ -323,7 +329,7 @@ def find_rule_test_hits(
         pattern = ascii_word_boundaries(raw_pattern)
         flags = rule.compile_flags()
     try:
-        compiled = re.compile(pattern, flags)
+        compiled = _compile_rule_regex(pattern, flags)
         raw_hits = [
             Hit(start=match.start(), end=match.end(), category=rule.name, text=match.group(0))
             for match in compiled.finditer(text, timeout=timeout)

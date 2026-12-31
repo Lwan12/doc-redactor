@@ -38,6 +38,7 @@ from doc_redactor.ruleset import (
     default_rules,
     factory_default_rule,
     find_word_hits,
+    _compile_word_patterns,
     library_main_items,
     load_rules_file,
     load_ruleset,
@@ -265,6 +266,171 @@ def test_protocol_list_import_enables_and_is_case_insensitive():
 def test_wordlist_hits_case_insensitive():
     hits = find_word_hits(["AAA0000", "AA-K0000"], "编号 aaa0000、AA-K0000。", case_sensitive=False)
     assert [item[2].lower() for item in hits] == ["aaa0000", "aa-k0000"]
+
+
+def _naive_find_word_hits(terms: list[str], text: str, *, case_sensitive: bool) -> list[tuple[int, int, str]]:
+    import regex as re
+
+    flags = 0 if case_sensitive else re.IGNORECASE
+    found: list[tuple[int, int, str]] = []
+    for term in sorted({item for item in terms if item}, key=len, reverse=True):
+        for match in re.finditer(re.escape(term), text, flags):
+            found.append((match.start(), match.end(), match.group(0)))
+    found.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    out: list[tuple[int, int, str]] = []
+    last_end = -1
+    for start, end, token in found:
+        if start >= last_end:
+            out.append((start, end, token))
+            last_end = end
+    return out
+
+
+def test_find_word_hits_500_words_exactness_cache_and_speed():
+    import time
+
+    _compile_word_patterns.cache_clear()
+    base_terms = [f"TERM{i:04d}" for i in range(492)]
+    overlap_terms = [
+        "TERM0001-EXT",
+        "TERM0001-EXTENDED",
+        "term0002",
+        "TERM0002A",
+        "ABC",
+        "AB",
+        "BC",
+        "XYZ",
+        "",
+        "TERM0001-EXT",
+    ]
+    terms = base_terms + overlap_terms
+    assert len({t for t in terms if t}) == 500
+    text = (
+        "先看 TERM0001-EXTENDED 与 TERM0001-EXT 与 TERM0001，"
+        "再看 term0002a、Term0002、TERM0002、ABC、XYZ。"
+        + " 普通正文内容。" * 200
+        + " TERM0489 和 TERM0123。"
+    )
+
+    for cs in (False, True):
+        assert find_word_hits(terms, text, case_sensitive=cs) == _naive_find_word_hits(
+            terms, text, case_sensitive=cs
+        )
+
+    # Order-independent cache hit (same unique set, shuffled order).
+    before = _compile_word_patterns.cache_info()
+    assert before.maxsize == 64
+    reversed_terms = list(reversed(terms))
+    assert find_word_hits(reversed_terms, text, case_sensitive=False) == _naive_find_word_hits(
+        terms, text, case_sensitive=False
+    )
+    after = _compile_word_patterns.cache_info()
+    assert after.hits == before.hits + 1
+    assert after.misses == before.misses
+
+    start = time.monotonic()
+    for _ in range(20):
+        find_word_hits(terms, text, case_sensitive=False)
+    assert time.monotonic() - start < 0.5
+
+    # >500 terms exercises chunking and exact cross-chunk overlap resolution ("ABCEFG").
+    big_terms = [f"W{i:04d}" for i in range(510)] + ["ABC", "CE", "EF"]
+    big_text = "ABCEFG W0001 W0509 ABC"
+    for cs in (False, True):
+        assert find_word_hits(big_terms, big_text, case_sensitive=cs) == _naive_find_word_hits(
+            big_terms, big_text, case_sensitive=cs
+        )
+    assert find_word_hits(["", ""], "anything", case_sensitive=False) == []
+
+
+def test_ruleset_save_atomic_and_keeps_original_on_error(tmp_path: Path, monkeypatch):
+    import os
+
+    target = tmp_path / "rules.yaml"
+    rs = RuleSet([Rule(name="项目号", kind=KIND_PATTERN, pattern=r"ABC-\d+", examples=["ABC-1"])])
+    rs.save(target)
+    original = target.read_text(encoding="utf-8")
+    assert "项目号" in original
+    assert list(tmp_path.glob(".settings.*.tmp")) == []
+
+    def boom(src, dst):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", boom)
+    rs2 = RuleSet([Rule(name="新规则", kind=KIND_PATTERN, pattern=r"XYZ-\d+", examples=["XYZ-1"])])
+    try:
+        rs2.save(target)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("expected OSError from os.replace")
+    assert target.read_text(encoding="utf-8") == original
+    assert list(tmp_path.glob(".settings.*.tmp")) == []
+
+
+def test_scan_path_and_scan_paths_detail_callbacks(tmp_path: Path, monkeypatch):
+    import io
+    import pymupdf
+    from docx import Document
+    from PIL import Image
+    import doc_redactor.scan as scan_mod
+
+    engine = RuleSet(
+        [Rule(name="项目号", kind=KIND_PATTERN, pattern=r"ABC-\d{4}-\d{3}", examples=["ABC-2026-001"])]
+    ).to_engine()
+
+    # Multi-page PDF emits page progress details.
+    pdf_path = tmp_path / "three.pdf"
+    pdf = pymupdf.open()
+    for i in range(3):
+        page = pdf.new_page()
+        page.insert_text((72, 72), f"ABC-2026-00{i}")
+    pdf.save(pdf_path)
+    pdf.close()
+
+    pdf_details: list[str] = []
+    pdf_scan = scan_mod.scan_path(pdf_path, engine, detail=pdf_details.append)
+    assert pdf_scan.status == "ok"
+    assert pdf_details == ["第 1 / 3 页", "第 2 / 3 页", "第 3 / 3 页"]
+    for text in pdf_details:
+        _assert_no_jargon(text)
+
+    # Multi-image DOCX emits image OCR progress details (stub OCR for speed/hermeticity).
+    docx_path = tmp_path / "imgs.docx"
+    doc = Document()
+    doc.add_paragraph("ABC-2026-001")
+    for idx in range(2):
+        buf = io.BytesIO()
+        color = (255, 255, 255) if idx == 0 else (240, 240, 240)
+        Image.new("RGB", (24, 24), color=color).save(buf, format="PNG")
+        buf.seek(0)
+        doc.add_picture(buf)
+    doc.save(docx_path)
+
+    monkeypatch.setattr(scan_mod, "docx_media_block_reason", lambda _p: None)
+    monkeypatch.setattr(scan_mod, "analyze_image_entities", lambda _img, _eng: [])
+    docx_details: list[str] = []
+    docx_scan = scan_mod.scan_path(docx_path, engine, detail=docx_details.append)
+    assert docx_scan.status == "ok"
+    assert docx_details == ["识别第 1 / 2 张图片", "识别第 2 / 2 张图片"]
+    for text in docx_details:
+        _assert_no_jargon(text)
+
+    # scan_paths forwards (index, path, detail_text) for every file.
+    batch_details: list[tuple[int, str, str]] = []
+    scans = scan_mod.scan_paths(
+        [pdf_path, docx_path],
+        engine,
+        detail=lambda idx, path, msg: batch_details.append((idx, path.name, msg)),
+    )
+    assert len(scans) == 2
+    assert batch_details == [
+        (0, "three.pdf", "第 1 / 3 页"),
+        (0, "three.pdf", "第 2 / 3 页"),
+        (0, "three.pdf", "第 3 / 3 页"),
+        (1, "imgs.docx", "识别第 1 / 2 张图片"),
+        (1, "imgs.docx", "识别第 2 / 2 张图片"),
+    ]
 
 
 def test_missing_case_sensitive_defaults_insensitive(tmp_path: Path):

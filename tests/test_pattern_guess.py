@@ -21,6 +21,7 @@ from doc_redactor.pattern_guess import (
     TEST_HIT_WARN,
     TestHit,
     evaluate_rule_form,
+    _compile_rule_regex,
     find_rule_test_hits,
     find_test_hits,
     guess_from_examples,
@@ -417,3 +418,41 @@ def test_redos_timeout_in_preview_and_rule_test_hits():
     start = time.monotonic()
     assert find_rule_test_hits(slow_rule, text, timeout=REGEX_PREVIEW_TIMEOUT) == []
     assert time.monotonic() - start < 0.2
+
+
+def test_find_rule_test_hits_caches_compiled_regex_and_timeout_safe():
+    _compile_rule_regex.cache_clear()
+    info0 = _compile_rule_regex.cache_info()
+    assert info0.maxsize == 64
+
+    rule = Rule(name="编号", kind=KIND_PATTERN, pattern=wrap_pattern(r"ZX-\d{3}"), case_sensitive=False)
+    assert [h.text for h in find_rule_test_hits(rule, "ZX-001")] == ["ZX-001"]
+    info1 = _compile_rule_regex.cache_info()
+    assert info1.misses == 1
+    assert info1.hits == 0
+
+    assert [h.text for h in find_rule_test_hits(rule, "zx-002")] == ["zx-002"]
+    info2 = _compile_rule_regex.cache_info()
+    assert info2.misses == 1
+    assert info2.hits == 1
+
+    wl = Rule(name="词表", kind=KIND_WORDLIST, terms=["星辰药业", "Acme Pharma"], case_sensitive=False)
+    assert [h.text for h in find_rule_test_hits(wl, "星辰药业")] == ["星辰药业"]
+    assert [h.text for h in find_rule_test_hits(wl, "acme pharma")] == ["acme pharma"]
+    info3 = _compile_rule_regex.cache_info()
+    assert info3.misses == 2
+    assert info3.hits == 2
+
+    # Invalid regex returns [] and is not cached.
+    bad = Rule(name="坏", kind=KIND_PATTERN, pattern=r"([unclosed")
+    assert find_rule_test_hits(bad, "abc") == []
+    info4 = _compile_rule_regex.cache_info()
+    assert info4.currsize == info3.currsize
+
+    # Slow pattern times out safely on repeated calls even when compiled regex is cached.
+    slow = Rule(name="慢", kind=KIND_PATTERN, pattern=r"(a|aa)+$")
+    payload = "a" * 35 + "!"
+    for _ in range(2):
+        start = time.monotonic()
+        assert find_rule_test_hits(slow, payload, timeout=REGEX_PREVIEW_TIMEOUT) == []
+        assert time.monotonic() - start < 0.2

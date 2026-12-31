@@ -9,6 +9,7 @@ from doc_redactor.scan import (
     cycle_column,
     disable_cell,
     sheet_rows,
+    toggle_cell,
 )
 
 
@@ -83,3 +84,43 @@ def test_category_filter_hides_rows_but_the_click_still_flips_every_cell():
     assert column_state(scan, 0, 0) == "off"
     assert scan.hits[0].enabled is False
     assert scan.hits[1].enabled is False
+
+
+def test_toggle_cell_disables_and_reenables_and_empty_returns_false():
+    scan = _scan()
+    # Add a second hit inside cell (sheet=0, col=0, row=0) to test multi-hit cells.
+    scan.hits.append(_hit(5, "XYZ-999", 0, 0, "PROJECT_ID"))
+
+    # Empty cell returns False.
+    assert toggle_cell(scan, 0, 9, 9) is False
+    # Cell with only a CommentPlace (no CellPlace) returns False and stays untouched.
+    assert toggle_cell(scan, 0, 3, 3) is False
+    comment_hit = next(hit for hit in scan.hits if hit.hit_id == 4)
+    assert comment_hit.enabled is True
+
+    cell_00 = [hit for hit in scan.hits if isinstance(hit.place, CellPlace) and hit.place.column == 0 and hit.place.row == 0]
+    assert all(hit.enabled for hit in cell_00)
+
+    # Disables all hits in (0, 0, 0).
+    assert toggle_cell(scan, 0, 0, 0) is True
+    assert all(not hit.enabled for hit in cell_00)
+    assert column_state(scan, 0, 0) == "mixed"
+
+    # Re-enables all hits in (0, 0, 0).
+    assert toggle_cell(scan, 0, 0, 0) is True
+    assert all(hit.enabled for hit in cell_00)
+    assert column_state(scan, 0, 0) == "on"
+
+    # Partially enabled cell disables all on first toggle, re-enables all on second.
+    cell_00[0].enabled = False
+    assert toggle_cell(scan, 0, 0, 0) is True
+    assert all(not hit.enabled for hit in cell_00)
+    assert toggle_cell(scan, 0, 0, 0) is True
+    assert all(hit.enabled for hit in cell_00)
+
+    # Even when the whole column is off, toggle_cell can re-enable one cell cleanly.
+    cycle_column(scan, 0, 0)
+    assert column_state(scan, 0, 0) == "off"
+    assert toggle_cell(scan, 0, 0, 2) is True
+    assert column_state(scan, 0, 0) == "mixed"
+    assert next(hit for hit in scan.hits if hit.hit_id == 2).enabled is True

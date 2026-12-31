@@ -455,6 +455,7 @@ def scan_path(
     *,
     remove_hf: bool = False,
     cancel: Event | None = None,
+    detail=None,
 ) -> FileScan:
     ids = ids or IdGen()
     target = Path(path)
@@ -472,9 +473,9 @@ def scan_path(
         return base
     try:
         if kind == KIND_WORD:
-            return _scan_docx(target, engine, ids, base, remove_hf, cancel=cancel)
+            return _scan_docx(target, engine, ids, base, remove_hf, cancel=cancel, detail=detail)
         if kind == KIND_PDF:
-            return _scan_pdf(target, engine, ids, base, remove_hf, cancel=cancel)
+            return _scan_pdf(target, engine, ids, base, remove_hf, cancel=cancel, detail=detail)
         if kind == KIND_SHEET:
             from doc_redactor.sheet import SheetRefused, fill_scan
 
@@ -508,24 +509,27 @@ def scan_paths(
     cancel: Event | None = None,
     progress=None,
     remove_hf: bool = False,
+    detail=None,
 ) -> list[FileScan]:
     ids = IdGen()
     results: list[FileScan] = []
     for index, path in enumerate(paths):
+        target = Path(path)
         if cancel is not None and cancel.is_set():
             leftover = FileScan(
-                path=Path(path),
-                kind=file_kind(Path(path)) or "",
+                path=target,
+                kind=file_kind(target) or "",
                 status="cancelled",
-                size_label=size_label(Path(path)) if Path(path).exists() else "",
+                size_label=size_label(target) if target.exists() else "",
             )
             results.append(leftover)
             continue
         if progress is not None:
-            progress(index, Path(path), "running")
-        results.append(scan_path(Path(path), engine, ids, remove_hf=remove_hf, cancel=cancel))
+            progress(index, target, "running")
+        file_detail = (lambda text, _i=index, _p=target: detail(_i, _p, text)) if detail is not None else None
+        results.append(scan_path(target, engine, ids, remove_hf=remove_hf, cancel=cancel, detail=file_detail))
         if progress is not None:
-            progress(index, Path(path), results[-1].status)
+            progress(index, target, results[-1].status)
     return results
 
 
@@ -808,6 +812,7 @@ def _scan_docx(
     remove_hf: bool = False,
     *,
     cancel: Event | None = None,
+    detail=None,
 ) -> FileScan:
     document = Document(str(path))
     roles: dict[str, str] = {}
@@ -860,7 +865,7 @@ def _scan_docx(
     scan.comment_count = count_docx_comments(document)
     scan.blocked_reason = docx_media_block_reason(path)
     if not scan.blocked_reason:
-        _scan_docx_media(path, engine, ids, scan, cancel=cancel)
+        _scan_docx_media(path, engine, ids, scan, cancel=cancel, detail=detail)
         if _cancelled(cancel):
             return _mark_cancelled(scan)
     return _finish(scan)
@@ -895,6 +900,7 @@ def _scan_docx_media(
     scan: FileScan,
     *,
     cancel: Event | None = None,
+    detail=None,
 ) -> None:
     try:
         with zipfile.ZipFile(path, "r") as archive:
@@ -906,10 +912,13 @@ def _scan_docx_media(
         return
     # docx_media_block_reason already refused files with pictures that do not
     # decode, or no Tesseract. Anything failing here still blocks the write.
+    total_media = len(payloads)
     for media_index, (name, payload) in enumerate(payloads.items(), start=1):
         if _cancelled(cancel):
             _mark_cancelled(scan)
             return
+        if detail is not None:
+            detail(f"识别第 {media_index} / {total_media} 张图片")
         try:
             with Image.open(io.BytesIO(payload)) as opened:
                 opened.load()
@@ -947,6 +956,7 @@ def _scan_pdf(
     remove_hf: bool = False,
     *,
     cancel: Event | None = None,
+    detail=None,
 ) -> FileScan:
     document = pymupdf.open(path)
     try:
@@ -962,9 +972,12 @@ def _scan_pdf(
             scan.hf_route = plan.route
         prepare_pdf(document)
         pages: list[list[str]] = []
+        total_pages = len(document)
         for page_index, page in enumerate(document):
             if _cancelled(cancel):
                 return _mark_cancelled(scan)
+            if detail is not None:
+                detail(f"第 {page_index + 1} / {total_pages} 页")
             textpage = page_textpage(page)
             text = page.get_text("text", textpage=textpage)
             lines = text.splitlines()
@@ -1001,7 +1014,7 @@ def _scan_pdf(
         scan.blocked_reason = pdf_image_block_reason(document)
         if not scan.blocked_reason:
             try:
-                _scan_pdf_images(document, engine, ids, scan, cancel=cancel)
+                _scan_pdf_images(document, engine, ids, scan, cancel=cancel, detail=detail)
             except Exception as exc:
                 scan.blocked_reason = _blocked_message(exc)
                 scan.hits = [hit for hit in scan.hits if not hit.unit.startswith(("pdfimg:", "pdfinline:", "pdfpage:"))]
@@ -1009,7 +1022,7 @@ def _scan_pdf(
                 if _cancelled(cancel):
                     return _mark_cancelled(scan)
                 try:
-                    _scan_pdf_visual_pages(document, engine, ids, scan, cancel=cancel)
+                    _scan_pdf_visual_pages(document, engine, ids, scan, cancel=cancel, detail=detail)
                 except Exception:
                     scan.blocked_reason = "页面图片检查未完成，请重试或人工检查。"
                 if _cancelled(cancel):
@@ -1037,10 +1050,12 @@ def _scan_pdf_images(
     scan: FileScan,
     *,
     cancel: Event | None = None,
+    detail=None,
 ) -> None:
     seen: set[int] = set()
     skipped_xrefs: dict[int, int] = {}
     image_index = 0
+    total_pages = len(document)
     for page in document:
         if _cancelled(cancel):
             _mark_cancelled(scan)
@@ -1060,6 +1075,8 @@ def _scan_pdf_images(
                 continue
             seen.add(xref)
             image_index += 1
+            if detail is not None:
+                detail(f"第 {page.number + 1} / {total_pages} 页")
             try:
                 image = pdf_xref_image(document, xref, item[1] if len(item) > 1 else 0)
             except Exception as exc:
@@ -1098,6 +1115,8 @@ def _scan_pdf_images(
                 _mark_cancelled(scan)
                 return
             image_index += 1
+            if detail is not None:
+                detail(f"第 {page.number + 1} / {total_pages} 页")
             try:
                 entities = _ocr_entities(image, engine, page.number + 1, image_index)
             except PdfImageOcrFailed:
@@ -1129,6 +1148,7 @@ def _scan_pdf_visual_pages(
     scan: FileScan,
     *,
     cancel: Event | None = None,
+    detail=None,
 ) -> None:
     """Find QR codes, ID photos, and page-OCR ID numbers on upright page pixmaps."""
     from PIL import Image as _Image
@@ -1142,6 +1162,7 @@ def _scan_pdf_visual_pages(
     detectors = getattr(engine, "detectors", set()) or set()
     want_visual = QR_NAME in detectors or PHOTO_NAME in detectors
     want_id = engine.category_enabled(ID18_NAME)
+    total_pages = len(document)
     for page in document:
         if _cancelled(cancel):
             _mark_cancelled(scan)
@@ -1157,6 +1178,8 @@ def _scan_pdf_visual_pages(
         needs_id_ocr = want_id and bool(images or page.get_image_info())
         if not want_visual and not needs_id_ocr:
             continue
+        if detail is not None:
+            detail(f"第 {page_index + 1} / {total_pages} 页")
         pix = render_page_pixmap(page, DETECT_DPI)
         image = _Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
         entities = visual_entities(image, engine, page=page_index + 1) if want_visual else []
@@ -1493,6 +1516,24 @@ def disable_cell(scan: FileScan, sheet: int, column: int, row: int) -> bool:
             found = True
             hit.enabled = False
     return found
+
+
+def toggle_cell(scan: FileScan, sheet: int, column: int, row: int) -> bool:
+    """Toggle all hits in one sheet cell: disable if any is enabled, else re-enable."""
+    matches = [
+        hit
+        for hit in scan.hits
+        if isinstance(hit.place, CellPlace)
+        and hit.place.sheet == sheet
+        and hit.place.column == column
+        and hit.place.row == row
+    ]
+    if not matches:
+        return False
+    target_enabled = not any(hit.enabled for hit in matches)
+    for hit in matches:
+        hit.enabled = target_enabled
+    return True
 
 
 @dataclass(frozen=True)

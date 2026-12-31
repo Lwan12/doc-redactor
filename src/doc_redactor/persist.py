@@ -499,9 +499,9 @@ def check_output_dir(raw: str) -> OutputCheck:
     if not path.exists() or not path.is_dir():
         return OutputCheck(path=text, error=MSG_OUTPUT_MISSING)
     try:
-        probe = path / ".doc_redactor_write_probe"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
+        with tempfile.NamedTemporaryFile(prefix=".doc_redactor_probe_", dir=path, delete=True) as probe:
+            probe.write(b"ok")
+            probe.flush()
     except OSError:
         return OutputCheck(path=text, error=MSG_OUTPUT_UNWRITABLE)
     return OutputCheck(path=text, error=None)
@@ -513,14 +513,20 @@ def reveal_directory(
     platform: str | None = None,
     startfile=None,
 ) -> RevealResult:
-    directory.mkdir(parents=True, exist_ok=True)
     plat = sys.platform if platform is None else platform
     shown = str(directory)
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return RevealResult(opened=False, copied=True, path=shown, message=MSG_COPIED)
     if plat.startswith("win"):
         opener = startfile if startfile is not None else getattr(os, "startfile", None)
         if opener is None:
             return RevealResult(opened=False, copied=True, path=shown, message=MSG_COPIED)
-        opener(shown)
+        try:
+            opener(shown)
+        except OSError:
+            return RevealResult(opened=False, copied=True, path=shown, message=MSG_COPIED)
         return RevealResult(opened=True, copied=False, path=shown, message=MSG_OPENED)
     return RevealResult(opened=False, copied=True, path=shown, message=MSG_COPIED)
 

@@ -12,14 +12,17 @@ import pytest
 from doc_redactor.persist import (
     ALLOWED_RULE,
     ALLOWED_TOP,
+    MSG_COPIED,
     MSG_EXPORT_BODY,
     MSG_FIRST,
     MSG_IMPORT_FOOT,
     MSG_OPENED,
     MSG_OUTPUT_MISSING,
+    MSG_OUTPUT_UNWRITABLE,
     MSG_RESET_DONE,
     MSG_RESET_SAME,
     MSG_SAVE_FAIL,
+    RevealResult,
     SETTINGS_NAME,
     backup_filename,
     changed_from_defaults,
@@ -285,6 +288,49 @@ def test_missing_output_folder_reports_and_keeps_path(tmp_path: Path):
     assert ok.path == str(present)
 
 
+def test_check_output_dir_uses_unique_probe_without_collision(tmp_path: Path, monkeypatch):
+    import threading
+    import doc_redactor.persist as persist_mod
+
+    present = tmp_path / "out"
+    present.mkdir()
+    sentinel = present / ".doc_redactor_write_probe"
+    sentinel.write_text("keep-me", encoding="utf-8")
+
+    check = check_output_dir(str(present))
+    assert check.error is None
+    assert sentinel.read_text(encoding="utf-8") == "keep-me"
+    assert list(present.glob(".doc_redactor_probe_*")) == []
+
+    # Concurrent probes never collide on a shared probe filename.
+    errors: list[str | None] = []
+    lock = threading.Lock()
+
+    def worker() -> None:
+        for _ in range(20):
+            res = check_output_dir(str(present))
+            with lock:
+                errors.append(res.error)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert all(err is None for err in errors)
+    assert sentinel.read_text(encoding="utf-8") == "keep-me"
+    assert list(present.glob(".doc_redactor_probe_*")) == []
+
+    # OSError during probing reports MSG_OUTPUT_UNWRITABLE.
+    def boom(*args, **kwargs):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(persist_mod.tempfile, "NamedTemporaryFile", boom)
+    blocked = check_output_dir(str(present))
+    assert blocked.error == MSG_OUTPUT_UNWRITABLE
+    assert blocked.path == str(present)
+
+
 def test_reveal_windows_opens_others_copy(tmp_path: Path):
     folder = tmp_path / "doc-redactor"
     called = []
@@ -296,6 +342,28 @@ def test_reveal_windows_opens_others_copy(tmp_path: Path):
     assert linux.opened is False
     assert linux.copied is True
     assert linux.path == str(folder)
+
+
+def test_reveal_directory_degrades_gracefully_on_oserror(tmp_path: Path, monkeypatch):
+    folder = tmp_path / "no-access" / "doc-redactor"
+
+    def fail_mkdir(self, mode=0o777, parents=False, exist_ok=False):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "mkdir", fail_mkdir)
+    res_win = reveal_directory(folder, platform="win32", startfile=lambda _p: None)
+    assert res_win == RevealResult(opened=False, copied=True, path=str(folder), message=MSG_COPIED)
+    res_linux = reveal_directory(folder, platform="linux")
+    assert res_linux == RevealResult(opened=False, copied=True, path=str(folder), message=MSG_COPIED)
+
+    monkeypatch.undo()
+    existing = tmp_path / "exists"
+
+    def fail_open(_path):
+        raise OSError("shell failed")
+
+    res_open = reveal_directory(existing, platform="win32", startfile=fail_open)
+    assert res_open == RevealResult(opened=False, copied=True, path=str(existing), message=MSG_COPIED)
 
 
 def test_same_as_defaults_copy():
