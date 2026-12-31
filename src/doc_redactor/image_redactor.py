@@ -40,7 +40,11 @@ def redact_image_file(
 
 
 def analyze_image_entities(
-    image: Image.Image, engine: RedactionEngine, *, visual: bool = True
+    image: Image.Image,
+    engine: RedactionEngine,
+    *,
+    visual: bool = True,
+    _ocr_out: dict | None = None,
 ) -> list[dict]:
     """Return unique entities with OCR snippet and bounding boxes.
 
@@ -90,8 +94,14 @@ def analyze_image_entities(
         if (not any(item["category"] == "出生日期" for item in entities)
                 and min(prepared.size) >= 800 and len(re.findall("[一-鿿]", ocr_text)) < 10):
             entities.extend(_sideways_fields(prepared, engine))
+    if _ocr_out is not None:
+        upright = _is_upright_ocr(ocr_dict)
+        _ocr_out["upright"] = upright
+        _ocr_out["ocr_dict"] = ocr_dict
+    else:
+        upright = _is_upright_ocr(ocr_dict) if visual else False
     if visual:
-        orientations = (0,) if _is_upright_ocr(ocr_dict) else (0, 90, 180, 270)
+        orientations = (0,) if upright else (0, 90, 180, 270)
         entities.extend(visual_entities(prepared, engine, orientations=orientations))
     return entities
 
