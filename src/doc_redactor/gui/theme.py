@@ -253,6 +253,12 @@ def fit_label(parent, text: str, *, bg: str, fg: str, font, justify: str = "left
     ``tk.Message`` uses its width as the wrap width and grows in height to fit,
     so a hint is not cut off and is not broken on a fixed wraplength.
     """
+    try:
+        parent_w = int(parent.winfo_width())
+    except (tk.TclError, ValueError, TypeError):
+        parent_w = 0
+    initial_w = max(40, parent_w - 4) if parent_w > 40 else 40
+
     frame = tk.Frame(parent, bg=bg)
     widget = tk.Message(
         frame,
@@ -262,22 +268,75 @@ def fit_label(parent, text: str, *, bg: str, fg: str, font, justify: str = "left
         font=font,
         justify=justify,
         anchor="center" if justify == "center" else "nw",
-        width=40,
+        width=initial_w,
         padx=1,
         pady=0,
     )
     widget.pack(fill="x", anchor="center" if justify == "center" else "w")
 
-    def sync(_event=None) -> None:
-        width = frame.winfo_width()
-        if width <= 2:
-            return
-        target = max(40, width - 2)
-        if int(widget.cget("width")) != target:
-            widget.configure(width=target)
+    sync_job: list[str | None] = [None]
+    idle_job: list[str | None] = [None]
+    synced = [False]
 
-    frame.bind("<Configure>", sync)
-    frame.after_idle(sync)
+    def _cancel_sync_job() -> None:
+        job = sync_job[0]
+        if job is not None:
+            sync_job[0] = None
+            try:
+                frame.after_cancel(job)
+            except tk.TclError:
+                pass
+
+    def sync(_event=None) -> None:
+        try:
+            if not frame.winfo_exists() or not widget.winfo_exists():
+                return
+            width = frame.winfo_width()
+            if width <= 2:
+                return
+            synced[0] = True
+            target = max(40, width - 2)
+            cur = int(widget.cget("width"))
+            if abs(target - cur) > 2:
+                widget.configure(width=target)
+        except (tk.TclError, ValueError):
+            pass
+
+    def _run_idle() -> None:
+        idle_job[0] = None
+        sync()
+
+    def _run_debounced() -> None:
+        sync_job[0] = None
+        sync()
+
+    def schedule_sync(_event=None) -> None:
+        try:
+            if not frame.winfo_exists():
+                return
+            if not synced[0] and frame.winfo_width() > 2:
+                sync()
+                return
+            _cancel_sync_job()
+            sync_job[0] = frame.after(40, _run_debounced)
+        except tk.TclError:
+            pass
+
+    def on_destroy(event=None) -> None:
+        if event is not None and event.widget is not frame:
+            return
+        _cancel_sync_job()
+        job = idle_job[0]
+        if job is not None:
+            idle_job[0] = None
+            try:
+                frame.after_cancel(job)
+            except tk.TclError:
+                pass
+
+    frame.bind("<Configure>", schedule_sync)
+    frame.bind("<Destroy>", on_destroy, add="+")
+    idle_job[0] = frame.after_idle(_run_idle)
     return frame
 
 
