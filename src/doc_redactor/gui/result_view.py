@@ -1142,12 +1142,15 @@ class ResultView:
             locked = bool(self.app.written or getattr(self.app, "writing", False))
             draw_active = bool(self.app.draw_mode and not locked)
             draw_label = "完成补框" if draw_active else "手动补框"
+            btn_pad = (8, 4) if self.app.narrow else (10, 5)
+            hist_pad = (6, 4) if self.app.narrow else (8, 5)
             draw_btn = ttk.Button(
                 tools,
                 text=draw_label,
                 style="Primary.TButton" if draw_active else "TButton",
                 command=self.app.toggle_draw_mode,
-                padding=(12, 6),
+                width=0,
+                padding=btn_pad,
             )
             if locked:
                 draw_btn.state(["disabled"])
@@ -1166,7 +1169,8 @@ class ResultView:
                 tools,
                 text="删除此框",
                 command=self.app.delete_current_manual,
-                padding=(12, 6),
+                width=0,
+                padding=btn_pad,
             )
             if not can_del_manual:
                 del_btn.state(["disabled"])
@@ -1176,7 +1180,8 @@ class ResultView:
                 tools,
                 text="清空本页手框",
                 command=lambda s=scan: self._confirm_clear_manual(s),
-                padding=(12, 6),
+                width=0,
+                padding=btn_pad,
             )
             if locked or page_manual_count == 0:
                 clear_btn.state(["disabled"])
@@ -1187,7 +1192,8 @@ class ResultView:
                 tools,
                 text="撤销",
                 command=self.app.undo_manual,
-                padding=(8, 6),
+                width=0,
+                padding=hist_pad,
             )
             if not can_undo:
                 undo_btn.state(["disabled"])
@@ -1197,7 +1203,8 @@ class ResultView:
                 tools,
                 text="重做",
                 command=self.app.redo_manual,
-                padding=(8, 6),
+                width=0,
+                padding=hist_pad,
             )
             if not can_redo:
                 redo_btn.state(["disabled"])
