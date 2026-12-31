@@ -678,6 +678,9 @@ def test_perf04_more_menu_zero_table_jump_and_no_overlap(gui: App):
     assert rv._rules_tree.winfo_rooty() == base
     menu = rv._more_menu
     assert menu is not None and menu.winfo_width() > 20 and menu.winfo_height() > 8
+    # Must be an in-window Frame rather than an overrideredirect Toplevel,
+    # preventing leaked visible NSWindow ghosts on macOS Tk 9.1.
+    assert isinstance(menu, tk.Frame) and not isinstance(menu, tk.Toplevel)
     box = (
         menu.winfo_rootx(),
         menu.winfo_rooty(),
@@ -688,7 +691,17 @@ def test_perf04_more_menu_zero_table_jump_and_no_overlap(gui: App):
         assert not rects_overlap(box, rect)
     menu.unpost()
     _settle(app)
+    assert not menu.is_open
+    assert not menu.winfo_ismapped()
     assert rv._rules_tree.winfo_rooty() == base
+    # Reopen and unpost again to ensure repeated cycles remain clean.
+    rv.post_more_menu()
+    _settle(app)
+    assert menu.is_open and menu.winfo_ismapped()
+    assert rv._rules_tree.winfo_rooty() == base
+    menu.unpost()
+    _settle(app)
+    assert not menu.is_open and not menu.winfo_ismapped()
 
 
 # ---------------------------------------------------------------------------
