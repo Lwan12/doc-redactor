@@ -30,6 +30,7 @@ Order in a write: remove headers/footers first, then apply the rules.
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
 from dataclasses import dataclass, field, replace
@@ -970,15 +971,52 @@ def _match_points(before, after, tol: float = MATCH_TOL) -> int:
     A rewritten content stream can move a glyph by a few hundredths of a
     point, so partners are matched within ``tol``.
     """
-    pool: dict[str, list[list]] = {}
-    for ch, x, y in after:
-        pool.setdefault(ch, []).append([x, y, False])
+    if not before:
+        return 0
+    if not after or tol < 0:
+        return len(before)
+    if tol == 0:
+        counts: dict[tuple, int] = {}
+        for p in after:
+            counts[p] = counts.get(p, 0) + 1
+        missing = 0
+        for p in before:
+            c = counts.get(p, 0)
+            if c:
+                counts[p] = c - 1
+            else:
+                missing += 1
+        return missing
+    step = tol * (1.0 + 1e-9)
+    floor = math.floor
+    used = [False] * len(after)
+    buckets: dict[tuple, list[tuple[int, float, float]]] = {}
+    for i, (ch, x, y) in enumerate(after):
+        buckets.setdefault((ch, floor(y / step)), []).append((i, x, y))
+    heads: dict[tuple, int] = {}
     missing = 0
     for ch, x, y in before:
-        for item in pool.get(ch, ()):
-            if not item[2] and abs(item[0] - x) <= tol and abs(item[1] - y) <= tol:
-                item[2] = True
-                break
+        by = floor(y / step)
+        best_i = -1
+        for ky in (by - 1, by, by + 1):
+            key = (ch, ky)
+            lst = buckets.get(key)
+            if not lst:
+                continue
+            h = heads.get(key, 0)
+            n = len(lst)
+            while h < n and used[lst[h][0]]:
+                h += 1
+            heads[key] = h
+            for j in range(h, n):
+                idx, x2, y2 = lst[j]
+                if best_i != -1 and idx >= best_i:
+                    break
+                if not used[idx] and abs(x2 - x) <= tol and abs(y2 - y) <= tol:
+                    best_i = idx
+                    break
+        if best_i != -1:
+            used[best_i] = True
         else:
             missing += 1
     return missing
@@ -986,12 +1024,51 @@ def _match_points(before, after, tol: float = MATCH_TOL) -> int:
 
 def _subtract(points, remove, tol: float = MATCH_TOL):
     """``points`` minus one partner (same char, within ``tol``) per item of ``remove``."""
+    if not points or not remove or tol < 0:
+        return list(points)
     used = [False] * len(points)
+    if tol == 0:
+        exact: dict[tuple, list[int]] = {}
+        exact_heads: dict[tuple, int] = {}
+        for i, p in enumerate(points):
+            exact.setdefault(p, []).append(i)
+        for item in remove:
+            lst = exact.get(item)
+            if lst is not None:
+                h = exact_heads.get(item, 0)
+                if h < len(lst):
+                    used[lst[h]] = True
+                    exact_heads[item] = h + 1
+        return [p for p, u in zip(points, used) if not u]
+    # Inflating step slightly guarantees |y2 - y| <= tol => |floor(y2/step) - floor(y/step)| <= 1.
+    step = tol * (1.0 + 1e-9)
+    floor = math.floor
+    buckets: dict[tuple, list[tuple[int, float, float]]] = {}
+    for i, (c2, x2, y2) in enumerate(points):
+        buckets.setdefault((c2, floor(y2 / step)), []).append((i, x2, y2))
+    heads: dict[tuple, int] = {}
     for ch, x, y in remove:
-        for i, (c2, x2, y2) in enumerate(points):
-            if not used[i] and c2 == ch and abs(x2 - x) <= tol and abs(y2 - y) <= tol:
-                used[i] = True
-                break
+        by = floor(y / step)
+        best_i = -1
+        for ky in (by - 1, by, by + 1):
+            key = (ch, ky)
+            lst = buckets.get(key)
+            if not lst:
+                continue
+            h = heads.get(key, 0)
+            n = len(lst)
+            while h < n and used[lst[h][0]]:
+                h += 1
+            heads[key] = h
+            for j in range(h, n):
+                idx, x2, y2 = lst[j]
+                if best_i != -1 and idx >= best_i:
+                    break
+                if not used[idx] and abs(x2 - x) <= tol and abs(y2 - y) <= tol:
+                    best_i = idx
+                    break
+        if best_i != -1:
+            used[best_i] = True
     return [p for p, u in zip(points, used) if not u]
 
 
@@ -1007,7 +1084,22 @@ def check_text(before, after, removed) -> tuple[int, int]:
     removed = [p for p in removed if p[0].strip()]
     left = len(removed) - _match_points(removed, after)
     keep = _subtract(before, removed)
-    rest = _subtract(after, [r for r in removed if _match_points([r], after) == 0])
+    present = []
+    if removed and after:
+        step = MATCH_TOL * (1.0 + 1e-9)
+        floor = math.floor
+        after_idx: dict[tuple, list[tuple[float, float]]] = {}
+        for ch, x, y in after:
+            after_idx.setdefault((ch, floor(y / step)), []).append((x, y))
+        for r in removed:
+            ch, x, y = r
+            by = floor(y / step)
+            for ky in (by - 1, by, by + 1):
+                lst = after_idx.get((ch, ky))
+                if lst and any(abs(x2 - x) <= MATCH_TOL and abs(y2 - y) <= MATCH_TOL for x2, y2 in lst):
+                    present.append(r)
+                    break
+    rest = _subtract(after, present)
     lost = _match_points(keep, rest)
     return left, lost
 
@@ -1017,10 +1109,9 @@ def _centre(ch: str, bbox) -> tuple:
     return (ch, (x0 + x1) / 2, (y0 + y1) / 2)
 
 
-def _page_glyphs(page):
-    """(char, bbox) of every glyph on the page."""
+def _glyphs_from_rawdict(rawdict) -> list:
     out = []
-    for block in page.get_text("rawdict")["blocks"]:
+    for block in rawdict["blocks"]:
         for line in block.get("lines", ()):
             for span in line["spans"]:
                 for ch in span["chars"]:
@@ -1029,23 +1120,57 @@ def _page_glyphs(page):
     return out
 
 
+def _page_glyphs(page, rawdict=None):
+    """(char, bbox) of every glyph on the page."""
+    return _glyphs_from_rawdict(page.get_text("rawdict") if rawdict is None else rawdict)
+
+
 def _snap_chars(own, glyphs, tol: float = 2.0) -> tuple:
     """Candidate glyphs in the page's own coordinates (tags are read from a
     scratch copy, whose boxes can differ a little)."""
-    pool = [_centre(ch, box) for ch, box in glyphs]
+    if not own:
+        return ()
+    if not glyphs or tol < 0:
+        return tuple(own)
+    if tol == 0:
+        exact: dict[tuple, tuple] = {}
+        for ch, box in glyphs:
+            pt = _centre(ch, box)
+            exact.setdefault(pt, pt)
+        return tuple(exact.get(item, item) for item in own)
+    step = tol * (1.0 + 1e-9)
+    floor = math.floor
+    buckets: dict[tuple, list[tuple[int, float, float]]] = {}
+    for i, (ch, box) in enumerate(glyphs):
+        c2, x2, y2 = _centre(ch, box)
+        buckets.setdefault((c2, floor(y2 / step)), []).append((i, x2, y2))
     out = []
     for ch, x, y in own:
-        best = None
-        for c2, x2, y2 in pool:
-            if c2 == ch and abs(x2 - x) <= tol and abs(y2 - y) <= tol:
-                d = abs(x2 - x) + abs(y2 - y)
-                if best is None or d < best[0]:
-                    best = (d, (c2, x2, y2))
-        out.append(best[1] if best else (ch, x, y))
+        by = floor(y / step)
+        best_d = None
+        best_i = -1
+        best_pt = None
+        for ky in (by - 1, by, by + 1):
+            lst = buckets.get((ch, ky))
+            if not lst:
+                continue
+            for idx, x2, y2 in lst:
+                dx = abs(x2 - x)
+                if dx > tol:
+                    continue
+                dy = abs(y2 - y)
+                if dy > tol:
+                    continue
+                d = dx + dy
+                if best_d is None or d < best_d or (d == best_d and idx < best_i):
+                    best_d = d
+                    best_i = idx
+                    best_pt = (ch, x2, y2)
+        out.append(best_pt if best_pt is not None else (ch, x, y))
     return tuple(out)
 
 
-def tight_elements(plan: Plan, document) -> set:
+def tight_elements(plan: Plan, document, glyph_cache: dict[int, list] | None = None) -> set:
     """(page, bbox) of text candidates whose removal marks touch a glyph that
     is not part of any candidate. Redaction removes every glyph its box
     touches, so such an element is left on that page."""
@@ -1055,18 +1180,44 @@ def tight_elements(plan: Plan, document) -> set:
             if element.kind == KIND_TEXT:
                 by_page.setdefault(element.page, []).append(element)
     tight = set()
+    floor = math.floor
+    band_step = 8.0
     for index, elements in by_page.items():
-        glyphs = _page_glyphs(document[index])
+        marks = [m for e in elements for m in e.marks]
+        if not marks:
+            continue
+        y_min = min(m[1] for m in marks)
+        y_max = max(m[3] for m in marks)
+        if glyph_cache is not None and index in glyph_cache:
+            glyphs = glyph_cache[index]
+        else:
+            glyphs = _page_glyphs(document[index])
+            if glyph_cache is not None:
+                glyph_cache[index] = glyphs
         own = [p for e in elements for p in e.chars]
-        foreign = []
         centres = [_centre(ch, box) for ch, box in glyphs]
         free = _subtract(centres, own, tol=MATCH_TOL)
         free_set = {(c, round(x, 3), round(y, 3)) for c, x, y in free}
-        for (ch, box), (c, x, y) in zip(glyphs, centres):
+        ybuckets: dict[int, list[Box]] = {}
+        for (_ch, box), (c, x, y) in zip(glyphs, centres):
+            if box[3] <= y_min or box[1] >= y_max:
+                continue
             if (c, round(x, 3), round(y, 3)) in free_set:
-                foreign.append(box)
+                for b in range(floor(box[1] / band_step), floor(box[3] / band_step) + 1):
+                    ybuckets.setdefault(b, []).append(box)
+        if not ybuckets:
+            continue
         for element in elements:
-            if any(_overlaps(mark, box) for mark in element.marks for box in foreign):
+            hit = False
+            for mark in element.marks:
+                for b in range(floor(mark[1] / band_step), floor(mark[3] / band_step) + 1):
+                    boxes = ybuckets.get(b)
+                    if boxes and any(_overlaps(mark, box) for box in boxes):
+                        hit = True
+                        break
+                if hit:
+                    break
+            if hit:
                 tight.add((index, element.bbox))
     return tight
 
@@ -1251,9 +1402,11 @@ def _text_from_trace(page) -> list[Element]:
     return items
 
 
-def _text_from_dict(page) -> list[Element]:
+def _text_from_dict(page, rawdict=None) -> list[Element]:
     items = []
-    for block in page.get_text("rawdict")["blocks"]:
+    if rawdict is None:
+        rawdict = page.get_text("rawdict")
+    for block in rawdict["blocks"]:
         for line in block.get("lines", ()):
             chars, marks = [], []
             for span in line["spans"]:
@@ -1295,36 +1448,51 @@ def _lines(page) -> list[Element]:
     return items
 
 
-def layout_of(page) -> PageLayout:
-    items = _text_from_dict(page) + _images(page) + _lines(page)
+def layout_of(page, rawdict=None) -> PageLayout:
+    items = _text_from_dict(page, rawdict=rawdict) + _images(page) + _lines(page)
     return PageLayout(index=page.number, width=page.rect.width, height=page.rect.height, items=tuple(items))
 
 
-def tagged_layout_of(document, page) -> PageLayout | None:
-    """Elements inside Pagination artifacts on this page, or None if none."""
+def _tagged_stream(document, page) -> bytes | None:
     data = b"\n".join(document.xref_stream(x) or b"" for x in page.get_contents())
     if b"Pagination" not in data and b"/Artifact" not in data:
         return None
     stream, sections = pagination_only(data, _page_properties(document, page))
-    if not sections:
+    return stream if sections else None
+
+
+def _tagged_layout_from_stream(scratch, document, page, stream: bytes) -> PageLayout:
+    pos = scratch.page_count
+    scratch.insert_pdf(document, from_page=page.number, to_page=page.number)
+    copy = scratch[pos]
+    xrefs = copy.get_contents()
+    scratch.update_stream(xrefs[0], stream)
+    for xref in xrefs[1:]:
+        scratch.update_stream(xref, b"")
+    items = _text_from_trace(copy) + _images(copy) + _lines(copy)
+    return PageLayout(index=page.number, width=copy.rect.width, height=copy.rect.height, items=tuple(items))
+
+
+def tagged_layout_of(document, page, *, scratch=None) -> PageLayout | None:
+    """Elements inside Pagination artifacts on this page, or None if none."""
+    stream = _tagged_stream(document, page)
+    if stream is None:
         return None
-    scratch = pymupdf.open()
+    owns_scratch = scratch is None
+    if owns_scratch:
+        scratch = pymupdf.open()
     try:
-        scratch.insert_pdf(document, from_page=page.number, to_page=page.number)
-        copy = scratch[0]
-        xrefs = copy.get_contents()
-        scratch.update_stream(xrefs[0], stream)
-        for xref in xrefs[1:]:
-            scratch.update_stream(xref, b"")
-        items = _text_from_trace(copy) + _images(copy) + _lines(copy)
-        return PageLayout(index=page.number, width=copy.rect.width, height=copy.rect.height, items=tuple(items))
+        return _tagged_layout_from_stream(scratch, document, page, stream)
     finally:
-        scratch.close()
+        if owns_scratch:
+            scratch.close()
 
 
 def identify_pdf(document) -> Plan:
     """Step one. Reads only; ``document`` is an open ``pymupdf.Document``."""
     tagged, layouts, sizes, rotated = [], [], [], 0
+    rawdicts: dict[int, dict] = {}
+    pending_tagged: list[tuple] = []
     for page in document:
         sizes.append((round(page.rect.width, 2), round(page.rect.height, 2)))
         if page.rotation:
@@ -1332,15 +1500,24 @@ def identify_pdf(document) -> Plan:
             # the whole file (RotatedPages) instead of skipping them.
             rotated += 1
             continue
-        tag = tagged_layout_of(document, page)
-        if tag is not None:
-            tagged.append(tag)
-        layouts.append(layout_of(page))
+        stream = _tagged_stream(document, page)
+        if stream is not None:
+            pending_tagged.append((page, stream))
+        raw = page.get_text("rawdict")
+        rawdicts[page.number] = raw
+        layouts.append(layout_of(page, rawdict=raw))
+    if pending_tagged:
+        scratch = pymupdf.open()
+        try:
+            for page, stream in pending_tagged:
+                tagged.append(_tagged_layout_from_stream(scratch, document, page, stream))
+        finally:
+            scratch.close()
     plan = build_pdf_plan(tagged, layouts, document.page_count, sizes, rotated)
-    return _settle_text(plan, document)
+    return _settle_text(plan, document, rawdicts=rawdicts)
 
 
-def _settle_text(plan: Plan, document) -> Plan:
+def _settle_text(plan: Plan, document, *, rawdicts: dict[int, dict] | None = None) -> Plan:
     """Give text candidates the page's own glyph positions and leave out any
     whose removal would also cut a body glyph (S1)."""
     if not plan.candidates:
@@ -1352,12 +1529,13 @@ def _settle_text(plan: Plan, document) -> Plan:
         for element in candidate.elements:
             if element.kind == KIND_TEXT:
                 if element.page not in glyphs:
-                    glyphs[element.page] = _page_glyphs(document[element.page])
+                    raw = rawdicts.get(element.page) if rawdicts is not None else None
+                    glyphs[element.page] = _page_glyphs(document[element.page], rawdict=raw)
                 element = replace(element, chars=_snap_chars(element.chars, glyphs[element.page]))
             items.append(element)
         candidates.append(replace(candidate, elements=tuple(items)))
     snapped = replace(plan, candidates=tuple(candidates))
-    tight = tight_elements(snapped, document)
+    tight = tight_elements(snapped, document, glyph_cache=glyphs)
     if not tight:
         return snapped
     out = []
@@ -1378,9 +1556,9 @@ def _settle_text(plan: Plan, document) -> Plan:
 # ---------------------------------------------------------------- PDF writing
 
 
-def _page_chars(page):
+def _chars_from_rawdict(rawdict) -> list:
     out = []
-    for block in page.get_text("rawdict")["blocks"]:
+    for block in rawdict["blocks"]:
         for line in block.get("lines", ()):
             for span in line["spans"]:
                 for ch in span["chars"]:
@@ -1389,7 +1567,17 @@ def _page_chars(page):
     return out
 
 
-def _check_plan_matches(document, plan: Plan) -> None:
+def _page_chars(page, rawdict=None):
+    return _chars_from_rawdict(page.get_text("rawdict") if rawdict is None else rawdict)
+
+
+def _check_plan_matches(
+    document,
+    plan: Plan,
+    *,
+    rawdict_cache: dict[int, dict] | None = None,
+    glyph_cache: dict[int, list] | None = None,
+) -> None:
     if plan.page_count != document.page_count:
         raise PlanMismatch()
     sizes = tuple((round(p.rect.width, 2), round(p.rect.height, 2)) for p in document)
@@ -1400,13 +1588,24 @@ def _check_plan_matches(document, plan: Plan) -> None:
         for element in candidate.elements:
             if element.kind == KIND_TEXT:
                 by_page.setdefault(element.page, []).append(element)
+    if glyph_cache is None and rawdict_cache is not None:
+        glyph_cache = {}
     for index, elements in by_page.items():
-        chars = _page_chars(document[index])
+        if rawdict_cache is not None:
+            raw = rawdict_cache.get(index)
+            if raw is None:
+                raw = document[index].get_text("rawdict")
+                rawdict_cache[index] = raw
+        else:
+            raw = document[index].get_text("rawdict")
+        chars = _chars_from_rawdict(raw)
+        if glyph_cache is not None and index not in glyph_cache:
+            glyph_cache[index] = _glyphs_from_rawdict(raw)
         for element in elements:
             found = "".join(ch for ch, x, y in chars if _contains(element.bbox, x, y))
             if _SPACES.sub("", element.text) not in _SPACES.sub("", found):
                 raise PlanMismatch()
-    if tight_elements(plan, document):
+    if tight_elements(plan, document, glyph_cache=glyph_cache):
         # The page changed since the plan was made: a removal would cut body text.
         raise PlanMismatch()
 
@@ -1424,12 +1623,14 @@ def apply_pdf(document, plan: Plan) -> ApplyResult:
         raise RotatedPages(plan.skipped_rotated)
     if not plan.candidates:
         return ApplyResult(removed={KIND_TEXT: 0, KIND_IMAGE: 0, KIND_LINE: 0})
-    _check_plan_matches(document, plan)
+    rawdict_cache: dict[int, dict] = {}
+    glyph_cache: dict[int, list] = {}
+    _check_plan_matches(document, plan, rawdict_cache=rawdict_cache, glyph_cache=glyph_cache)
     by_page: dict[int, list[Element]] = {}
     for candidate in plan.candidates:
         for element in candidate.elements:
             by_page.setdefault(element.page, []).append(element)
-    before = {i: _snapshot(document[i]) for i in by_page}
+    before = {i: _snapshot(document[i], rawdict=rawdict_cache.get(i)) for i in by_page}
     removed = Counter()
     for index, elements in sorted(by_page.items()):
         page = document[index]
@@ -1468,9 +1669,9 @@ def apply_pdf(document, plan: Plan) -> ApplyResult:
     return ApplyResult(pages=len(by_page), removed=dict(removed), left=0, body_lost=0)
 
 
-def _snapshot(page):
+def _snapshot(page, rawdict=None):
     return {
-        KIND_TEXT: _page_chars(page),
+        KIND_TEXT: _page_chars(page, rawdict=rawdict),
         KIND_IMAGE: [e.bbox for e in _images(page)],
         KIND_LINE: [e.bbox for e in _lines(page)],
     }
@@ -1479,7 +1680,7 @@ def _snapshot(page):
 def _verify(document, plan: Plan, by_page, before) -> tuple[int, int]:
     """Re-open the saved bytes and compare with the snapshot before removal."""
     # No garbage collection here: it would renumber objects of the live document.
-    reopened = pymupdf.open("pdf", document.tobytes())
+    reopened = pymupdf.open("pdf", document.tobytes(deflate=False))
     try:
         left = lost = 0
         for index, elements in by_page.items():
