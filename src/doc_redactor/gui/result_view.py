@@ -93,6 +93,7 @@ MSG_DRAW_MODE_HINT = "正在手动补框：在页面上拖出方框即可遮盖�
 PDF_PAGE_CACHE_MAX = 12
 SCALED_PHOTO_CACHE_MAX = 8
 CANVAS_RESIZE_DEBOUNCE_MS = 80
+WRAP_LABEL_DEBOUNCE_MS = 40
 HOVER_INTENT_MS = 240
 HOVER_HIDE_MS = 120
 PDF_PROGRESSIVE_THRESHOLD = 30
@@ -272,6 +273,7 @@ class ResultView:
         self._tip_hide_job: str | None = None
         self._tip_place_job: str | None = None
         self._loc_tip_label: tk.Label | None = None
+        self._banners_expanded = False
         self._clear_widget_refs()
 
     def _clear_widget_refs(self) -> None:
@@ -412,6 +414,7 @@ class ResultView:
         self._hide_loc_tip(destroy=True)
         self._saved_scroll.clear()
         self._last_view_key = None
+        self._banners_expanded = False
         self.frame.pack_forget()
 
     def refresh(self) -> None:
@@ -475,88 +478,148 @@ class ResultView:
             ).pack(side="right", padx=12)
 
         failures = app.write_failure_rows()
-        if failures:
-            err = tk.Frame(self.frame, bg="#fcecec")
-            err.pack(fill="x")
-            # Laid out by wrap_lines, so a comma never starts a line.
-            _wrap_label(
-                err,
-                partial_banner(failures) if app.written else unwritten_failure_banner(failures),
-                bg="#fcecec",
-                fg="#cb2f39",
-                font=fonts["small"],
-            ).pack(fill="x", padx=12, pady=6)
-        if partial_scans and not app.written:
-            warning = tk.Frame(self.frame, bg=WARN_BG)
-            warning.pack(fill="x")
-            _wrap_label(
-                warning,
-                f"⚠ {len(partial_scans)} 个文件有图片未检查。{MSG_PARTIAL_IMAGES}。未检查的图片会保留原样，具体位置见文件预览。",
-                bg=WARN_BG,
-                fg=WARN,
-                font=fonts["small"],
-            ).pack(fill="x", padx=12, pady=6)
-        if app.written:
-            bg, fg = (WARN_BG, WARN) if partial_scans else ("#e8f5ed", "#008035")
-            ok = tk.Frame(self.frame, bg=bg)
-            ok.pack(fill="x")
-            tk.Label(
-                ok,
-                text=(
-                    _partial_batch_notice(scans, app)
-                    if partial_scans
-                    else "✓ " + MSG_WRITTEN_TOP.format(n=app.written_file_count())
-                    + ("已删除 " + str(app.hf_written_count()) + " 个文件的页眉页脚。" if app.hf_written_count() else "")
-                ),
-                bg=bg,
-                fg=fg,
-                font=fonts["small"],
-                wraplength=920,
-                justify="left",
-                anchor="w",
-            ).pack(fill="x", padx=12, pady=6)
-        if app.note_cleared:
-            cleared = tk.Frame(self.frame, bg=BG_INSET)
-            cleared.pack(fill="x")
-            tk.Label(
-                cleared,
-                text="ⓘ " + MSG_CLEARED_TOP,
-                bg=BG_INSET,
-                fg=INK,
-                font=fonts["small"],
-                wraplength=920,
-                justify="left",
-                anchor="w",
-            ).pack(fill="x", padx=12, pady=6)
-
+        fails = [s for s in scans if s.status == "fail"]
         many = next((s for s in scans if s.too_many), None)
+        banners: list[tuple[str, object]] = []
+        # Highest severity first: errors -> warnings -> info/written.
+        if failures:
+            failure_text = partial_banner(failures) if app.written else unwritten_failure_banner(failures)
+
+            def _render_failures(host, _compact: bool = False, _text=failure_text) -> None:
+                # Laid out by wrap_lines, so a comma never starts a line.
+                _wrap_label(
+                    host,
+                    _text,
+                    bg="#fcecec",
+                    fg="#cb2f39",
+                    font=fonts["small"],
+                ).pack(fill="x", padx=12, pady=6)
+
+            banners.append(("#fcecec", _render_failures))
+
+        if fails and app.selected == "all" and not all_fail and not nohit_all:
+            names = "、".join(s.path.name for s in fails)
+            first_fail_idx = scans.index(fails[0])
+
+            def _render_fails(host, _compact: bool = False, _count=len(fails), _names=names, _idx=first_fail_idx) -> None:
+                tk.Label(
+                    host,
+                    text=f"✕ 有 {_count} 个文件没能处理（{_names}）。其他文件正常。",
+                    bg="#fcecec",
+                    fg="#cb2f39",
+                    font=fonts["small"],
+                ).pack(side="left", padx=12, pady=6)
+                ttk.Button(host, text="查看", command=lambda i=_idx: self._select(i)).pack(side="left")
+
+            banners.append(("#fcecec", _render_fails))
+
+        if partial_scans and not app.written:
+            partial_text = (
+                f"⚠ {len(partial_scans)} 个文件有图片未检查。{MSG_PARTIAL_IMAGES}。"
+                "未检查的图片会保留原样，具体位置见文件预览。"
+            )
+
+            def _render_partial(host, _compact: bool = False, _text=partial_text) -> None:
+                _wrap_label(
+                    host,
+                    _text,
+                    bg=WARN_BG,
+                    fg=WARN,
+                    font=fonts["small"],
+                ).pack(fill="x", padx=12, pady=6)
+
+            banners.append((WARN_BG, _render_partial))
+
         if many is not None and not all_fail:
-            warn = tk.Frame(self.frame, bg="#fdf1e5")
-            warn.pack(fill="x")
-            n = len(many.hits)
-            fit_label(
-                warn,
-                f"⚠ {many.path.name} 命中了 {n} 处，比平时多很多，可能把不该遮的也遮了。请看高亮；不影响写出，可直接点「写出」。",
-                bg="#fdf1e5",
-                fg="#c04700",
-                font=fonts["small"],
-            ).pack(fill="x", padx=12, pady=6)
+            many_text = (
+                f"⚠ {many.path.name} 命中了 {len(many.hits)} 处，比平时多很多，"
+                "可能把不该遮的也遮了。请看高亮；不影响写出，可直接点「写出」。"
+            )
+
+            def _render_many(host, _compact: bool = False, _text=many_text) -> None:
+                fit_label(
+                    host,
+                    _text,
+                    bg="#fdf1e5",
+                    fg="#c04700",
+                    font=fonts["small"],
+                ).pack(fill="x", padx=12, pady=6)
+
+            banners.append(("#fdf1e5", _render_many))
+
+        if app.written:
+            w_bg, w_fg = (WARN_BG, WARN) if partial_scans else ("#e8f5ed", "#008035")
+            written_text = (
+                _partial_batch_notice(scans, app)
+                if partial_scans
+                else "✓ " + MSG_WRITTEN_TOP.format(n=app.written_file_count())
+                + ("已删除 " + str(app.hf_written_count()) + " 个文件的页眉页脚。" if app.hf_written_count() else "")
+            )
+
+            def _render_written(host, compact: bool = False, _bg=w_bg, _fg=w_fg, _text=written_text) -> None:
+                if compact:
+                    _wrap_label(host, _text, bg=_bg, fg=_fg, font=fonts["small"]).pack(fill="x", padx=12, pady=6)
+                else:
+                    tk.Label(
+                        host,
+                        text=_text,
+                        bg=_bg,
+                        fg=_fg,
+                        font=fonts["small"],
+                        wraplength=920,
+                        justify="left",
+                        anchor="w",
+                    ).pack(fill="x", padx=12, pady=6)
+
+            banners.append((w_bg, _render_written))
+
+        if app.note_cleared:
+            def _render_cleared(host, compact: bool = False) -> None:
+                text_c = "ⓘ " + MSG_CLEARED_TOP
+                if compact:
+                    _wrap_label(host, text_c, bg=BG_INSET, fg=INK, font=fonts["small"]).pack(fill="x", padx=12, pady=6)
+                else:
+                    tk.Label(
+                        host,
+                        text=text_c,
+                        bg=BG_INSET,
+                        fg=INK,
+                        font=fonts["small"],
+                        wraplength=920,
+                        justify="left",
+                        anchor="w",
+                    ).pack(fill="x", padx=12, pady=6)
+
+            banners.append((BG_INSET, _render_cleared))
+
+        if len(banners) == 1:
+            bg, builder = banners[0]
+            bar = tk.Frame(self.frame, bg=bg)
+            bar.pack(fill="x")
+            builder(bar, False)
+        elif len(banners) >= 2:
+            bg, builder = banners[0]
+            primary = tk.Frame(self.frame, bg=bg)
+            primary.pack(fill="x")
+            extra_n = len(banners) - 1
+            toggle_text = "收起提示 ▴" if self._banners_expanded else f"另 {extra_n} 条提示 ▾"
+            ttk.Button(
+                primary,
+                text=toggle_text,
+                command=self._toggle_banners,
+                width=0,
+                padding=(8, 2),
+            ).pack(side="right", padx=(4, 12), pady=4)
+            content = tk.Frame(primary, bg=bg)
+            content.pack(side="left", fill="x", expand=True)
+            builder(content, True)
+            if self._banners_expanded:
+                for extra_bg, extra_builder in banners[1:]:
+                    bar = tk.Frame(self.frame, bg=extra_bg)
+                    bar.pack(fill="x")
+                    extra_builder(bar, False)
 
         self._summary(scans, fonts, all_fail)
-
-        fails = [s for s in scans if s.status == "fail"]
-        if fails and app.selected == "all" and not all_fail and not nohit_all:
-            err = tk.Frame(self.frame, bg="#fcecec")
-            err.pack(fill="x")
-            names = "、".join(s.path.name for s in fails)
-            tk.Label(
-                err,
-                text=f"✕ 有 {len(fails)} 个文件没能处理（{names}）。其他文件正常。",
-                bg="#fcecec",
-                fg="#cb2f39",
-                font=fonts["small"],
-            ).pack(side="left", padx=12, pady=6)
-            ttk.Button(err, text="查看", command=lambda: self._select(scans.index(fails[0]))).pack(side="left")
 
         body = tk.Frame(self.frame, bg=BG_PAGE)
         body.columnconfigure(0, minsize=160 if app.narrow else 300)
@@ -583,6 +646,10 @@ class ResultView:
         # preview panes want more than the 640px window.
         self._foot(scans, fonts, all_fail, nohit_all)
         body.pack(fill="both", expand=True, padx=12, pady=(4, 4))
+
+    def _toggle_banners(self) -> None:
+        self._banners_expanded = not self._banners_expanded
+        self.refresh()
 
     def _set_hide(self, value: bool) -> None:
         self.app.hide_text = value
@@ -1256,26 +1323,51 @@ class ResultView:
                 "⚠",
                 MSG_BLOCKED_TITLE,
                 f"{blocked}。{blocked_advice(blocked)}。",
-                [],
+                [
+                    ("去看规则", self.app.leave_to_rules, False),
+                    ("从列表移除", lambda s=scan: self.app.remove_scan(s), False),
+                ],
                 fonts,
             )
             return
         if not scan.hits and (
             not _has_skipped_images(scan) or int(getattr(scan, "unlocated_count", 0) or 0) > 0
         ):
-            body.pack(fill="both", expand=True)
             unlocated = int(getattr(scan, "unlocated_count", 0) or 0)
-            if unlocated > 0:
+            in_canvas_for_unlocated = (
+                unlocated > 0
+                and not self.app.written
+                and _can_show_canvas(scan)
+                and getattr(self.app, "pdf_view", "auto") == "canvas"
+            )
+            if unlocated > 0 and not in_canvas_for_unlocated:
+                body.pack(fill="both", expand=True)
+                unloc_btns = []
+                if _can_show_canvas(scan) and not self.app.written:
+                    unloc_btns.append(("打开页面图版手动补框", lambda: self.app.set_pdf_view("canvas"), True))
+                unloc_btns.extend([
+                    ("去看规则", self.app.leave_to_rules, False),
+                    ("从列表移除", lambda s=scan: self.app.remove_scan(s), False),
+                ])
                 _empty_state(
                     body,
                     "⚠",
                     f"{unlocated} 处无法定位，未写出",
                     "文字里找到了，但定不到页面上的位置。这个文件不写出，避免原文留下。",
-                    [],
+                    unloc_btns,
                     fonts,
                 )
                 return
-            if _hf_only_write(scan, self.app):
+            if in_canvas_for_unlocated:
+                _wrap_label(
+                    body,
+                    f"⚠ {unlocated} 处无法定位，未写出。可在页面图版上手动补框，或点上方「切回文字预览」返回提示。",
+                    bg=WARN_BG,
+                    fg=WARN,
+                    font=fonts["small"],
+                ).pack(fill="x", padx=8, pady=(4, 0))
+            elif _hf_only_write(scan, self.app):
+                body.pack(fill="both", expand=True)
                 _empty_state(
                     body,
                     "✓" if self.app.written else "—",
@@ -1286,7 +1378,8 @@ class ResultView:
                     fonts,
                 )
                 return
-            if self.app.written or not _can_show_canvas(scan):
+            elif self.app.written or not _can_show_canvas(scan):
+                body.pack(fill="both", expand=True)
                 _empty_state(
                     body,
                     "—",
@@ -1297,17 +1390,18 @@ class ResultView:
                     fonts,
                 )
                 return
-            # Before a write, canvas-capable files still show the page so the user can add manual boxes.
-            tk.Label(
-                body,
-                text="未命中所选规则。请检查页面，必要时手动补框。",
-                bg=BG_SURFACE,
-                fg=INK2,
-                font=fonts["small"],
-                wraplength=520,
-                justify="left",
-                anchor="w",
-            ).pack(fill="x", padx=8, pady=(4, 0))
+            else:
+                # Before a write, canvas-capable files still show the page so the user can add manual boxes.
+                tk.Label(
+                    body,
+                    text="未命中所选规则。请检查页面，必要时手动补框。",
+                    bg=BG_SURFACE,
+                    fg=INK2,
+                    font=fonts["small"],
+                    wraplength=520,
+                    justify="left",
+                    anchor="w",
+                ).pack(fill="x", padx=8, pady=(4, 0))
         # Pack the locator under the preview before the expanding body, or the
         # 960px middle column clips it.
         foot = tk.Frame(parent, bg=BG_INSET)
@@ -2537,6 +2631,7 @@ class ResultView:
                 loc.column("text", width=max(60, text_w - spare), minwidth=max(60, text_minw - spare))
         self._loc_unwritten_ids = unwritten_ids
         tips: dict[str, str] = {}
+        auto_tip_rows: set[str] = set()
         sheet_mode = (
             current is not None
             and current.kind == KIND_SHEET
@@ -2545,6 +2640,7 @@ class ResultView:
         )
         self._sheet_mode = sheet_mode
         saved_loc_y = self._saved_scroll.get("loc_tree")
+        row_count = 0
         if sheet_mode:
             tab = self.app.sheet_tab
             if tab < 0 or tab >= len(current.sheets):
@@ -2552,7 +2648,9 @@ class ResultView:
                 self.app.sheet_tab = 0
             sheet_index = current.sheets[tab].index
             unwritten_file = any(hit.hit_id in unwritten_ids for hit in current.hits)
-            for row in sheet_rows(current, sheet_index, self.app.selected_cat):
+            s_rows = sheet_rows(current, sheet_index, self.app.selected_cat)
+            row_count = len(s_rows)
+            for row in s_rows:
                 mark = row.mark
                 if self.app.written and mark == "☑":
                     mark = MSG_UNWRITTEN if unwritten_file else "✓"
@@ -2560,32 +2658,46 @@ class ResultView:
                 cat_mark = marker_for(cat_index.get(row.category, 0)) if row.category else ""
                 shown_loc = ellipsize(row.location, fonts["small"], int(loc.column("loc", "width")) - CELL_PAD)
                 shown = ellipsize(content, fonts["small"], int(loc.column("text", "width")) - CELL_PAD)
+                tip_lines = [row.location]
+                if row.category:
+                    tip_lines.append(f"类别：{row.category}（{cat_mark}）")
+                if content:
+                    tip_lines.append(content)
+                if shown_loc != row.location or shown != content or row.category:
+                    tips[row.iid] = "\n".join(part for part in tip_lines if part)
                 if shown_loc != row.location or shown != content:
-                    tips[row.iid] = f"{row.location}\n{content}".strip()
+                    auto_tip_rows.add(row.iid)
                 loc.insert(row.parent, "end", iid=row.iid, open=True, values=(mark, shown_loc, cat_mark, shown))
             self._select_sheet_hit(loc, current, see=(saved_loc_y is None))
         else:
+            row_count = len(hits)
             for hit in hits:
                 if self.app.written and hit.enabled and hit.hit_id in unwritten_ids:
                     mark = MSG_UNWRITTEN
                 else:
                     mark = "✓" if self.app.written and hit.enabled else ("☑" if hit.enabled else "☐")
                 content = "▇▇▇▇" if self.app.hide_text else hit.text
-                if getattr(hit, "approx", False):
+                is_approx = bool(getattr(hit, "approx", False))
+                if is_approx:
                     # OCR read a look-alike; show what it read so the user can judge.
                     # Screen only: nothing here is written to disk.
                     content = f"近似：读成 {content}" if not self.app.hide_text else f"近似 {content}"
                 # #54 M1: a cell that does not fit ends in 「…」; the whole text is in
                 # a hover/selection tip. Screen only: never written anywhere.
+                marker = marker_for(cat_index.get(hit.category, 0))
                 shown_loc = ellipsize(hit.location, fonts["small"], int(loc.column("loc", "width")) - CELL_PAD)
                 shown = ellipsize(content, fonts["small"], int(loc.column("text", "width")) - CELL_PAD)
-                if shown_loc != hit.location or shown != content or getattr(hit, "approx", False):
-                    tips[str(hit.hit_id)] = f"{hit.location}\n{content}"
+                tip_lines = [hit.location, f"类别：{hit.category}（{marker}）", content]
+                if is_approx:
+                    tip_lines.append("图片文字识别近似命中，请对照原文核对")
+                tips[str(hit.hit_id)] = "\n".join(part for part in tip_lines if part)
+                if shown_loc != hit.location or shown != content or is_approx:
+                    auto_tip_rows.add(str(hit.hit_id))
                 loc.insert(
                     "",
                     "end",
                     iid=str(hit.hit_id),
-                    values=(mark, shown_loc, marker_for(cat_index.get(hit.category, 0)), shown),
+                    values=(mark, shown_loc, marker, shown),
                 )
             if self.app.current_hit is not None and loc.exists(str(self.app.current_hit)):
                 self._building = True
@@ -2595,6 +2707,22 @@ class ResultView:
                     self._building = False
                 if saved_loc_y is None:
                     loc.see(str(self.app.current_hit))
+        if self.app.selected_cat and row_count == 0:
+            empty_filter = tk.Frame(loc_box, bg=BG_INSET)
+            empty_filter.pack(side="top", fill="x", padx=6, pady=6)
+            _wrap_label(
+                empty_filter,
+                f"「{self.app.selected_cat}」在当前范围没有命中。",
+                bg=BG_INSET,
+                fg=INK2,
+                font=fonts["small"],
+            ).pack(fill="x", padx=8, pady=(6, 4))
+            ttk.Button(
+                empty_filter,
+                text="看全部类别",
+                command=self._clear_cat,
+                width=0,
+            ).pack(anchor="w", padx=8, pady=(0, 6))
         loc_scroll.pack(side="right", fill="y")
         loc.pack(side="left", fill="both", expand=True)
         loc_box.pack(fill="both", expand=True)
@@ -2710,7 +2838,7 @@ class ResultView:
         for seq in ("<Unmap>", "<Destroy>", "<MouseWheel>", "<Button-4>", "<Button-5>"):
             loc.bind(seq, lambda _e: self._hide_loc_tip(), add="+")
         tip_row = str(self.app.current_hit) if self.app.current_hit is not None else None
-        if tip_row in tips:
+        if tip_row in auto_tip_rows and tip_row in tips:
             loc.after_idle(lambda: loc.winfo_exists() and self._show_loc_tip(loc, tip_row, tips[tip_row]))
         else:
             self._hide_loc_tip()
@@ -3406,7 +3534,6 @@ class ResultView:
             ttk.Button(buttons, text="打开输出文件夹", style="Primary.TButton", command=app.open_output).pack(side="right", fill="y")
             ttk.Button(buttons, text="导出命中清单", command=app.export_hit_list).pack(side="right", padx=(0, 8))
             ttk.Button(buttons, text="改规则再出一份", command=app.back_to_rules).pack(side="right", padx=(0, 8))
-            ttk.Button(buttons, text="返回修改", command=app.back_to_rules).pack(side="right", padx=(0, 8))
             return
         can_write = write_allowed(has_fresh_scans=bool(scans)) and (enabled > 0 or n_files > 0) and not all_fail
         write_btn = ttk.Button(
@@ -3650,22 +3777,65 @@ def _wrap_label(parent, text: str, *, bg: str, fg: str, font) -> tk.Label:
     )
     label.logical_text = text
     measure = tkfont.Font(font=label.cget("font")).measure
-    # Start narrow, as wraplength=40 did, so one long line cannot widen the column.
-    label.configure(text="\n".join(wrap_lines(text, 40, measure)))
-    state = {"width": None}
+    # Seed from measured parent width to avoid a vertical flash on refresh;
+    # fall back to 40 only when the parent is not yet measured (<= 40).
+    try:
+        parent_w = parent.winfo_width()
+    except tk.TclError:
+        parent_w = 0
+    initial_w = max(40, parent_w - 24) if parent_w > 40 else 40
+    label.configure(text="\n".join(wrap_lines(text, initial_w, measure)))
+    state: dict[str, object] = {"width": None, "job": None}
 
     def sync(_event=None) -> None:
-        width = parent.winfo_width()
-        if width <= 20:
+        state["job"] = None
+        try:
+            if not (label.winfo_exists() and parent.winfo_exists()):
+                return
+            width = parent.winfo_width()
+            if width <= 20:
+                return
+            target = max(40, width - _horizontal_chrome(label))
+            if state["width"] == target:
+                return
+            state["width"] = target
+            label.configure(text="\n".join(wrap_lines(text, target, measure)))
+        except tk.TclError:
             return
-        target = max(40, width - _horizontal_chrome(label))
-        if state["width"] == target:
-            return
-        state["width"] = target
-        label.configure(text="\n".join(wrap_lines(text, target, measure)))
 
-    parent.bind("<Configure>", sync, add="+")
-    parent.after_idle(sync)
+    def schedule_sync(_event=None) -> None:
+        try:
+            if not (label.winfo_exists() and parent.winfo_exists()):
+                return
+            if state["job"] is not None:
+                try:
+                    parent.after_cancel(state["job"])
+                except tk.TclError:
+                    pass
+                state["job"] = None
+            if state["width"] is None:
+                state["job"] = parent.after_idle(sync)
+            else:
+                state["job"] = parent.after(WRAP_LABEL_DEBOUNCE_MS, sync)
+        except tk.TclError:
+            state["job"] = None
+
+    def on_destroy(_event=None) -> None:
+        job = state["job"]
+        state["job"] = None
+        if job is not None:
+            try:
+                if parent.winfo_exists():
+                    parent.after_cancel(job)
+            except tk.TclError:
+                pass
+
+    parent.bind("<Configure>", schedule_sync, add="+")
+    label.bind("<Destroy>", on_destroy, add="+")
+    try:
+        state["job"] = parent.after_idle(sync)
+    except tk.TclError:
+        state["job"] = None
     return label
 
 
@@ -3904,9 +4074,13 @@ def _empty_state(parent, icon, title, body, buttons, fonts, bad=False) -> None:
     row = tk.Frame(inner, bg=BG_SURFACE)
     row.pack(pady=10)
     for label, cmd, primary in buttons:
-        ttk.Button(row, text=label, style="Primary.TButton" if primary else "TButton", command=cmd).pack(
-            side="left", padx=4
-        )
+        ttk.Button(
+            row,
+            text=label,
+            style="Primary.TButton" if primary else "TButton",
+            command=cmd,
+            width=0,
+        ).pack(side="left", padx=4)
 
 
 def _hf_file_row(scan: FileScan, app) -> str | None:
