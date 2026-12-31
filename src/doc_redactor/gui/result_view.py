@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass
 import os
@@ -46,6 +47,7 @@ from doc_redactor.gui.theme import (
     WARN_BG,
     fit_label,
     marker_for,
+    save_failed_banner,
     status_style,
 )
 from doc_redactor import header_footer as hf
@@ -73,8 +75,8 @@ from doc_redactor.scan import (
     FileScan,
     column_letter,
     cycle_column,
-    disable_cell,
     sheet_rows,
+    toggle_cell,
 )
 
 # Left is the previous page, right is the next page.
@@ -91,6 +93,14 @@ MSG_DRAW_MODE_HINT = "正在手动补框：在页面上拖出方框即可遮盖�
 PDF_PAGE_CACHE_MAX = 12
 SCALED_PHOTO_CACHE_MAX = 8
 CANVAS_RESIZE_DEBOUNCE_MS = 80
+HOVER_INTENT_MS = 240
+HOVER_HIDE_MS = 120
+PDF_PROGRESSIVE_THRESHOLD = 30
+PDF_PROGRESSIVE_INITIAL = 15
+PDF_PROGRESSIVE_CHUNK = 20
+HIT_PICK_TOLERANCE_PX = 6
+_ELLIPSIZE_CACHE_MAX = 4096
+_ELLIPSIZE_CACHE: dict[tuple, str] = {}
 
 
 @dataclass(frozen=True)
@@ -166,42 +176,69 @@ def line_fully_inside(text: tk.Text, index: str) -> bool:
 _MARKER_TOP = 12
 
 
+def _strip_pad_lines(text: tk.Text) -> None:
+    """Remove any trailing blank padding lines added by ``scroll_page_marker``."""
+    ranges = text.tag_ranges("_pad")
+    if not ranges:
+        return
+    state = str(text.cget("state"))
+    text.configure(state="normal")
+    try:
+        for i in range(len(ranges) - 2, -1, -2):
+            text.delete(ranges[i], ranges[i + 1])
+    finally:
+        text.configure(state=state)
+
+
 def scroll_page_marker(text: tk.Text, index: str, *, to_top: bool) -> None:
     """Put 「—— 第 N 页 ——」 at the top of the preview.
 
     Page 1 is the start of the text, so it goes back to the top. A later page
     is scrolled to its marker. Tk will not scroll a short tail into empty
     space, which left the previous page's last lines above the marker; blank
-    lines at the end give the marker room to sit on the first visible line.
-    The real last line stays reachable, and a line sliced by the top edge is
-    nudged down until it is whole.
+    lines tagged ``_pad`` at the end give the marker room to sit on the first
+    visible line, and are stripped before every turn so they never accumulate.
     """
+    _strip_pad_lines(text)
     if not to_top:
-        state = str(text.cget("state"))
-        text.configure(state="normal")
-        try:
+        text.yview(index)
+        text.update_idletasks()
+        info = _line_box(text, index)
+        if info is None or info[1] > _MARKER_TOP:
             height = max(text.winfo_height(), 1)
-            limit = max(4, height // 8 + 2)
-            for _ in range(limit):
-                text.yview(index)
-                text.update_idletasks()
-                info = _line_box(text, index)
-                if info is not None and 0 <= info[1] <= _MARKER_TOP:
-                    break
-                text.insert("end", "\n")
+            if info is not None:
+                line_h = max(info[3], 12)
+                needed_px = max(info[1], height)
             else:
+                top_info = _line_box(text, "@0,0")
+                line_h = max(top_info[3], 12) if top_info is not None else 12
+                needed_px = height
+            needed_lines = max(1, (needed_px + line_h - 1) // line_h + 2)
+            state = str(text.cget("state"))
+            text.configure(state="normal")
+            try:
+                text.insert("end-1c", "\n" * needed_lines, ("_pad",))
+            finally:
+                text.configure(state=state)
+            text.yview(index)
+            text.update_idletasks()
+            info = _line_box(text, index)
+            if info is not None and info[1] > _MARKER_TOP:
+                extra_lines = max(1, (info[1] + line_h - 1) // line_h + 2)
+                state = str(text.cget("state"))
+                text.configure(state="normal")
+                try:
+                    text.insert("end-1c", "\n" * extra_lines, ("_pad",))
+                finally:
+                    text.configure(state=state)
                 text.yview(index)
                 text.update_idletasks()
-        finally:
-            text.configure(state=state)
     else:
         text.yview_moveto(0)
         text.update_idletasks()
-    for _ in range(40):
-        info = _line_box(text, index)
-        if info is None or info[1] >= 0:
-            return
-        text.yview_scroll(-1, "pixels")
+    info = _line_box(text, index)
+    if info is not None and info[1] < 0:
+        text.yview_scroll(info[1], "pixels")
         text.update_idletasks()
 
 
@@ -230,6 +267,11 @@ class ResultView:
         self._scaled_photo_cache: OrderedDict[tuple, tuple] = OrderedDict()
         self._canvas_resize_job: str | None = None
         self._prefetch_job: str | None = None
+        self._text_chunk_job: str | None = None
+        self._tip_show_job: str | None = None
+        self._tip_hide_job: str | None = None
+        self._tip_place_job: str | None = None
+        self._loc_tip_label: tk.Label | None = None
         self._clear_widget_refs()
 
     def _clear_widget_refs(self) -> None:
@@ -238,6 +280,7 @@ class ResultView:
         self._preview_scroll = None
         self._preview_text_revealed = False
         self.loc_tree = None
+        self._loc_box = None
         self._sheet_book = None
         self._sheet_canvas = None
         self._sheet_mode = False
@@ -264,18 +307,21 @@ class ResultView:
         self._write_status_label = None
         self._locate_hint_label = None
         self._del_manual_btn = None
+        self._undo_manual_btn = None
+        self._redo_manual_btn = None
         self._canvas_widget = None
         self._canvas_redraw_overlay = None
         self._text_scan = None
         self._text_replacements = None
         self._text_cats = None
+        self._matrix_canvas = None
         self._matrix_labels: dict[tuple[int, int], tk.Label] = {}
         self._matrix_ok_scans: list = []
         self._matrix_cats: list[str] = []
         self._matrix_counted: list[bool] = []
 
-    def _cancel_pending_jobs(self) -> None:
-        for attr in ("_canvas_resize_job", "_prefetch_job"):
+    def _cancel_tip_jobs(self) -> None:
+        for attr in ("_tip_show_job", "_tip_hide_job", "_tip_place_job"):
             job = getattr(self, attr, None)
             if job is not None:
                 try:
@@ -283,6 +329,17 @@ class ResultView:
                 except tk.TclError:
                     pass
                 setattr(self, attr, None)
+
+    def _cancel_pending_jobs(self) -> None:
+        for attr in ("_canvas_resize_job", "_prefetch_job", "_text_chunk_job"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                try:
+                    self.app.root.after_cancel(job)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
+        self._cancel_tip_jobs()
 
     def _capture_scroll(self) -> None:
         saved = dict(self._saved_scroll)
@@ -352,13 +409,14 @@ class ResultView:
 
     def hide(self) -> None:
         self._cancel_pending_jobs()
-        self._hide_loc_tip()
+        self._hide_loc_tip(destroy=True)
         self._saved_scroll.clear()
         self._last_view_key = None
         self.frame.pack_forget()
 
     def refresh(self) -> None:
         self._cancel_pending_jobs()
+        self._hide_loc_tip(destroy=False)
         self._capture_scroll()
         app = self.app
         scans = app.scans
@@ -394,6 +452,9 @@ class ResultView:
                 title = ("已写出 · " if app.written else "") + MSG_PARTIAL_IMAGES
         tk.Label(row, text=title, bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(side="right")
         StepBar(row, app).frame.pack(side="left", fill="x", expand=True)
+
+        if getattr(app, "save_failed", False):
+            save_failed_banner(self.frame, app)
 
         if not all_fail:
             note = tk.Frame(self.frame, bg=BG_INSET)
@@ -646,7 +707,18 @@ class ResultView:
             side="left", padx=10, pady=5
         )
         # Files.Treeview: a selected row keeps its status colour (#34 次项).
-        tree = ttk.Treeview(parent, columns=("name", "n"), show="headings", selectmode="browse", style="Files.Treeview")
+        tree_wrap = tk.Frame(parent, bg=BG_SURFACE)
+        tree_wrap.pack(fill="both", expand=True)
+        file_scroll = ttk.Scrollbar(tree_wrap, orient="vertical")
+        tree = ttk.Treeview(
+            tree_wrap,
+            columns=("name", "n"),
+            show="headings",
+            selectmode="browse",
+            style="Files.Treeview",
+            yscrollcommand=file_scroll.set,
+        )
+        file_scroll.configure(command=tree.yview)
         self._file_tree = tree
         tree.heading("name", text="文件")
         tree.heading("n", text="替换数")
@@ -703,7 +775,8 @@ class ResultView:
         saved_file_y = self._saved_scroll.get("file_tree")
         if saved_file_y is None:
             tree.see(target)
-        tree.pack(fill="both", expand=True)
+        file_scroll.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
         if saved_file_y is not None:
             tree.yview_moveto(saved_file_y)
             tree.after_idle(lambda t=tree, y=saved_file_y: t.winfo_exists() and t.yview_moveto(y))
@@ -781,14 +854,40 @@ class ResultView:
 
     def _category_matrix(self, parent, cats, ok_scans, fonts) -> None:
         """Category names stay inside the name column. Count columns match the header text."""
-        table = tk.Frame(parent, bg=BG_SURFACE)
-        table.pack(fill="both", expand=True, padx=1, pady=2)
+        # After a write, a file that was not written keeps its found counts,
+        # says 未写出 in the 合计 row, and adds nothing to the totals.
+        counted = [not self.app.written or self._counts_toward_write(scan) for scan in ok_scans]
+        small = fonts["small"]
+        skipped = [scan.path.name for scan, ok in zip(ok_scans, counted) if not ok]
+        if skipped:
+            note = MSG_MATRIX_UNWRITTEN.format(names="、".join(skipped))
+            _wrap_label(parent, note, bg=BG_SURFACE, fg=INK2, font=small).pack(side="bottom", fill="x", padx=8, pady=(0, 4))
+
+        wrap = tk.Frame(parent, bg=BG_SURFACE)
+        wrap.pack(fill="both", expand=True, padx=1, pady=2)
+        wrap.rowconfigure(0, weight=1)
+        wrap.columnconfigure(0, weight=1)
+        canvas = tk.Canvas(wrap, bg=BG_SURFACE, highlightthickness=0, bd=0)
+        yscroll = ttk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
+        xscroll = ttk.Scrollbar(wrap, orient="horizontal", command=canvas.xview)
+        canvas.configure(xscrollcommand=xscroll.set, yscrollcommand=yscroll.set)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        self._matrix_canvas = canvas
+
+        table = tk.Frame(canvas, bg=BG_SURFACE)
+        win_id = canvas.create_window((0, 0), window=table, anchor="nw")
         headers = ["类别"] + [_short_type(scan) for scan in ok_scans] + ["合计"]
         ncols = len(headers)
-        small = fonts["small"]
-        count_w = max(small.measure("Word"), small.measure("88")) + 2
+        grand_est = sum(scan.enabled_count() for scan, ok in zip(ok_scans, counted) if ok)
+        count_w = max(
+            [small.measure("Word"), small.measure("88")]
+            + [small.measure(h) for h in headers[1:]]
+            + [small.measure(str(scan.enabled_count())) for scan in ok_scans]
+            + [small.measure(str(grand_est))]
+        ) + 4
         # 「方案号清单」 fits on one line. Longer names wrap inside this column.
         name_w = small.measure("② 方案号清单") + 8
+        min_table_w = name_w + (ncols - 1) * count_w + 4
         table.columnconfigure(0, weight=1, minsize=name_w)
         for col in range(1, ncols):
             table.columnconfigure(col, minsize=count_w, weight=0)
@@ -818,9 +917,6 @@ class ResultView:
 
         for col, title in enumerate(headers):
             cell(0, col, title, header=True)
-        # After a write, a file that was not written keeps its found counts,
-        # says 未写出 in the 合计 row, and adds nothing to the totals.
-        counted = [not self.app.written or self._counts_toward_write(scan) for scan in ok_scans]
         self._matrix_labels = matrix_labels
         self._matrix_ok_scans = list(ok_scans)
         self._matrix_cats = list(cats)
@@ -844,26 +940,72 @@ class ResultView:
             else:
                 cell(len(cats) + 1, file_index + 1, "—")
         cell(len(cats) + 1, ncols - 1, str(grand))
-        # The column stays narrow ("—"); the note names the file under the table.
-        skipped = [scan.path.name for scan, ok in zip(ok_scans, counted) if not ok]
-        if skipped:
-            note = MSG_MATRIX_UNWRITTEN.format(names="、".join(skipped))
-            _wrap_label(parent, note, bg=BG_SURFACE, fg=INK2, font=small).pack(side="bottom", fill="x", padx=8, pady=(0, 4))
+
+        state = {"busy": False}
 
         def sync(_event=None) -> None:
-            bbox = table.grid_bbox(0, 0)
-            if not bbox or bbox[2] < 40:
+            if state["busy"] or not (canvas.winfo_exists() and table.winfo_exists()):
                 return
-            # Wrap inside the name cell. Wider than the cell clips the last glyph.
-            wrap = max(40, bbox[2] - 4)
-            for lab in name_labels:
-                if int(lab.cget("wraplength")) != wrap:
-                    lab.configure(wraplength=wrap)
+            state["busy"] = True
+            try:
+                cw = canvas.winfo_width()
+                ch = canvas.winfo_height()
+                if cw <= 1 or ch <= 1:
+                    return
+                target_w = max(cw, min_table_w)
+                canvas.itemconfigure(win_id, width=target_w)
+                req_w = max(min_table_w, table.winfo_reqwidth())
+                req_h = table.winfo_reqheight()
+                sr_w = max(target_w, req_w)
+                sr_h = max(ch, req_h)
+                canvas.configure(scrollregion=(0, 0, max(1, sr_w), max(1, sr_h)))
+                if sr_w > cw + 1:
+                    if not xscroll.winfo_ismapped():
+                        xscroll.grid(row=1, column=0, sticky="ew")
+                elif xscroll.winfo_ismapped():
+                    xscroll.grid_remove()
+                if req_h > ch + 1:
+                    if not yscroll.winfo_ismapped():
+                        yscroll.grid(row=0, column=1, sticky="ns")
+                elif yscroll.winfo_ismapped():
+                    yscroll.grid_remove()
+                bbox = table.grid_bbox(0, 0)
+                if bbox and bbox[2] >= 40:
+                    # Wrap inside the name cell. Wider than the cell clips the last glyph.
+                    wrap_w = max(40, bbox[2] - 4)
+                    for lab in name_labels:
+                        if int(lab.cget("wraplength")) != wrap_w:
+                            lab.configure(wraplength=wrap_w)
+            except tk.TclError:
+                pass
+            finally:
+                state["busy"] = False
+
+        def on_ywheel(event) -> str:
+            units = _wheel_units(getattr(event, "delta", 0))
+            if units and yscroll.winfo_ismapped():
+                canvas.yview_scroll(units, "units")
+                return "break"
+            return ""
+
+        def on_xwheel(event) -> str:
+            units = _wheel_units(getattr(event, "delta", 0))
+            if units and xscroll.winfo_ismapped():
+                canvas.xview_scroll(units, "units")
+                return "break"
+            return ""
+
+        for widget in (canvas, table):
+            widget.bind("<MouseWheel>", on_ywheel, add="+")
+            widget.bind("<Shift-MouseWheel>", on_xwheel, add="+")
+            widget.bind("<Button-4>", lambda _e: (canvas.yview_scroll(-1, "units"), "break")[1] if yscroll.winfo_ismapped() else "", add="+")
+            widget.bind("<Button-5>", lambda _e: (canvas.yview_scroll(1, "units"), "break")[1] if yscroll.winfo_ismapped() else "", add="+")
 
         # Grid works out column widths at idle time, after <Configure>; read
         # the cell width then, or the names wrap to the previous width.
-        table.bind("<Configure>", lambda _e: table.after_idle(sync), add="+")
-        table.after_idle(sync)
+        canvas.bind("<Configure>", lambda _e: canvas.after_idle(sync), add="+")
+        table.bind("<Configure>", lambda _e: canvas.after_idle(sync), add="+")
+        canvas.after_idle(sync)
 
     def _file_preview(self, parent, scan: FileScan, fonts) -> None:
         head = tk.Frame(parent, bg=BG_INSET)
@@ -951,6 +1093,13 @@ class ResultView:
                     ).pack(side="left", padx=8)
             if scan.kind == KIND_SHEET:
                 tk.Label(controls, text="公式未改", bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(side="left", padx=8)
+                tk.Label(
+                    controls,
+                    text="点击高亮单元格可切换是否替换",
+                    bg=BG_INSET,
+                    fg=MUTED,
+                    font=fonts["small"],
+                ).pack(side="left", padx=(0, 8))
         if scan.kind == KIND_PDF and has_prev and scan.pages:
             pager = tk.Frame(head, bg=BG_INSET)
             pager.pack(fill="x")
@@ -1014,6 +1163,28 @@ class ResultView:
             if locked or page_manual_count == 0:
                 clear_btn.state(["disabled"])
             clear_btn.pack(side="left", padx=2)
+            can_undo = (not locked) and bool(getattr(self.app, "_manual_undo", ()))
+            can_redo = (not locked) and bool(getattr(self.app, "_manual_redo", ()))
+            undo_btn = ttk.Button(
+                tools,
+                text="撤销",
+                command=self.app.undo_manual,
+                padding=(8, 6),
+            )
+            if not can_undo:
+                undo_btn.state(["disabled"])
+            undo_btn.pack(side="left", padx=2)
+            self._undo_manual_btn = undo_btn
+            redo_btn = ttk.Button(
+                tools,
+                text="重做",
+                command=self.app.redo_manual,
+                padding=(8, 6),
+            )
+            if not can_redo:
+                redo_btn.state(["disabled"])
+            redo_btn.pack(side="left", padx=2)
+            self._redo_manual_btn = redo_btn
             zoom_row = tools
             if self.app.narrow:
                 if self._pdf_pager is not None:
@@ -1218,12 +1389,39 @@ class ResultView:
                 cell = by_pos.get((column, row))
                 x = origin_x + (i + 1) * col_w
                 shown, yellow = self._sheet_cell_face(scan, cell, replacements)
+                has_hits = bool(
+                    cell is not None
+                    and not cell.formula
+                    and any(self.app.hit_by_id(hit_id) is not None for hit_id in cell.hit_ids)
+                )
                 fill = HL2 if yellow else BG_SURFACE
                 tag = f"c-{column}-{row}"
-                tags = (tag, "yellow") if yellow else (tag,)
+                if yellow:
+                    tags = (tag, "hitcell", "yellow")
+                elif has_hits:
+                    tags = (tag, "hitcell")
+                else:
+                    tags = (tag,)
                 canvas.create_rectangle(x, y, x + col_w, y + row_h, outline=LINE2, fill=fill, tags=tags)
+                if has_hits and not yellow:
+                    canvas.create_rectangle(
+                        x + 2,
+                        y + 2,
+                        x + col_w - 2,
+                        y + row_h - 2,
+                        outline=PLACE,
+                        dash=(3, 2),
+                        fill="",
+                        tags=tags,
+                    )
                 canvas.create_text(
-                    x + 6, y + row_h / 2, text=shown, anchor="w", fill=INK, font=fonts["small"], tags=tags
+                    x + 6,
+                    y + row_h / 2,
+                    text=shown,
+                    anchor="w",
+                    fill=(MUTED if has_hits and not yellow else INK),
+                    font=fonts["small"],
+                    tags=tags,
                 )
         canvas.configure(scrollregion=(0, 0, total_w, total_h))
         sx = self._saved_scroll.get("sheet_x")
@@ -1252,6 +1450,27 @@ class ResultView:
         canvas.bind("<Shift-Button-4>", lambda _e: (canvas.xview_scroll(-1, "units"), "break")[1])
         canvas.bind("<Shift-Button-5>", lambda _e: (canvas.xview_scroll(1, "units"), "break")[1])
 
+        def on_motion(event) -> None:
+            if self.app.written or getattr(self.app, "writing", False):
+                if str(canvas.cget("cursor")) != "":
+                    canvas.configure(cursor="")
+                return
+            cx = canvas.canvasx(event.x)
+            cy = canvas.canvasy(event.y)
+            over_hit = False
+            for item in canvas.find_overlapping(cx, cy, cx, cy):
+                tags = canvas.gettags(item)
+                if "yellow" in tags or "hitcell" in tags:
+                    over_hit = True
+                    break
+            want = "hand2" if over_hit else ""
+            if str(canvas.cget("cursor")) != want:
+                canvas.configure(cursor=want)
+
+        def on_leave(_event) -> None:
+            if str(canvas.cget("cursor")) != "":
+                canvas.configure(cursor="")
+
         def on_click(event) -> None:
             if self.app.written or getattr(self.app, "writing", False):
                 return
@@ -1259,16 +1478,18 @@ class ResultView:
             cy = canvas.canvasy(event.y)
             for item in canvas.find_overlapping(cx, cy, cx, cy):
                 tags = canvas.gettags(item)
-                if "yellow" not in tags:
+                if "yellow" not in tags and "hitcell" not in tags:
                     continue
                 addr = next((tag for tag in tags if tag.startswith("c-")), "")
                 parts = addr.split("-")
                 if len(parts) != 3:
                     continue
-                disable_cell(scan, sheet.index, int(parts[1]), int(parts[2]))
+                toggle_cell(scan, sheet.index, int(parts[1]), int(parts[2]))
                 self.refresh()
                 return
 
+        canvas.bind("<Motion>", on_motion)
+        canvas.bind("<Leave>", on_leave)
         canvas.bind("<Button-1>", on_click)
 
     def _sheet_cell_face(self, scan: FileScan, cell, replacements: dict[str, str]) -> tuple[str, bool]:
@@ -1356,15 +1577,10 @@ class ResultView:
         self.refresh()
 
     def _text_preview(self, parent, scan: FileScan, fonts) -> None:
-        host = parent
-        scroll = None
-        # PDF text is taller than the middle column. A scrollbar keeps the
-        # rest of the page reachable instead of clipping the last lines.
-        if scan.kind == KIND_PDF:
-            host = tk.Frame(parent, bg=BG_SURFACE)
-            host.pack(fill="both", expand=True)
-            scroll = ttk.Scrollbar(host, orient="vertical")
-            scroll.pack(side="right", fill="y")
+        host = tk.Frame(parent, bg=BG_SURFACE)
+        host.pack(fill="both", expand=True)
+        scroll = ttk.Scrollbar(host, orient="vertical")
+        scroll.pack(side="right", fill="y")
         text = tk.Text(
             host,
             height=6,
@@ -1376,11 +1592,10 @@ class ResultView:
             font=fonts["ui"],
             bg=BG_SURFACE,
             fg=INK,
-            yscrollcommand=(scroll.set if scroll is not None else None),
+            yscrollcommand=scroll.set,
         )
         text.pack(fill="both", expand=True)
-        if scroll is not None:
-            scroll.configure(command=text.yview)
+        scroll.configure(command=text.yview)
         self._preview_text = text
         self._preview_scroll = scroll
         text.tag_configure("hit", background=HL, underline=True)
@@ -1413,10 +1628,17 @@ class ResultView:
 
         def insert_run(block: str, block_hits: list, title: bool = False):
             pos = 0
-            ordered = sorted(block_hits, key=lambda h: h.start)
-            for hit in ordered:
-                if hit.start > pos:
-                    text.insert("end", block[pos : hit.start], ("title",) if title else ())
+            ordered = sorted(
+                block_hits,
+                key=lambda item: item[0] if isinstance(item, tuple) else item.start,
+            )
+            for item in ordered:
+                if isinstance(item, tuple):
+                    h_start, h_end, hit = item
+                else:
+                    h_start, h_end, hit = item.start, item.end, item
+                if h_start > pos:
+                    text.insert("end", block[pos:h_start], ("title",) if title else ())
                 display, tags = self._hit_display(scan, hit, replacements)
                 start_index = text.index("end-1c")
                 text.insert("end", display, tags)
@@ -1426,7 +1648,7 @@ class ResultView:
                 self._hit_ranges[tag_name] = hit.hit_id
                 if hit.enabled and self.app.preview_mode == "orig":
                     text.insert("end", marker_for(cats.get(hit.category, 0)), ("mark", f"m{hit.hit_id}"))
-                pos = hit.end
+                pos = h_end
             if pos < len(block):
                 text.insert("end", block[pos:], ("title",) if title else ())
             text.insert("end", "\n")
@@ -1493,6 +1715,8 @@ class ResultView:
                 text.insert("end", f"水印「{mark}」在页眉里，一起删除\n", ("hf_note",))
 
         page_starts: list[str] = []
+        remaining_start = 0
+        hits_by_page: dict[int, list] = {}
         if scan.kind == KIND_WORD:
             by_unit: dict[str, list] = {}
             for hit in scan.hits:
@@ -1511,33 +1735,53 @@ class ResultView:
                 hf_line(hf.ROLE_FOOTER, scan.paragraphs[i], by_unit.get(f"p:{i}", []))
             close_block()
         else:
-            for pi, page in enumerate(scan.pages):
+            for hit in scan.hits:
+                if hit.unit.startswith("page:"):
+                    hits_by_page.setdefault(hit.page, []).append(hit)
+
+            def insert_pdf_page(pi: int) -> None:
+                page = scan.pages[pi]
                 page_starts.append(text.index("end-1c"))
                 text.insert("end", f"—— 第 {pi + 1} 页 ——\n", ("page",))
-                page_hits = [h for h in scan.hits if h.page == pi and h.unit.startswith("page:")]
-                offset = 0
-                for li, line in enumerate(page):
-                    line_hits = []
+                page_hits = hits_by_page.get(pi)
+                by_line: dict[int, list[tuple[int, int, object]]] = {}
+                if page_hits and page:
+                    line_offsets = [0]
+                    total_len = 0
+                    for line in page:
+                        total_len += len(line) + 1
+                        line_offsets.append(total_len)
                     for hit in page_hits:
-                        if offset <= hit.start < offset + len(line) + 1:
-                            line_hits.append(
-                                type(hit)(
-                                    **{
-                                        **hit.__dict__,
-                                        "start": hit.start - offset,
-                                        "end": hit.end - offset,
-                                    }
-                                )
-                            )
-                    role = scan.hf_lines.get((pi, li)) if scan.hf_lines else None
+                        if 0 <= hit.start < total_len:
+                            li = bisect_right(line_offsets, hit.start) - 1
+                            off = line_offsets[li]
+                            by_line.setdefault(li, []).append((hit.start - off, hit.end - off, hit))
+                hf_lines = scan.hf_lines or {}
+                hf_sources = scan.hf_line_sources or {}
+                for li, line in enumerate(page):
+                    line_hits = by_line.get(li, [])
+                    role = hf_lines.get((pi, li))
                     if role:
-                        source = (scan.hf_line_sources or {}).get((pi, li), "")
+                        source = hf_sources.get((pi, li), "")
                         hf_line(role, line, line_hits, source=source)
                     else:
                         close_block()
                         insert_run(line, line_hits)
-                    offset += len(line) + 1
                 close_block()
+
+            total_pages = len(scan.pages)
+            if total_pages > PDF_PROGRESSIVE_THRESHOLD:
+                cur_page = clamp_page(self.app.pdf_page, 0, total_pages)
+                target_page = cur_page
+                cur_hit_obj = self.app.hit_by_id(self.app.current_hit)
+                if cur_hit_obj is not None and cur_hit_obj.unit.startswith("page:"):
+                    target_page = max(target_page, clamp_page(cur_hit_obj.page, 0, total_pages))
+                initial_end = min(total_pages, max(PDF_PROGRESSIVE_INITIAL, target_page + 2))
+            else:
+                initial_end = total_pages
+            for pi in range(initial_end):
+                insert_pdf_page(pi)
+            remaining_start = initial_end
 
         def on_click(event):
             index = text.index(f"@{event.x},{event.y}")
@@ -1566,6 +1810,51 @@ class ResultView:
                     text.see(f"{tag}.first")
                 except tk.TclError:
                     pass
+
+        if scan.kind != KIND_WORD and remaining_start < len(scan.pages):
+            next_idx = {"pi": remaining_start}
+
+            def append_chunk() -> None:
+                self._text_chunk_job = None
+                if not text.winfo_exists() or self._preview_text is not text:
+                    return
+                start_pi = next_idx["pi"]
+                end_pi = min(len(scan.pages), start_pi + PDF_PROGRESSIVE_CHUNK)
+                if start_pi >= end_pi:
+                    return
+                _strip_pad_lines(text)
+                prev_state = str(text.cget("state"))
+                text.configure(state="normal")
+                try:
+                    for pi in range(start_pi, end_pi):
+                        insert_pdf_page(pi)
+                finally:
+                    text.configure(state=prev_state)
+                next_idx["pi"] = end_pi
+                if end_pi < len(scan.pages):
+                    try:
+                        self._text_chunk_job = self.app.root.after_idle(append_chunk)
+                    except tk.TclError:
+                        self._text_chunk_job = None
+                elif saved_text_y is not None and saved_text_y > 0.0:
+                    try:
+                        text.yview_moveto(saved_text_y)
+                    except tk.TclError:
+                        pass
+
+            def on_text_destroy(_event=None) -> None:
+                if self._text_chunk_job is not None:
+                    try:
+                        self.app.root.after_cancel(self._text_chunk_job)
+                    except tk.TclError:
+                        pass
+                    self._text_chunk_job = None
+
+            text.bind("<Destroy>", on_text_destroy, add="+")
+            try:
+                self._text_chunk_job = self.app.root.after_idle(append_chunk)
+            except tk.TclError:
+                self._text_chunk_job = None
 
     def _reveal_open_page(self, text: tk.Text, page_starts: list[str]) -> None:
         """Scroll so the open page's 「—— 第 N 页 ——」 is the first visible line.
@@ -1900,11 +2189,25 @@ class ResultView:
         def event_xy(event):
             return canvas.canvasx(event.x), canvas.canvasy(event.y)
 
+        def cancel_drag(_event=None) -> None:
+            if drag["item"] is not None:
+                try:
+                    if canvas.winfo_exists():
+                        canvas.delete(drag["item"])
+                except tk.TclError:
+                    pass
+                drag["item"] = None
+            drag["x0"] = None
+            drag["y0"] = None
+
         def on_press(event):
             x, y = event_xy(event)
             if self.app.draw_mode and not self.app.written and not getattr(self.app, "writing", False):
+                cancel_drag()
                 drag["x0"], drag["y0"] = x, y
-                drag["item"] = canvas.create_rectangle(x, y, x, y, outline=HL2, width=2, dash=(4, 3))
+                drag["item"] = canvas.create_rectangle(
+                    x, y, x, y, outline=HL2, width=2, dash=(4, 3), tags=("drag",)
+                )
                 return
             self._maybe_pick_box(event, scan, placed["scale"], placed["x0"], placed["y0"], canvas=canvas, unit=unit)
 
@@ -1921,6 +2224,8 @@ class ResultView:
             x0, y0 = drag["x0"], drag["y0"]
             canvas.delete(drag["item"])
             drag["item"] = None
+            drag["x0"] = None
+            drag["y0"] = None
             scale = placed["scale"] or 1.0
             left = (min(x0, x) - placed["x0"]) / scale
             top = (min(y0, y) - placed["y0"]) / scale
@@ -1948,6 +2253,9 @@ class ResultView:
 
         canvas.bind("<Configure>", on_configure)
         canvas.bind("<Destroy>", on_destroy, add="+")
+        canvas.bind("<FocusOut>", cancel_drag, add="+")
+        canvas.bind("<Escape>", cancel_drag, add="+")
+        canvas.bind("<Unmap>", cancel_drag, add="+")
         canvas.bind("<ButtonPress-1>", on_press)
         canvas.bind("<B1-Motion>", on_move)
         canvas.bind("<ButtonRelease-1>", on_release)
@@ -1977,24 +2285,44 @@ class ResultView:
             if cats is None:
                 cats = {cat: i for i, cat in enumerate(self.app.category_order())}
             label = "手" if hit.category == MANUAL_NAME else marker_for(cats.get(hit.category, 0))
-            canvas.create_text(x2 - 2, y1 - 2, text=label, anchor="se", fill=INK, tags=("overlay",))
+            if y1 < 18:
+                canvas.create_text(x2 - 2, max(2, y1 + 2), text=label, anchor="ne", fill=INK, tags=("overlay",))
+            else:
+                canvas.create_text(x2 - 2, y1 - 2, text=label, anchor="se", fill=INK, tags=("overlay",))
 
     def _maybe_pick_box(self, event, scan, scale, x0, y0, canvas=None, unit: str | None = None) -> None:
+        eff_scale = scale or 1.0
         if canvas is not None:
-            px = (canvas.canvasx(event.x) - x0) / scale
-            py = (canvas.canvasy(event.y) - y0) / scale
+            px = (canvas.canvasx(event.x) - x0) / eff_scale
+            py = (canvas.canvasy(event.y) - y0) / eff_scale
         else:
-            px = (event.x - x0) / scale
-            py = (event.y - y0) / scale
-        for hit in scan.hits:
+            px = (event.x - x0) / eff_scale
+            py = (event.y - y0) / eff_scale
+        tol = HIT_PICK_TOLERANCE_PX / eff_scale
+        matches: list = []
+        seen_ids: set[int] = set()
+        for hit in reversed(scan.hits):
             if unit and hit.unit and hit.unit != unit:
                 continue
+            if hit.hit_id in seen_ids:
+                continue
             for left, top, width, height in hit.boxes:
-                if left <= px <= left + width and top <= py <= top + height:
-                    if not self.update_current_hit_in_place(hit.hit_id):
-                        self.app.current_hit = hit.hit_id
-                        self.refresh()
-                    return
+                if (left - tol) <= px <= (left + width + tol) and (top - tol) <= py <= (top + height + tol):
+                    matches.append(hit)
+                    seen_ids.add(hit.hit_id)
+                    break
+        if not matches:
+            return
+        chosen = matches[0]
+        cur_id = self.app.current_hit
+        if len(matches) > 1 and cur_id is not None:
+            for idx, hit in enumerate(matches):
+                if hit.hit_id == cur_id:
+                    chosen = matches[(idx + 1) % len(matches)]
+                    break
+        if not self.update_current_hit_in_place(chosen.hit_id):
+            self.app.current_hit = chosen.hit_id
+            self.refresh()
 
     def _confirm_bar(self, head, scan, bar, fonts) -> None:
         """「⚠ 待确认，不删」 / 「✓ 已确认删除」 strip: status and its button on one
@@ -2152,7 +2480,11 @@ class ResultView:
             self._restore_banner = restore
             self._restore_btn = restore_btn
 
-        loc = ttk.Treeview(parent, columns=("on", "loc", "cat", "text"), show="headings", selectmode="browse")
+        loc_box = tk.Frame(parent, bg=BG_SURFACE)
+        self._loc_box = loc_box
+        loc_scroll = ttk.Scrollbar(loc_box, orient="vertical")
+        loc = ttk.Treeview(loc_box, columns=("on", "loc", "cat", "text"), show="headings", selectmode="browse")
+        loc_scroll.configure(command=loc.yview)
         self.loc_tree = loc
         loc.heading("on", text="" if self.app.written else "替换")
         loc.heading("loc", text="位置")
@@ -2236,8 +2568,10 @@ class ResultView:
                     self._building = False
                 if saved_loc_y is None:
                     loc.see(str(self.app.current_hit))
-        loc.pack(fill="both", expand=True)
-        self._fit_right_pane(parent, cat_box, tree, cat_scroll, loc, hf_rows)
+        loc_scroll.pack(side="right", fill="y")
+        loc.pack(side="left", fill="both", expand=True)
+        loc_box.pack(fill="both", expand=True)
+        self._fit_right_pane(parent, cat_box, tree, cat_scroll, loc_box, hf_rows)
         if saved_loc_y is not None:
             loc.yview_moveto(saved_loc_y)
             loc.after_idle(lambda t=loc, y=saved_loc_y: t.winfo_exists() and t.yview_moveto(y))
@@ -2275,26 +2609,71 @@ class ResultView:
         def on_loc_motion(event):
             row = loc.identify_row(event.y)
             if row in tips:
-                if getattr(self.app, "_loc_tip_row", None) != row:
+                if self._tip_hide_job is not None:
+                    try:
+                        self.app.root.after_cancel(self._tip_hide_job)
+                    except tk.TclError:
+                        pass
+                    self._tip_hide_job = None
+                if getattr(self.app, "_loc_tip_row", None) == row:
+                    if self._tip_show_job is not None:
+                        try:
+                            self.app.root.after_cancel(self._tip_show_job)
+                        except tk.TclError:
+                            pass
+                        self._tip_show_job = None
+                    return
+                if getattr(self.app, "shoot", False):
                     self._show_loc_tip(loc, row, tips[row])
+                else:
+                    if self._tip_show_job is not None:
+                        try:
+                            self.app.root.after_cancel(self._tip_show_job)
+                        except tk.TclError:
+                            pass
+                        self._tip_show_job = None
+                    self._tip_show_job = self.app.root.after(
+                        HOVER_INTENT_MS,
+                        lambda l=loc, r=row, t=tips[row]: self._run_scheduled_tip(l, r, t),
+                    )
             else:
-                self._hide_loc_tip()
+                if self._tip_show_job is not None:
+                    try:
+                        self.app.root.after_cancel(self._tip_show_job)
+                    except tk.TclError:
+                        pass
+                    self._tip_show_job = None
+                if getattr(self.app, "shoot", False):
+                    self._hide_loc_tip()
+                else:
+                    self._schedule_hide_loc_tip()
 
         loc.bind("<Motion>", on_loc_motion)
+
         def on_loc_leave(_event):
+            if self._tip_show_job is not None:
+                try:
+                    self.app.root.after_cancel(self._tip_show_job)
+                except tk.TclError:
+                    pass
+                self._tip_show_job = None
             # s3: moving onto the tip itself keeps it; the tip closes on its own <Leave>.
             tip = getattr(self.app, "_loc_tip", None)
             if tip is not None and tip.winfo_exists():
                 px, py = loc.winfo_pointerxy()
                 if loc.winfo_containing(px, py) in (tip, *tip.winfo_children()):
                     return
-            self._hide_loc_tip()
+            if getattr(self.app, "shoot", False):
+                self._hide_loc_tip()
+            else:
+                self._schedule_hide_loc_tip()
 
         loc.bind("<Leave>", on_loc_leave)
         scrolled = {"top": None}
 
-        def on_yscroll(first, _last):
-            # s2: any scroll (scrollbar drag, keys, yview_*) closes the tip.
+        def on_yscroll(first, last):
+            loc_scroll.set(first, last)
+            # s2: any scroll (scrollbar drag, keys, yview_*) closes the tip immediately.
             if scrolled["top"] is not None and first != scrolled["top"]:
                 self._hide_loc_tip()
             scrolled["top"] = first
@@ -2309,29 +2688,108 @@ class ResultView:
         else:
             self._hide_loc_tip()
 
-    def _show_loc_tip(self, loc, row: str, text: str) -> None:
-        """Full location and content of one hit row, under that row. Screen only."""
+    def _run_scheduled_tip(self, loc, row: str, text: str) -> None:
+        self._tip_show_job = None
+        if loc.winfo_exists() and self.loc_tree is loc:
+            self._show_loc_tip(loc, row, text)
+
+    def _schedule_hide_loc_tip(self) -> None:
+        if self._tip_hide_job is not None:
+            try:
+                self.app.root.after_cancel(self._tip_hide_job)
+            except tk.TclError:
+                pass
+            self._tip_hide_job = None
+        try:
+            self._tip_hide_job = self.app.root.after(HOVER_HIDE_MS, self._run_scheduled_hide)
+        except tk.TclError:
+            self._tip_hide_job = None
+
+    def _run_scheduled_hide(self) -> None:
+        self._tip_hide_job = None
+        tip = getattr(self.app, "_loc_tip", None)
+        if tip is not None:
+            try:
+                if tip.winfo_exists() and tip.winfo_ismapped():
+                    px, py = tip.winfo_pointerxy()
+                    if tip.winfo_containing(px, py) in (tip, *tip.winfo_children()):
+                        return
+            except tk.TclError:
+                pass
         self._hide_loc_tip()
-        tip = tk.Toplevel(loc)
-        tip.withdraw()  # shown only once placed, so it never flashes at (0, 0)
+
+    def _ensure_loc_tip(self, root) -> tuple[tk.Toplevel, tk.Label]:
+        tip = getattr(self.app, "_loc_tip", None)
+        label = self._loc_tip_label
+        if tip is not None and label is not None:
+            try:
+                if tip.winfo_exists() and label.winfo_exists():
+                    return tip, label
+            except tk.TclError:
+                pass
+        if tip is not None:
+            try:
+                tip.destroy()
+            except tk.TclError:
+                pass
+        tip = tk.Toplevel(root)
+        tip.withdraw()
         tip.overrideredirect(True)
         try:
             tip.attributes("-topmost", True)
         except tk.TclError:
             pass
-        tk.Label(tip, text=text, bg="#1f2124", fg="#ffffff", font=self.app.fonts["small"], justify="left", padx=8, pady=4,
-                 wraplength=400).pack()
+        label = tk.Label(
+            tip,
+            text="",
+            bg="#1f2124",
+            fg="#ffffff",
+            font=self.app.fonts["small"],
+            justify="left",
+            padx=8,
+            pady=4,
+            wraplength=400,
+        )
+        label.pack()
+
+        def on_tip_enter(_event):
+            if self._tip_hide_job is not None:
+                try:
+                    self.app.root.after_cancel(self._tip_hide_job)
+                except tk.TclError:
+                    pass
+                self._tip_hide_job = None
+
         def on_tip_leave(_event):
             # Leave also fires on the label and when the tip is mapped; close only
             # when the pointer really is outside both the tip and the table.
+            if not tip.winfo_exists():
+                return
             px, py = tip.winfo_pointerxy()
             under = tip.winfo_containing(px, py)
-            if under is None or (under is not loc and under not in (tip, *tip.winfo_children())):
-                self._hide_loc_tip()
+            cur_loc = self.loc_tree
+            if under is None or (under is not cur_loc and under not in (tip, *tip.winfo_children())):
+                if getattr(self.app, "shoot", False):
+                    self._hide_loc_tip()
+                else:
+                    self._schedule_hide_loc_tip()
 
+        tip.bind("<Enter>", on_tip_enter)
+        label.bind("<Enter>", on_tip_enter)
         tip.bind("<Leave>", on_tip_leave)
         self.app._loc_tip = tip
+        self._loc_tip_label = label
+        return tip, label
+
+    def _show_loc_tip(self, loc, row: str, text: str) -> None:
+        """Full location and content of one hit row, under that row. Screen only."""
+        self._cancel_tip_jobs()
+        if not loc.winfo_exists():
+            return
         root = loc.winfo_toplevel()
+        tip, label = self._ensure_loc_tip(root)
+        tip.withdraw()  # reposition cleanly before showing so it never flashes at old coords
+        label.configure(text=text)
         if not getattr(root, "_loc_tip_focus_bound", False):
             # s1: the app losing focus closes the tip so it never covers another program.
             # A real switch to another program arrives on the focused child (bindtags
@@ -2345,21 +2803,23 @@ class ResultView:
         self.app._loc_tip_row = row
 
         def place(tries: int = 0) -> None:
+            self._tip_place_job = None
+            if getattr(self.app, "_loc_tip_row", None) != row:
+                return
             if not (tip.winfo_exists() and loc.winfo_exists()):
                 return
             loc.update_idletasks()
             box = loc.bbox(row)
             if (not box or not loc.winfo_ismapped()) and tries < 20:
                 # Right after a refresh the table is not laid out yet.
-                tip.after(25, lambda: place(tries + 1))
+                self._tip_place_job = self.app.root.after(25, lambda: place(tries + 1))
                 return
             box = box or (0, 0, 0, 0)
             pane = max(200, loc.winfo_width() or 360)
-            for child in tip.winfo_children():
-                try:
-                    child.configure(wraplength=min(pane, root.winfo_width() - 40))
-                except tk.TclError:
-                    pass
+            try:
+                label.configure(wraplength=min(pane, root.winfo_width() - 40))
+            except tk.TclError:
+                pass
             tip.update_idletasks()
             # s5: keep the tip inside the window's right edge.
             right = root.winfo_rootx() + root.winfo_width() - 4
@@ -2374,14 +2834,24 @@ class ResultView:
 
         place()
 
-    def _hide_loc_tip(self) -> None:
+    def _hide_loc_tip(self, *, destroy: bool = False) -> None:
+        self._cancel_tip_jobs()
         tip = getattr(self.app, "_loc_tip", None)
+        label = self._loc_tip_label
         if tip is not None:
             try:
-                tip.destroy()
+                if tip.winfo_exists():
+                    if destroy:
+                        tip.destroy()
+                    else:
+                        if label is not None and label.winfo_exists():
+                            label.configure(text="")
+                        tip.withdraw()
             except tk.TclError:
                 pass
-        self.app._loc_tip = None
+        if destroy:
+            self.app._loc_tip = None
+            self._loc_tip_label = None
         self.app._loc_tip_row = None
 
     def _fit_right_pane(self, parent, cat_box, tree, cat_scroll, loc, hf_rows=()) -> None:
@@ -2398,7 +2868,7 @@ class ResultView:
         hf_frames = {r.frame for r in hf_rows}
 
         def fit(_event=None) -> None:
-            if state["busy"] or not parent.winfo_exists():
+            if state["busy"] or not (parent.winfo_exists() and tree.winfo_exists()):
                 return
             avail = parent.winfo_height()
             if avail < 50:
@@ -2442,6 +2912,8 @@ class ResultView:
                         tree.see(sel[0])
                 elif cat_scroll.winfo_ismapped():
                     cat_scroll.pack_forget()
+            except tk.TclError:
+                pass
             finally:
                 state["busy"] = False
 
@@ -2675,8 +3147,9 @@ class ResultView:
                 if self._restore_banner is None or not self._restore_banner.winfo_exists():
                     if self._right_pane_frame is None or not self._right_pane_frame.winfo_exists():
                         return False
+                    anchor_box = self._loc_box if (self._loc_box is not None and self._loc_box.winfo_exists()) else self.loc_tree
                     restore = tk.Frame(self._right_pane_frame, bg="#fdf1e5")
-                    restore.pack(fill="x", before=self.loc_tree)
+                    restore.pack(fill="x", before=anchor_box)
                     btn = ttk.Button(
                         restore,
                         text=MSG_RESTORE.format(n=off),
@@ -3319,16 +3792,30 @@ CELL_PAD = 6
 
 def ellipsize(text: str, font, width: int) -> str:
     """``text`` cut to fit ``width`` pixels, ending in 「…」 when it was cut."""
+    actual = getattr(font, "actual", None)
+    try:
+        font_size = actual("size") if callable(actual) else None
+    except tk.TclError:
+        font_size = None
+    key = (text, str(font), font_size, width)
+    cached = _ELLIPSIZE_CACHE.get(key)
+    if cached is not None:
+        return cached
     if font.measure(text) <= width:
-        return text
-    lo, hi = 0, len(text)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if font.measure(text[:mid].rstrip() + "…") <= width:
-            lo = mid
-        else:
-            hi = mid - 1
-    return text[:lo].rstrip() + "…"
+        result = text
+    else:
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if font.measure(text[:mid].rstrip() + "…") <= width:
+                lo = mid
+            else:
+                hi = mid - 1
+        result = text[:lo].rstrip() + "…"
+    if len(_ELLIPSIZE_CACHE) >= _ELLIPSIZE_CACHE_MAX:
+        del _ELLIPSIZE_CACHE[next(iter(_ELLIPSIZE_CACHE))]
+    _ELLIPSIZE_CACHE[key] = result
+    return result
 
 
 def _hf_only_line(app) -> str:
