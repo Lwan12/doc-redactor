@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import inspect
 import io
 import json
 import os
@@ -1196,6 +1197,13 @@ def _union(rects):
     )
 
 
+def _supports_param(fn, name: str) -> bool:
+    try:
+        return name in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _scan_pdf_images(
     document,
     engine: RedactionEngine,
@@ -1251,23 +1259,95 @@ def _scan_pdf_images(
                 by_key[key] = image
                 unique_jobs.append((key, image, page_no, image_index))
 
-    # Phase 2: OCR + entity detection across unique pixel content hashes.
-    def _run_ocr(image: Image.Image, page_no: int, idx: int):
+    # Identify Case 2 visual keys on the main thread (PyMuPDF Document is not thread-safe).
+    want_qr = False
+    want_photo = False
+    want_visual = False
+    detect_visual_boxes = None
+    is_upright_ocr = None
+    detect_supports_orientations = False
+    analyze_supports_ocr_out = False
+    visual_needed_keys: set[tuple] = set()
+    if _ctx_out is not None and unique_jobs:
+        detectors = getattr(engine, "detectors", set()) or set()
+        if detectors:
+            from doc_redactor.detectors import PHOTO_NAME, QR_NAME, detect_visual_boxes as _detect_visual_boxes
+            from doc_redactor.image_redactor import _is_upright_ocr as _is_upright
+
+            want_qr = QR_NAME in detectors
+            want_photo = PHOTO_NAME in detectors
+            want_visual = want_qr or want_photo
+            if want_visual:
+                detect_visual_boxes = _detect_visual_boxes
+                is_upright_ocr = _is_upright
+                detect_supports_orientations = _supports_param(detect_visual_boxes, "orientations")
+                analyze_supports_ocr_out = _supports_param(analyze_image_entities, "_ocr_out")
+                decoded_xrefs = set(by_xref)
+                for page in document:
+                    if _cancelled(cancel):
+                        _mark_cancelled(scan)
+                        return
+                    infos = page.get_image_info(xrefs=True)
+                    if not infos:
+                        continue
+                    self_contained, infos = page_image_placements_self_contained(page, decoded_xrefs, {})
+                    if not self_contained:
+                        continue
+                    for info in infos:
+                        key, img_size = by_xref[info["xref"]]
+                        if min(img_size) >= 32:
+                            visual_needed_keys.add(key)
+
+    # Phase 2: single bounded wave fusing OCR + Case 2 visual detection per unique pixel hash.
+    def _run_job(image: Image.Image, page_no: int, idx: int, need_visual: bool):
         if _cancelled(cancel):
-            return None, None
+            return None, None, None, None
+        entities = None
+        ocr_err = None
+        ocr_box: dict | None = None
         try:
-            return _ocr_entities(image, engine, page_no, idx), None
+            if analyze_supports_ocr_out:
+                ocr_box = {}
+                entities = _ocr_entities(image, engine, page_no, idx, _ocr_out=ocr_box)
+            else:
+                entities = _ocr_entities(image, engine, page_no, idx)
         except PdfImageOcrFailed:
-            return None, "ocr_failed"
+            ocr_err = "ocr_failed"
         except Exception as exc:
-            return None, exc
+            ocr_err = exc
+        if _cancelled(cancel):
+            return entities, ocr_err, None, None
+        visual_items = None
+        visual_err = None
+        if need_visual and ocr_err is None and detect_visual_boxes is not None:
+            try:
+                is_upright = False
+                if ocr_box is not None:
+                    if "upright" in ocr_box:
+                        is_upright = bool(ocr_box["upright"])
+                    elif ocr_box.get("ocr_dict") is not None:
+                        is_upright = is_upright_ocr(ocr_box["ocr_dict"])
+                if detect_supports_orientations and is_upright:
+                    found = detect_visual_boxes(
+                        image, find_qr=want_qr, find_photo=want_photo, orientations=(0,)
+                    )
+                else:
+                    found = detect_visual_boxes(image, find_qr=want_qr, find_photo=want_photo)
+                visual_items = [(item.category, item.box) for item in found]
+            except Exception as exc:
+                visual_err = exc
+        return entities, ocr_err, visual_items, visual_err
 
     ocr_by_key: dict[tuple, list[dict]] = {}
     failed_keys: set[tuple] = set()
     fatal_by_key: dict[tuple, Exception] = {}
+    visual_by_key: dict[tuple, list[tuple[str, tuple[int, int, int, int]]]] = {}
+    visual_err_by_key: dict[tuple, Exception] = {}
     if len(unique_jobs) <= 1:
         for key, img, page_no, idx in unique_jobs:
-            entities, err = _run_ocr(img, page_no, idx)
+            entities, err, visual_items, visual_err = _run_job(
+                img, page_no, idx, key in visual_needed_keys
+            )
             if _cancelled(cancel):
                 _mark_cancelled(scan)
                 return
@@ -1277,18 +1357,29 @@ def _scan_pdf_images(
                 raise err
             else:
                 ocr_by_key[key] = entities
+                if visual_err is not None:
+                    visual_err_by_key[key] = visual_err
+                elif visual_items is not None:
+                    visual_by_key[key] = visual_items
     else:
         workers = min(os.cpu_count() or 4, 6, len(unique_jobs))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [(key, pool.submit(_run_ocr, img, page_no, idx)) for key, img, page_no, idx in unique_jobs]
+            futs = [
+                (key, pool.submit(_run_job, img, page_no, idx, key in visual_needed_keys))
+                for key, img, page_no, idx in unique_jobs
+            ]
             for key, fut in futs:
-                entities, err = fut.result()
+                entities, err, visual_items, visual_err = fut.result()
                 if err == "ocr_failed":
                     failed_keys.add(key)
                 elif err is not None:
                     fatal_by_key[key] = err
                 elif entities is not None:
                     ocr_by_key[key] = entities
+                    if visual_err is not None:
+                        visual_err_by_key[key] = visual_err
+                    elif visual_items is not None:
+                        visual_by_key[key] = visual_items
     if _cancelled(cancel):
         _mark_cancelled(scan)
         return
@@ -1356,12 +1447,22 @@ def _scan_pdf_images(
                 inline_seen_keys.add(key)
                 inline_unique.append((key, image, page.number + 1, image_index))
 
+    def _run_inline_ocr(image: Image.Image, page_no: int, idx: int):
+        if _cancelled(cancel):
+            return None, None
+        try:
+            return _ocr_entities(image, engine, page_no, idx), None
+        except PdfImageOcrFailed:
+            return None, "ocr_failed"
+        except Exception as exc:
+            return None, exc
+
     inline_ocr_by_key: dict[tuple, list[dict]] = {}
     inline_failed_keys: set[tuple] = set()
     inline_fatal_by_key: dict[tuple, Exception] = {}
     if len(inline_unique) <= 1:
         for key, img, page_no, idx in inline_unique:
-            entities, err = _run_ocr(img, page_no, idx)
+            entities, err = _run_inline_ocr(img, page_no, idx)
             if _cancelled(cancel):
                 _mark_cancelled(scan)
                 return
@@ -1374,7 +1475,10 @@ def _scan_pdf_images(
     else:
         workers = min(os.cpu_count() or 4, 6, len(inline_unique))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [(key, pool.submit(_run_ocr, img, page_no, idx)) for key, img, page_no, idx in inline_unique]
+            futs = [
+                (key, pool.submit(_run_inline_ocr, img, page_no, idx))
+                for key, img, page_no, idx in inline_unique
+            ]
             for key, fut in futs:
                 entities, err = fut.result()
                 if err == "ocr_failed":
@@ -1415,6 +1519,8 @@ def _scan_pdf_images(
         _ctx_out["by_key"] = by_key
         _ctx_out["skipped_xrefs"] = skipped_xrefs
         _ctx_out["skipped_keys"] = skipped_keys
+        _ctx_out["visual_by_key"] = visual_by_key
+        _ctx_out["visual_err_by_key"] = visual_err_by_key
 
 
 def _scan_pdf_visual_pages(
@@ -1500,24 +1606,38 @@ def _scan_pdf_visual_pages(
         # Case 3: fallback.
         page_plans.append((page_index, 3, infos, []))
 
-    # Run unique embedded-image visual detections (concurrently when >= 2 unique images).
+    # Reuse visual results computed in the fused _scan_pdf_images wave; only run missing keys.
+    visual_by_key = (_img_ctx or {}).get("visual_by_key")
+    visual_err_by_key = (_img_ctx or {}).get("visual_err_by_key") or {}
     visual_cache: dict[tuple, list[tuple[str, tuple[int, int, int, int]]]] = {}
     if want_visual and visual_needed_keys:
-        def _detect_key(key: tuple):
-            if _cancelled(cancel):
-                return []
-            found = detect_visual_boxes(by_key[key], find_qr=want_qr, find_photo=want_photo)
-            return [(item.category, item.box) for item in found]
-
-        if len(visual_needed_keys) == 1:
-            key = visual_needed_keys[0]
-            visual_cache[key] = _detect_key(key)
+        missing_keys: list[tuple] = []
+        if visual_by_key is not None:
+            for key in visual_needed_keys:
+                if key in visual_err_by_key:
+                    raise visual_err_by_key[key]
+                if key in visual_by_key:
+                    visual_cache[key] = visual_by_key[key]
+                else:
+                    missing_keys.append(key)
         else:
-            workers = min(os.cpu_count() or 4, 6, len(visual_needed_keys))
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futs = [(key, pool.submit(_detect_key, key)) for key in visual_needed_keys]
-                for key, fut in futs:
-                    visual_cache[key] = fut.result()
+            missing_keys = visual_needed_keys
+        if missing_keys:
+            def _detect_key(key: tuple):
+                if _cancelled(cancel):
+                    return []
+                found = detect_visual_boxes(by_key[key], find_qr=want_qr, find_photo=want_photo)
+                return [(item.category, item.box) for item in found]
+
+            if len(missing_keys) == 1:
+                key = missing_keys[0]
+                visual_cache[key] = _detect_key(key)
+            else:
+                workers = min(os.cpu_count() or 4, 6, len(missing_keys))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futs = [(key, pool.submit(_detect_key, key)) for key in missing_keys]
+                    for key, fut in futs:
+                        visual_cache[key] = fut.result()
 
     # Emit hits in strict page order on the main thread.
     for page_index, mode, infos, clusters in page_plans:
@@ -1633,9 +1753,16 @@ def _scan_pdf_visual_pages(
     scan.visual_pages = tuple(visual_pages)
 
 
-def _ocr_entities(image, engine: RedactionEngine, page_no: int, index: int) -> list[dict]:
+def _ocr_entities(
+    image, engine: RedactionEngine, page_no: int, index: int, *, _ocr_out: dict | None = None
+) -> list[dict]:
     """OCR one PDF image. An OCR error names the image instead of calling it unopenable."""
     def _analyze(img, eng):
+        if _ocr_out is not None:
+            try:
+                return analyze_image_entities(img, eng, visual=False, _ocr_out=_ocr_out)
+            except TypeError:
+                pass
         try:
             return analyze_image_entities(img, eng, visual=False)
         except TypeError:

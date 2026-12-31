@@ -7,6 +7,7 @@ not fit either, the box stays blank. A half-written label is never emitted.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import difflib
 import hashlib
 import io
@@ -721,7 +722,7 @@ def redact_text_placeholders(document, items, label, category_order: list[str] |
         page = document[page_index]
         fills: list[tuple] = []
         placed = False
-        glyphs = _GlyphIndex(_page_glyphs(page))
+        glyphs = None
         # Images and vector paths are not deleted, only covered by the white
         # fill; a box that meets one keeps its whole height (M1, PR #40).
         under_boxes: list[tuple[float, float, float, float]] = []
@@ -734,9 +735,10 @@ def redact_text_placeholders(document, items, label, category_order: list[str] |
             if r.x1 > r.x0 and r.y1 > r.y0:
                 under_boxes.append((float(r.x0), float(r.y0), float(r.x1), float(r.y1)))
         under_boxes.sort(key=lambda b: b[1])
-        trimmed: list[tuple] = []
+        prepared_jobs: list[tuple[list[tuple[pymupdf.Rect, bool]], str, str]] = []
+        non_under_boxes: list[tuple[float, float, float, float]] = []
         for rects, category, text in jobs:
-            usable = []
+            job_boxes: list[tuple[pymupdf.Rect, bool]] = []
             for rect in rects:
                 box = pymupdf.Rect(rect)
                 if box.is_empty or box.width <= 0 or box.height <= 0:
@@ -749,6 +751,17 @@ def redact_text_placeholders(document, items, label, category_order: list[str] |
                     if uy1 > by0 and ux0 < bx1 and ux1 > bx0:
                         hits_under = True
                         break
+                if not hits_under:
+                    non_under_boxes.append((bx0, by0, bx1, by1))
+                job_boxes.append((box, hits_under))
+            if job_boxes:
+                prepared_jobs.append((job_boxes, category, text))
+        if non_under_boxes:
+            glyphs = _page_glyphs_for_boxes(page, non_under_boxes)
+        trimmed: list[tuple] = []
+        for job_boxes, category, text in prepared_jobs:
+            usable = []
+            for box, hits_under in job_boxes:
                 if hits_under:
                     cut = box
                 else:
@@ -772,13 +785,26 @@ def redact_text_placeholders(document, items, label, category_order: list[str] |
             # A trimmed box that left a glyph of its own line behind is redone
             # with the whole box: never keep hit text to save a neighbour.
             _redo_trimmed(page, trimmed)
+        batch_shape = (
+            page.new_shape()
+            if (_write_choice is _ORIG_WRITE_CHOICE and _commit_textbox is _ORIG_COMMIT_TEXTBOX)
+            else None
+        )
+        batch_dirty = False
         for box, full, code, title in fills:
-            kind = _write_choice(page, box, full, code)
+            if batch_shape is not None:
+                kind, wrote = _write_choice_on_shape(batch_shape, box, full, code)
+                if wrote:
+                    batch_dirty = True
+            else:
+                kind = _write_choice(page, box, full, code)
             if kind == "short":
                 stats.short_count += 1
                 stats.used.append((code, title, full))
             elif kind == "blank":
                 stats.blank_count += 1
+        if batch_dirty:
+            batch_shape.commit()
     return stats
 
 
@@ -837,8 +863,120 @@ class _GlyphIndex:
         return [self.items[index] for index in sorted(found)]
 
 
+class _FastGlyphIndex:
+    """Filtered glyphs stored as plain 5-tuples ``(x0, y0, x1, y1, line_no)`` on a coarse grid."""
+
+    STEP_Y = 4.0
+    STEP_X = 24.0
+
+    def __init__(self, glyphs: list[tuple[float, float, float, float, int]]):
+        self.items = glyphs
+        self.cells: dict[tuple[int, int], list[int]] = {}
+        step_y = self.STEP_Y
+        step_x = self.STEP_X
+        cells = self.cells
+        for index, (x0, y0, x1, y1, _line_no) in enumerate(glyphs):
+            ky0 = int(y0 // step_y)
+            ky1 = int(y1 // step_y)
+            kx0 = int(x0 // step_x)
+            kx1 = int(x1 // step_x)
+            for ky in range(ky0, ky1 + 1):
+                for kx in range(kx0, kx1 + 1):
+                    key = (ky, kx)
+                    bucket = cells.get(key)
+                    if bucket is None:
+                        cells[key] = [index]
+                    else:
+                        bucket.append(index)
+
+    def near(self, box) -> list[tuple[float, float, float, float, int]]:
+        """Each glyph 5-tuple that may meet ``box`` (one cell of slack), once, in order."""
+        if not self.items:
+            return []
+        x0, y0, x1, y1 = box[0], box[1], box[2], box[3]
+        step_y = self.STEP_Y
+        step_x = self.STEP_X
+        cells = self.cells
+        found: set[int] = set()
+        for ky in range(int(y0 // step_y) - 1, int(y1 // step_y) + 2):
+            for kx in range(int(x0 // step_x) - 1, int(x1 // step_x) + 2):
+                bucket = cells.get((ky, kx))
+                if bucket is not None:
+                    found.update(bucket)
+        if not found:
+            return []
+        items = self.items
+        return [items[index] for index in sorted(found)]
+
+
+def _merge_y_intervals(target_boxes, margin: float = 2.0) -> tuple[list[float], list[float]]:
+    """Merge sorted ``[by0 - margin, by1 + margin]`` intervals into disjoint ``(starts, ends)``."""
+    raw = sorted((float(b[1]) - margin, float(b[3]) + margin) for b in target_boxes)
+    if not raw:
+        return [], []
+    starts = [raw[0][0]]
+    ends = [raw[0][1]]
+    for s, e in raw[1:]:
+        if s <= ends[-1]:
+            if e > ends[-1]:
+                ends[-1] = e
+        else:
+            starts.append(s)
+            ends.append(e)
+    return starts, ends
+
+
+def _page_glyphs_for_boxes(page, target_boxes) -> _FastGlyphIndex:
+    """Build a ``_FastGlyphIndex`` keeping only visible glyphs on lines overlapping ``target_boxes``."""
+    if not target_boxes:
+        return _FastGlyphIndex([])
+    starts, ends = _merge_y_intervals(target_boxes, margin=2.0)
+    out: list[tuple[float, float, float, float, int]] = []
+    line_no = 0
+    page_rect = page.rect
+    page_h = float(page_rect.height)
+    band_h = sum(e - s for s, e in zip(starts, ends))
+    use_clip = page.rotation == 0 and len(starts) <= 12 and page_h > 0 and band_h < page_h * 0.5
+    if use_clip:
+        rx0 = min(float(page_rect.x0), min(float(b[0]) for b in target_boxes) - 2.0)
+        rx1 = max(float(page_rect.x1), max(float(b[2]) for b in target_boxes) + 2.0)
+        raw_sources = (
+            page.get_text("rawdict", clip=pymupdf.Rect(rx0, s, rx1, e))
+            for s, e in zip(starts, ends)
+        )
+    else:
+        raw_sources = (page.get_text("rawdict"),)
+    for raw in raw_sources:
+        for block in raw.get("blocks", ()):
+            lines = block.get("lines", ())
+            if not lines:
+                continue
+            bb = block.get("bbox")
+            if bb is not None:
+                idx = bisect_right(starts, bb[3]) - 1
+                if idx < 0 or ends[idx] < bb[1]:
+                    line_no += len(lines)
+                    continue
+            for line in lines:
+                line_no += 1
+                lb = line.get("bbox")
+                if lb is not None:
+                    idx = bisect_right(starts, lb[3]) - 1
+                    if idx < 0 or ends[idx] < lb[1]:
+                        continue
+                for span in line.get("spans", ()):
+                    for ch in span.get("chars", ()):
+                        c = ch.get("c")
+                        if not c or c == " " or not c.strip():
+                            continue
+                        x0, y0, x1, y1 = ch["bbox"]
+                        if x1 > x0 and y1 > y0:
+                            out.append((x0, y0, x1, y1, line_no))
+    return _FastGlyphIndex(out)
+
+
 def _near(glyphs, box):
-    return glyphs.near(box) if isinstance(glyphs, _GlyphIndex) else glyphs
+    return glyphs.near(box) if isinstance(glyphs, (_GlyphIndex, _FastGlyphIndex)) else glyphs
 
 
 def _centre_in(glyph: pymupdf.Rect, box: pymupdf.Rect) -> bool:
@@ -850,11 +988,21 @@ def _centre_in(glyph: pymupdf.Rect, box: pymupdf.Rect) -> bool:
 def _own_line(box: pymupdf.Rect, glyphs) -> int | None:
     """The rawdict line the hit box was built from: the line of the glyph
     inside it whose top and bottom match the box best."""
+    bx0, by0, bx1, by1 = box.x0, box.y0, box.x1, box.y1
     best, score = None, None
+    if isinstance(glyphs, _FastGlyphIndex):
+        for gx0, gy0, gx1, gy1, line_no in glyphs.near(box):
+            cx = (gx0 + gx1) * 0.5
+            cy = (gy0 + gy1) * 0.5
+            if bx0 <= cx <= bx1 and by0 <= cy <= by1:
+                diff = abs(gy0 - by0) + abs(gy1 - by1)
+                if score is None or diff < score:
+                    best, score = line_no, diff
+        return best
     for glyph, line_no in _near(glyphs, box):
         if not _centre_in(glyph, box):
             continue
-        diff = abs(glyph.y0 - box.y0) + abs(glyph.y1 - box.y1)
+        diff = abs(glyph.y0 - by0) + abs(glyph.y1 - by1)
         if score is None or diff < score:
             best, score = line_no, diff
     return best
@@ -866,43 +1014,72 @@ def _redaction_box(box: pymupdf.Rect, glyphs) -> pymupdf.Rect:
     own = _own_line(box, glyphs)
     if own is None:
         return box
-    y0, y1 = box.y0, box.y1
-    mid = (box.y0 + box.y1) / 2
-    for glyph, line_no in _near(glyphs, box):
-        if line_no == own:
-            continue
-        if min(glyph.x1, box.x1) <= max(glyph.x0, box.x0):
-            continue
-        if min(glyph.y1, y1) <= max(glyph.y0, y0):
-            continue
-        if (glyph.y0 + glyph.y1) / 2 >= mid:
-            y1 = min(y1, glyph.y0)
-        else:
-            y0 = max(y0, glyph.y1)
-    if (y0, y1) == (box.y0, box.y1):
+    bx0, by0, bx1, by1 = box.x0, box.y0, box.x1, box.y1
+    y0, y1 = by0, by1
+    mid = (by0 + by1) * 0.5
+    if isinstance(glyphs, _FastGlyphIndex):
+        for gx0, gy0, gx1, gy1, line_no in glyphs.near(box):
+            if line_no == own:
+                continue
+            if (gx1 if gx1 < bx1 else bx1) <= (gx0 if gx0 > bx0 else bx0):
+                continue
+            if (gy1 if gy1 < y1 else y1) <= (gy0 if gy0 > y0 else y0):
+                continue
+            if (gy0 + gy1) * 0.5 >= mid:
+                if gy0 < y1:
+                    y1 = gy0
+            else:
+                if gy1 > y0:
+                    y0 = gy1
+    else:
+        for glyph, line_no in _near(glyphs, box):
+            if line_no == own:
+                continue
+            if min(glyph.x1, bx1) <= max(glyph.x0, bx0):
+                continue
+            if min(glyph.y1, y1) <= max(glyph.y0, y0):
+                continue
+            if (glyph.y0 + glyph.y1) / 2 >= mid:
+                y1 = min(y1, glyph.y0)
+            else:
+                y0 = max(y0, glyph.y1)
+    if (y0, y1) == (by0, by1):
         return box
-    core0 = box.y0 + _CORE * box.height
-    core1 = box.y1 - _CORE * box.height
+    core0 = by0 + _CORE * box.height
+    core1 = by1 - _CORE * box.height
     if min(y1, core1) - max(y0, core0) < _MIN_CORE_OVERLAP:
         return box
-    return pymupdf.Rect(box.x0, y0, box.x1, y1)
+    return pymupdf.Rect(bx0, y0, bx1, y1)
 
 
 def _hit_glyphs(box: pymupdf.Rect, glyphs) -> list[pymupdf.Rect]:
     """Glyph boxes of the hit itself: its own line, centre inside the box."""
     own = _own_line(box, glyphs)
+    if isinstance(glyphs, _FastGlyphIndex):
+        bx0, by0, bx1, by1 = box.x0, box.y0, box.x1, box.y1
+        return [
+            pymupdf.Rect(gx0, gy0, gx1, gy1)
+            for gx0, gy0, gx1, gy1, line_no in glyphs.near(box)
+            if line_no == own and bx0 <= (gx0 + gx1) * 0.5 <= bx1 and by0 <= (gy0 + gy1) * 0.5 <= by1
+        ]
     return [glyph for glyph, line_no in _near(glyphs, box) if line_no == own and _centre_in(glyph, box)]
 
 
-def _same_box(a: pymupdf.Rect, b: pymupdf.Rect, tol: float = 0.25) -> bool:
-    return all(abs(u - v) <= tol for u, v in zip(a, b))
+def _same_box(a, b, tol: float = 0.25) -> bool:
+    return (
+        abs(a[0] - b[0]) <= tol
+        and abs(a[1] - b[1]) <= tol
+        and abs(a[2] - b[2]) <= tol
+        and abs(a[3] - b[3]) <= tol
+    )
 
 
 def _redo_trimmed(page, trimmed) -> None:
     again = []
-    remaining = _GlyphIndex(_page_glyphs(page))
+    target_boxes = [mine for _box, hit_glyphs in trimmed for mine in hit_glyphs]
+    remaining = _page_glyphs_for_boxes(page, target_boxes)
     for box, hit_glyphs in trimmed:
-        if any(_same_box(glyph, mine) for mine in hit_glyphs for glyph, _line in remaining.near(mine)):
+        if any(_same_box(glyph, mine) for mine in hit_glyphs for glyph in remaining.near(mine)):
             again.append(box)
     for box in again:
         page.add_redact_annot(box, fill=(1, 1, 1), cross_out=False)
@@ -921,6 +1098,27 @@ def _write_choice(page, rect, full: str, short: str) -> str:
         if _commit_textbox(page, rect, text, size, _font_for(text)):
             return kind
     return "blank"
+
+
+def _write_choice_on_shape(shape, rect, full: str, short: str) -> tuple[str, bool]:
+    """Full label, then short code, then blank on a shared Shape. Returns (kind, wrote)."""
+    for kind, text in (("full", full), ("short", short)):
+        if not text:
+            continue
+        size = fitted_fontsize(rect, text)
+        if size is None:
+            continue
+        leftover = shape.insert_textbox(
+            rect,
+            text,
+            fontsize=size,
+            fontname=_font_for(text),
+            color=(0, 0, 0),
+            align=pymupdf.TEXT_ALIGN_LEFT,
+        )
+        if leftover >= 0:
+            return kind, True
+    return "blank", False
 
 
 def fill_placeholder(page, rect, text: str, *, min_size: float = MIN_PLACEHOLDER_SIZE) -> bool:
@@ -951,6 +1149,10 @@ def _commit_textbox(page, rect, text: str, fontsize: float, fontname: str) -> bo
         return False
     shape.commit()
     return True
+
+
+_ORIG_WRITE_CHOICE = _write_choice
+_ORIG_COMMIT_TEXTBOX = _commit_textbox
 
 
 def _font_runs(text: str):
