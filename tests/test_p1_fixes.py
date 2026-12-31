@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 import threading
 import time
 import tkinter as tk
@@ -106,6 +108,8 @@ def _find_button(widget, label: str):
 
 @pytest.fixture
 def gui(tmp_path: Path, monkeypatch):
+    if sys.platform == "win32" and not os.environ.get("DOC_REDACTOR_GUI_TESTS"):
+        pytest.skip("window geometry tests run under xvfb (set DOC_REDACTOR_GUI_TESTS=1 to force)")
     monkeypatch.setenv("DOC_REDACTOR_HOME", str(tmp_path / "home"))
     try:
         root, dnd = create_root()
@@ -1177,30 +1181,63 @@ def test_rel15_on_close_cleans_resources(gui: App, monkeypatch):
 def test_rel16_prompt_dialog_status_var_and_return_binding(gui: App):
     app = gui
     status = tk.StringVar(value="")
-    seen = {}
+    seen: dict = {}
+
+    def _close_stray_dialogs() -> None:
+        for child in app.root.winfo_children():
+            if isinstance(child, tk.Toplevel):
+                try:
+                    child.destroy()
+                except tk.TclError:
+                    pass
 
     def drive():
-        top = next(w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel))
-        top.update_idletasks()
-        # Trigger stay action updates status_var live while keeping dialog open.
-        open_btn = _find_button(top, "打开保存位置")
-        assert open_btn is not None
-        open_btn.invoke()
-        top.update_idletasks()
-        seen["status"] = status.get()
-        assert top.bind("<Return>")
-        top.event_generate("<Return>")
+        top = None
+        try:
+            top = next(w for w in app.root.winfo_children() if isinstance(w, tk.Toplevel))
+            top.update_idletasks()
+            # Trigger stay action updates status_var live while keeping dialog open.
+            open_btn = _find_button(top, "打开保存位置")
+            assert open_btn is not None
+            open_btn.invoke()
+            top.update_idletasks()
+            seen["status"] = status.get()
+            assert top.bind("<Return>")
+            top.event_generate("<Return>")
+        except Exception as exc:
+            seen["err"] = exc
+        finally:
+            if top is not None:
+                try:
+                    if top.winfo_exists():
+                        top.destroy()
+                except tk.TclError:
+                    pass
 
-    app.root.after(50, drive)
-    res = dialogs.prompt_dialog(
-        app.root,
-        "配置损坏",
-        "已改用默认规则。",
-        [("打开保存位置", "open", "normal"), ("知道了", "ok", "primary")],
-        focus="ok",
-        stay_values=("open",),
-        on_stay=lambda _v: status.set("已复制路径"),
-        status_var=status,
-    )
+    def watchdog():
+        seen.setdefault("err", TimeoutError("prompt_dialog wait_window timed out"))
+        _close_stray_dialogs()
+
+    drive_id = app.root.after(50, drive)
+    watchdog_id = app.root.after(3000, watchdog)
+    try:
+        res = dialogs.prompt_dialog(
+            app.root,
+            "配置损坏",
+            "已改用默认规则。",
+            [("打开保存位置", "open", "normal"), ("知道了", "ok", "primary")],
+            focus="ok",
+            stay_values=("open",),
+            on_stay=lambda _v: status.set("已复制路径"),
+            status_var=status,
+        )
+    finally:
+        for job in (drive_id, watchdog_id):
+            try:
+                app.root.after_cancel(job)
+            except tk.TclError:
+                pass
+        _close_stray_dialogs()
+    assert "err" not in seen, repr(seen.get("err"))
     assert seen["status"] == "已复制路径"
     assert res == "ok"

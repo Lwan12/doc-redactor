@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 import time
 import tkinter as tk
 from pathlib import Path
@@ -71,6 +73,8 @@ def _find_button(widget, label: str):
 
 @pytest.fixture
 def gui(tmp_path: Path, monkeypatch):
+    if sys.platform == "win32" and not os.environ.get("DOC_REDACTOR_GUI_TESTS"):
+        pytest.skip("window geometry tests run under xvfb (set DOC_REDACTOR_GUI_TESTS=1 to force)")
     monkeypatch.setenv("DOC_REDACTOR_HOME", str(tmp_path / "home"))
     try:
         root, dnd = create_root()

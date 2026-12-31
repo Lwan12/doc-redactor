@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import threading
 import time
 import tkinter as tk
@@ -65,6 +67,8 @@ def _pump_until(app: App, predicate, timeout: float = 5.0) -> None:
 
 @pytest.fixture
 def gui(tmp_path: Path, monkeypatch):
+    if sys.platform == "win32" and not os.environ.get("DOC_REDACTOR_GUI_TESTS"):
+        pytest.skip("window geometry tests run under xvfb (set DOC_REDACTOR_GUI_TESTS=1 to force)")
     monkeypatch.setenv("DOC_REDACTOR_HOME", str(tmp_path / "home"))
     try:
         root, dnd = create_root()
@@ -856,6 +860,8 @@ def test_ux06_desktop_client_area_clamps_small_laptop(monkeypatch):
     assert _desktop_client_area(_LaptopRoot()) == (1280, 640, 0, 0)
 
     monkeypatch.setattr("doc_redactor.gui.app._desktop_client_area", lambda _r: (1100, 600, 0, 25))
+    if sys.platform == "win32" and not os.environ.get("DOC_REDACTOR_GUI_TESTS"):
+        return
     try:
         root, dnd = create_root()
     except Exception as exc:
