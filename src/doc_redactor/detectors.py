@@ -505,7 +505,7 @@ def _yunet_multiscale_bgr(bgr, *, score: float, model_path: str | None) -> list[
     # small render can hide faces that need more pixels.
     if short >= 1400:
         scales.append(0.5)
-    if short <= 550:
+    if max(width, height) <= 600:
         scales.append(2.0)
     for scale in scales:
         work = _resize_array(bgr, scale)
@@ -603,7 +603,12 @@ def _mosaic_or_slot_boxes(image: Image.Image) -> list[tuple[int, int, int, int]]
     return _mosaic_or_slot_boxes_bgr(_to_bgr_array(image))
 
 
-def detect_photo_boxes(image: Image.Image, *, model_path: str | None = None) -> list[tuple[int, int, int, int]]:
+def detect_photo_boxes(
+    image: Image.Image,
+    *,
+    model_path: str | None = None,
+    orientations: tuple[int, ...] = _ROTATIONS,
+) -> list[tuple[int, int, int, int]]:
     """Offline YuNet face boxes, expanded to cover the ID photograph.
 
     Also retries 90/180/270° (visually rotated scans), a second scale, and a
@@ -619,7 +624,7 @@ def detect_photo_boxes(image: Image.Image, *, model_path: str | None = None) -> 
     faces = []
     angle = 0
     rotated_work = work_bgr
-    for angle in _ROTATIONS:
+    for angle in orientations:
         rotated_work = _rotate_array(work_bgr, angle) if angle else work_bgr
         candidates = _yunet_multiscale_bgr(rotated_work, score=_YUNET_SCORE, model_path=model_path)
         rh, rw = rotated_work.shape[0], rotated_work.shape[1]
@@ -630,11 +635,11 @@ def detect_photo_boxes(image: Image.Image, *, model_path: str | None = None) -> 
         # Expand in portrait orientation so the shoulder margin follows the scan.
         expanded = [
             mapped
-            for box in _expand_photos_bgr(rotated_work, faces)
+            for box in _expand_photos_bgr(rotated_work, faces, orientations=orientations)
             if (mapped := map_box_from_rotated(box, angle, work_w, work_h))
         ]
     else:
-        expanded = _expand_photos_bgr(work_bgr, faces)
+        expanded = _expand_photos_bgr(work_bgr, faces, orientations=orientations)
     if scale < 1:
         return [
             mapped
@@ -644,7 +649,7 @@ def detect_photo_boxes(image: Image.Image, *, model_path: str | None = None) -> 
     return expanded
 
 
-def _expand_photos_bgr(bgr, faces):
+def _expand_photos_bgr(bgr, faces, *, orientations: tuple[int, ...] = _ROTATIONS):
     height, width = bgr.shape[0], bgr.shape[1]
     expanded: list[tuple[int, int, int, int]] = []
     for face in faces:
@@ -670,9 +675,12 @@ def _expand_photos_bgr(bgr, faces):
         if grown:
             expanded.append(grown)
     if not expanded:
-        expanded.extend(_mosaic_or_slot_boxes_bgr(bgr))
+        if 0 in orientations:
+            expanded.extend(_mosaic_or_slot_boxes_bgr(bgr))
         if not expanded:
-            for angle in _ROTATIONS[1:]:
+            for angle in orientations:
+                if angle == 0:
+                    continue
                 rotated = _rotate_array(bgr, angle)
                 for box in _mosaic_or_slot_boxes_bgr(rotated):
                     mapped = map_box_from_rotated(box, angle, width, height)
@@ -688,14 +696,18 @@ def _expand_photos(image, faces):
 
 
 def detect_visual_boxes(
-    image: Image.Image, *, find_qr: bool = False, find_photo: bool = False
+    image: Image.Image,
+    *,
+    find_qr: bool = False,
+    find_photo: bool = False,
+    orientations: tuple[int, ...] = _ROTATIONS,
 ) -> list[PixelBox]:
     found: list[PixelBox] = []
     if find_qr:
         for index, box in enumerate(detect_qr_boxes(image), start=1):
             found.append(PixelBox(box=box, category=QR_NAME, label=f"二维码 #{index}"))
     if find_photo:
-        for index, box in enumerate(detect_photo_boxes(image), start=1):
+        for index, box in enumerate(detect_photo_boxes(image, orientations=orientations), start=1):
             found.append(PixelBox(box=box, category=PHOTO_NAME, label=f"证件照 #{index}"))
     return found
 
