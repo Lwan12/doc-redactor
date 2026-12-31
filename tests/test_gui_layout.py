@@ -2225,6 +2225,35 @@ def test_rule_settings_reachable_when_rules_overflow(large_type_rule_step):
     assert app.screen == "rules"
 
 
+def test_rule_settings_reachable_after_font_resize_no_oscillation(gui):
+    """Regression: resizing fonts must not trigger summary-label <-> column-1 width oscillation."""
+    app = gui
+    root = app.root
+    fonts = [app.fonts[key] for key in ("ui", "small")]
+    sizes = [font.cget("size") for font in fonts]
+    try:
+        app.apply_shoot_state("main-files")
+        for font, size in zip(fonts, sizes):
+            font.configure(size=2 * size)
+        app.go_rules_step()
+        _settle(app)
+        for font, size in zip(fonts, sizes):
+            font.configure(size=size)
+        app.apply_shoot_state("main-empty")
+        root.update_idletasks()
+        root.update()
+        app.apply_shoot_state("main-rules")
+        _settle(app)
+        summary_label = app.main_view._rules_count_lbl
+        assert summary_label is not None and summary_label.winfo_exists()
+        assert summary_label.winfo_reqwidth() <= summary_label.master.winfo_width()
+        assert summary_label.winfo_height() >= summary_label.winfo_reqheight()
+        assert _inside(summary_label, app.root)
+    finally:
+        for font, size in zip(fonts, sizes):
+            font.configure(size=size)
+
+
 def test_output_prefix_footer_is_visible_at_1440x900(gui):
     """#68: 选文件页页脚「输出前缀」在 1440×900 下不被下一步按钮挡住。"""
     from tkinter import ttk

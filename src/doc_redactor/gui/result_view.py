@@ -3038,6 +3038,8 @@ class ResultView:
         def fit(_event=None) -> None:
             if state["busy"] or not (parent.winfo_exists() and tree.winfo_exists()):
                 return
+            if not self.frame.winfo_manager():
+                return
             avail = parent.winfo_height()
             if avail < 50 or avail == state["last_avail"]:
                 return

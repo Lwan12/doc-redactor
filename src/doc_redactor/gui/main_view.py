@@ -435,8 +435,8 @@ class MainView:
         wrap_w = 264
         try:
             parent_w = self._rules_count_lbl.master.winfo_width()
-            if parent_w > 224:
-                wrap_w = max(220, parent_w - 4)
+            if parent_w > 228:
+                wrap_w = max(220, parent_w - 8)
         except tk.TclError:
             pass
         self._rules_count_lbl.configure(text="\n".join(wrap_lines(summary_text, wrap_w, measure_small)))
@@ -1223,6 +1223,7 @@ class MainView:
         summary_label = tk.Label(
             foot_inner,
             text="\n".join(wrap_lines(summary_text, 264, measure_small)),
+            width=1,
             bg=BG_SURFACE,
             fg=INK2,
             font=fonts["small"],
@@ -1234,11 +1235,19 @@ class MainView:
         self._rules_count_lbl = summary_label
         ttk.Button(foot_inner, text="规则设置…", command=self.app.show_rules, state=state).pack(anchor="w")
 
+        last_summary_wrap: list[tuple[int, str] | None] = [None]
+
         def sync_summary_wrap(event, lbl=summary_label) -> None:
-            avail = max(220, event.width - 4)
+            if event.widget is not foot_inner or not lbl.winfo_exists() or event.width <= 20:
+                return
+            avail = max(220, event.width - 8)
             text = getattr(lbl, "logical_text", "")
             if not text:
                 return
+            key = (avail, text)
+            if last_summary_wrap[0] == key:
+                return
+            last_summary_wrap[0] = key
             wrapped = "\n".join(wrap_lines(text, avail, measure_small))
             if lbl.cget("text") != wrapped:
                 lbl.configure(text=wrapped)
@@ -1258,13 +1267,20 @@ class MainView:
         self._rule_list_body = body
         self._rule_options(body, fonts, running, measure_small)
 
+        last_sr: list[tuple[int, int, int, int] | None] = [None]
+
         def update_scrollregion() -> None:
+            if not (viewport.winfo_exists() and body.winfo_exists()):
+                return
             req_w = max(viewport.winfo_width(), body.winfo_reqwidth())
             req_h = max(body.winfo_height(), body.winfo_reqheight())
-            viewport.configure(scrollregion=(0, 0, req_w, req_h))
+            sr = (0, 0, req_w, req_h)
+            if last_sr[0] != sr:
+                last_sr[0] = sr
+                viewport.configure(scrollregion=sr)
 
         def size_content(event):
-            if event.widget is not body:
+            if event.widget is not body or not (viewport.winfo_exists() and body.winfo_exists()):
                 return
             req_w = body.winfo_reqwidth()
             wanted_w = max(276, min(req_w, 420))
@@ -1273,7 +1289,7 @@ class MainView:
             update_scrollregion()
 
         def sync_viewport(event):
-            if event.widget is not viewport:
+            if event.widget is not viewport or not (viewport.winfo_exists() and body.winfo_exists()):
                 return
             target_w = max(event.width, 276)
             current_w = int(float(viewport.itemcget(window_id, "width") or 0))
