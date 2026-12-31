@@ -5,7 +5,9 @@ from __future__ import annotations
 import errno
 import io
 import json
+import os
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
@@ -47,13 +49,18 @@ from doc_redactor.pdf_redactor import (
     UnlocatedText,
     append_legend,
     clear_pdf_hidden,
+    detect_qr_in_clips,
     find_page_hits,
+    has_qr_like_drawings,
+    image_content_key,
     inline_boxes_to_rects,
     inline_images,
     locate_text_hits,
     legend_lines,
+    page_image_placements_self_contained,
     page_textpage,
     paint_inline_images,
+    pixel_boxes_to_placement_rects,
     replace_xref_image,
     skipped_image_rects,
     pdf_image_block_reason,
@@ -512,34 +519,165 @@ def scan_paths(
     detail=None,
 ) -> list[FileScan]:
     ids = IdGen()
-    results: list[FileScan] = []
-    for index, path in enumerate(paths):
-        target = Path(path)
-        if cancel is not None and cancel.is_set():
-            leftover = FileScan(
-                path=target,
-                kind=file_kind(target) or "",
-                status="cancelled",
-                size_label=size_label(target) if target.exists() else "",
-            )
-            results.append(leftover)
-            continue
-        if progress is not None:
-            progress(index, target, "running")
-        file_detail = (lambda text, _i=index, _p=target: detail(_i, _p, text)) if detail is not None else None
-        results.append(scan_path(target, engine, ids, remove_hf=remove_hf, cancel=cancel, detail=file_detail))
-        if progress is not None:
-            progress(index, target, results[-1].status)
+    targets = [Path(path) for path in paths]
+    if len(targets) <= 1 or _cancelled(cancel):
+        results: list[FileScan] = []
+        for index, target in enumerate(targets):
+            if cancel is not None and cancel.is_set():
+                leftover = FileScan(
+                    path=target,
+                    kind=file_kind(target) or "",
+                    status="cancelled",
+                    size_label=size_label(target) if target.exists() else "",
+                )
+                results.append(leftover)
+                continue
+            if progress is not None:
+                progress(index, target, "running")
+            file_detail = (lambda text, _i=index, _p=target: detail(_i, _p, text)) if detail is not None else None
+            results.append(scan_path(target, engine, ids, remove_hf=remove_hf, cancel=cancel, detail=file_detail))
+            if progress is not None:
+                progress(index, target, results[-1].status)
+        return results
+
+    def _run_one(target: Path) -> tuple[FileScan, list[str]]:
+        msgs: list[str] = []
+        collector = msgs.append if detail is not None else None
+        scanned = scan_path(target, engine, IdGen(), remove_hf=remove_hf, cancel=cancel, detail=collector)
+        return scanned, msgs
+
+    results = []
+    workers = min(os.cpu_count() or 4, 4, len(targets))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_run_one, target) for target in targets]
+        for index, (target, future) in enumerate(zip(targets, futures)):
+            if _cancelled(cancel):
+                for pending in futures[index:]:
+                    pending.cancel()
+                results.append(
+                    FileScan(
+                        path=target,
+                        kind=file_kind(target) or "",
+                        status="cancelled",
+                        size_label=size_label(target) if target.exists() else "",
+                    )
+                )
+                continue
+            if progress is not None:
+                progress(index, target, "running")
+            scanned, msgs = future.result()
+            if detail is not None:
+                for msg in msgs:
+                    detail(index, target, msg)
+            for hit in scanned.hits:
+                hit.hit_id = ids.next()
+            results.append(scanned)
+            if progress is not None:
+                progress(index, target, scanned.status)
     return results
 
 
-def sequenced_path(path: Path) -> Path:
+def sequenced_path(path: Path, reserved: set[Path] | None = None) -> Path:
     n = 2
     while True:
         candidate = path.with_name(f"{path.stem}-{n}{path.suffix}")
-        if not candidate.exists():
+        if not candidate.exists() and (reserved is None or candidate not in reserved):
             return candidate
         n += 1
+
+
+def _execute_write_job(
+    scan: FileScan,
+    dest: Path,
+    standard: Path,
+    file_prefix: str,
+    destination: Path,
+    mapping: dict[str, str],
+    engine: RedactionEngine | None,
+    add_watermark: bool,
+    cancel: Event | None = None,
+) -> tuple[WriteResult, str]:
+    if _cancelled(cancel):
+        return (
+            WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True),
+            "cancelled",
+        )
+    try:
+        counts = write_scan(scan, dest, replacements=mapping, engine=engine, add_watermark=add_watermark)
+    except Exception as exc:
+        # A failed write must not leave a half file that a retry would
+        # mistake for "already written".
+        try:
+            dest.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return (
+            WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, error=str(exc)),
+            "fail",
+        )
+    problem = check_written(
+        dest,
+        lambda: _leftovers_after_write(scan, dest, mapping, engine, counts),
+        tagged=lambda: dest.suffix.lower() == ".pdf"
+        and _leftovers_after_write(scan, dest, mapping, engine, counts, ignore_tagged=True) == 0,
+    )
+    if problem is not None:
+        return (
+            WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, error=problem[1]),
+            "fail",
+        )
+    if engine is not None and scan.kind in (KIND_WORD, KIND_PDF):
+        labels = set(mapping.values()) | {engine.label(hit.category) for hit in scan.hits}
+        labels |= {redaction_label(hit.category) for hit in scan.hits}
+        try:
+            gate_output(
+                dest,
+                engine,
+                kept=[hit.text for hit in scan.hits if not hit.enabled],
+                labels=sorted(labels),
+                source=scan.path,
+            )
+        except LeakedText as exc:
+            return (
+                WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, error=str(exc)),
+                "fail",
+            )
+    if dest == standard:
+        report_path = report_for(
+            scan.path, destination, partial=bool(scan.skipped_images), prefix=file_prefix
+        )
+    else:
+        report_path = dest.with_name(f"{dest.stem}.report.json")
+    try:
+        write_report(report_path, counts)
+        write_partial_warning(dest, scan.skipped_images)
+    except OSError as exc:
+        dest.unlink(missing_ok=True)
+        report_path.unlink(missing_ok=True)
+        return (
+            WriteResult(
+                path=scan.path,
+                dest=None,
+                report=None,
+                counts={},
+                skipped=True,
+                error=write_os_error_message(exc),
+            ),
+            "fail",
+        )
+    return (
+        WriteResult(
+            path=scan.path,
+            dest=dest,
+            report=report_path,
+            counts=counts,
+            short_count=int(getattr(counts, "short_count", 0) or 0),
+            blank_count=int(getattr(counts, "blank_count", 0) or 0),
+            hf_removed=scan.hf_active,
+            skipped_images=list(scan.skipped_images),
+        ),
+        "done",
+    )
 
 
 def write_scans(
@@ -563,23 +701,21 @@ def write_scans(
     except ValueError as exc:
         return blocked_write_results(scans, str(exc))
     mapping = replacements or {}
-    written: list[WriteResult] = []
+
+    # Plan each scan on the main thread so reserved sequenced names never collide.
+    planned: list[tuple[int, FileScan, WriteResult | None, str, tuple[Path, Path, str] | None]] = []
+    reserved: set[Path] = set()
+    writable_dests: list[Path] = []
     for index, scan in enumerate(scans):
-        if _cancelled(cancel):
-            break
         if scan.status == "fail":
             result = WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, error=scan.error)
-            written.append(result)
-            if progress is not None:
-                progress(index, scan.path, "fail" if result.error else "done")
+            planned.append((index, scan, result, "fail" if result.error else "done", None))
             continue
         if scan.blocked_reason:
             result = WriteResult(
                 path=scan.path, dest=None, report=None, counts={}, skipped=True, error=scan.blocked_reason
             )
-            written.append(result)
-            if progress is not None:
-                progress(index, scan.path, "fail")
+            planned.append((index, scan, result, "fail", None))
             continue
         if scan.unlocated_count > 0:
             result = WriteResult(
@@ -590,16 +726,12 @@ def write_scans(
                 skipped=True,
                 error=MSG_UNLOCATED.format(n=scan.unlocated_count),
             )
-            written.append(result)
-            if progress is not None:
-                progress(index, scan.path, "fail")
+            planned.append((index, scan, result, "fail", None))
             continue
         if not scan.can_export(classify=classify):
-            # No hit at all: say so, so the original is not taken for a redacted copy.
             note = MSG_NO_HITS if not scan.hits else None
-            written.append(WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, note=note))
-            if progress is not None:
-                progress(index, scan.path, "done")
+            result = WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, note=note)
+            planned.append((index, scan, result, "done", None))
             continue
         file_prefix = cleaned_prefix
         if classify and scan.screened_sensitive is not None:
@@ -608,109 +740,85 @@ def write_scans(
             scan.path, destination, partial=bool(scan.skipped_images), prefix=file_prefix
         )
         dest = standard
-        if dest.exists() and not overwrite:
+        if (dest.exists() or dest in reserved) and not overwrite:
             if sequence:
-                dest = sequenced_path(dest)
+                dest = sequenced_path(dest, reserved)
             else:
                 report_path = report_for(
                     scan.path, destination, partial=bool(scan.skipped_images), prefix=file_prefix
                 )
-                written.append(
-                    WriteResult(
-                        path=scan.path,
-                        dest=dest,
-                        report=report_path if report_path.is_file() else None,
-                        counts={},
-                        skipped=True,
-                        note=MSG_ALREADY_WRITTEN,
-                    )
+                result = WriteResult(
+                    path=scan.path,
+                    dest=dest,
+                    report=report_path if report_path.is_file() else None,
+                    counts={},
+                    skipped=True,
+                    note=MSG_ALREADY_WRITTEN,
                 )
-                if progress is not None:
-                    progress(index, scan.path, "done")
+                planned.append((index, scan, result, "done", None))
                 continue
-        if progress is not None:
-            progress(index, scan.path, "writing")
-        try:
-            counts = write_scan(scan, dest, replacements=mapping, engine=engine, add_watermark=add_watermark)
-        except Exception as exc:
-            # A failed write must not leave a half file that a retry would
-            # mistake for "already written".
-            try:
-                dest.unlink(missing_ok=True)
-            except OSError:
-                pass
-            written.append(WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, error=str(exc)))
-            if progress is not None:
-                progress(index, scan.path, "fail")
-            continue
-        # Unlocated files were skipped above, so a leftover here is never one
-        # of those hits counted twice. Any error inside the check blocks only
-        # this file; the output is deleted, or the message names it for the
-        # user to delete by hand.
-        problem = check_written(
-            dest,
-            lambda: _leftovers_after_write(scan, dest, mapping, engine, counts),
-            tagged=lambda: dest.suffix.lower() == ".pdf"
-            and _leftovers_after_write(scan, dest, mapping, engine, counts, ignore_tagged=True) == 0,
-        )
-        if problem is not None:
-            written.append(
-                WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, error=problem[1])
-            )
-            if progress is not None:
-                progress(index, scan.path, "fail")
-            continue
-        if engine is not None and scan.kind in (KIND_WORD, KIND_PDF):
-            labels = set(mapping.values()) | {engine.label(hit.category) for hit in scan.hits}
-            labels |= {redaction_label(hit.category) for hit in scan.hits}
-            try:
-                gate_output(
-                    dest,
-                    engine,
-                    kept=[hit.text for hit in scan.hits if not hit.enabled],
-                    labels=sorted(labels),
-                    source=scan.path,
-                )
-            except LeakedText as exc:
-                written.append(WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, error=str(exc)))
+        reserved.add(dest)
+        writable_dests.append(dest)
+        planned.append((index, scan, None, "", (dest, standard, file_prefix)))
+
+    use_parallel = len(writable_dests) >= 2 and len(set(writable_dests)) == len(writable_dests) and not _cancelled(cancel)
+    written: list[WriteResult] = []
+    if not use_parallel:
+        for index, scan, immediate, state, job in planned:
+            if _cancelled(cancel):
+                break
+            if immediate is not None:
+                written.append(immediate)
                 if progress is not None:
-                    progress(index, scan.path, "fail")
+                    progress(index, scan.path, state)
                 continue
-        if dest == standard:
-            report_path = report_for(
-                scan.path, destination, partial=bool(scan.skipped_images), prefix=file_prefix
-            )
-        else:
-            report_path = dest.with_name(f"{dest.stem}.report.json")
-        try:
-            write_report(report_path, counts)
-            write_partial_warning(dest, scan.skipped_images)
-        except OSError as exc:
-            # Never advertise a partial export whose required warning was not saved.
-            # Filename-too-long is not a folder problem; say so instead of "无法创建".
-            dest.unlink(missing_ok=True)
-            report_path.unlink(missing_ok=True)
-            written.append(WriteResult(
-                path=scan.path, dest=None, report=None, counts={}, skipped=True,
-                error=write_os_error_message(exc),
-            ))
+            dest, standard, file_prefix = job
             if progress is not None:
-                progress(index, scan.path, "fail")
-            continue
-        written.append(
-            WriteResult(
-                path=scan.path,
-                dest=dest,
-                report=report_path,
-                counts=counts,
-                short_count=int(getattr(counts, "short_count", 0) or 0),
-                blank_count=int(getattr(counts, "blank_count", 0) or 0),
-                hf_removed=scan.hf_active,
-                skipped_images=list(scan.skipped_images),
+                progress(index, scan.path, "writing")
+            result, state = _execute_write_job(
+                scan, dest, standard, file_prefix, destination, mapping, engine, add_watermark, cancel=cancel
             )
-        )
-        if progress is not None:
-            progress(index, scan.path, "done")
+            written.append(result)
+            if progress is not None:
+                progress(index, scan.path, state)
+        return written
+
+    workers = min(os.cpu_count() or 4, 4, len(writable_dests))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures: dict[int, object] = {}
+        for index, scan, immediate, _state, job in planned:
+            if immediate is not None:
+                continue
+            dest, standard, file_prefix = job
+            futures[index] = pool.submit(
+                _execute_write_job,
+                scan,
+                dest,
+                standard,
+                file_prefix,
+                destination,
+                mapping,
+                engine,
+                add_watermark,
+                cancel,
+            )
+        for index, scan, immediate, state, _job in planned:
+            if _cancelled(cancel):
+                for idx, fut in futures.items():
+                    if idx >= index:
+                        fut.cancel()
+                break
+            if immediate is not None:
+                written.append(immediate)
+                if progress is not None:
+                    progress(index, scan.path, state)
+                continue
+            if progress is not None:
+                progress(index, scan.path, "writing")
+            result, state = futures[index].result()
+            written.append(result)
+            if progress is not None:
+                progress(index, scan.path, state)
     return written
 
 
@@ -913,6 +1021,9 @@ def _scan_docx_media(
     # docx_media_block_reason already refused files with pictures that do not
     # decode, or no Tesseract. Anything failing here still blocks the write.
     total_media = len(payloads)
+    refs: list[tuple[int, str, tuple]] = []
+    unique_jobs: list[tuple[tuple, Image.Image]] = []
+    seen_keys: set[tuple] = set()
     for media_index, (name, payload) in enumerate(payloads.items(), start=1):
         if _cancelled(cancel):
             _mark_cancelled(scan)
@@ -927,13 +1038,52 @@ def _scan_docx_media(
             scan.blocked_reason = MSG_BAD_IMAGE.format(n=1)
             scan.hits = [hit for hit in scan.hits if not hit.unit.startswith("media:")]
             return
+        key = image_content_key(loaded)
+        refs.append((media_index, name, key))
+        if key not in seen_keys:
+            seen_keys.add(key)
+            unique_jobs.append((key, loaded))
+
+    def _run_media(img: Image.Image):
+        if _cancelled(cancel):
+            return None, None
         try:
-            entities = analyze_image_entities(loaded, engine)
+            return analyze_image_entities(img, engine), None
         except Exception as exc:
-            scan.blocked_reason = blocked_message(exc, ocr=True)
+            return None, exc
+
+    results_by_key: dict[tuple, list[dict]] = {}
+    errors_by_key: dict[tuple, Exception] = {}
+    if len(unique_jobs) <= 1:
+        for key, img in unique_jobs:
+            entities, exc = _run_media(img)
+            if _cancelled(cancel):
+                _mark_cancelled(scan)
+                return
+            if exc is not None:
+                errors_by_key[key] = exc
+                break
+            results_by_key[key] = entities
+    else:
+        workers = min(os.cpu_count() or 4, 6, len(unique_jobs))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [(key, pool.submit(_run_media, img)) for key, img in unique_jobs]
+            for key, fut in futs:
+                entities, exc = fut.result()
+                if exc is not None:
+                    errors_by_key[key] = exc
+                elif entities is not None:
+                    results_by_key[key] = entities
+    if _cancelled(cancel):
+        _mark_cancelled(scan)
+        return
+    for _media_index, _name, key in refs:
+        if key in errors_by_key:
+            scan.blocked_reason = blocked_message(errors_by_key[key], ocr=True)
             scan.hits = [hit for hit in scan.hits if not hit.unit.startswith("media:")]
             return
-        for entity in entities:
+    for media_index, name, key in refs:
+        for entity in results_by_key[key]:
             top = min(box[1] for box in entity["boxes"]) if entity["boxes"] else 0
             scan.hits.append(
                 LocatedHit(
@@ -1013,8 +1163,9 @@ def _scan_pdf(
         scan.pages = pages
         scan.blocked_reason = pdf_image_block_reason(document)
         if not scan.blocked_reason:
+            img_ctx: dict = {}
             try:
-                _scan_pdf_images(document, engine, ids, scan, cancel=cancel, detail=detail)
+                _scan_pdf_images(document, engine, ids, scan, cancel=cancel, detail=detail, _ctx_out=img_ctx)
             except Exception as exc:
                 scan.blocked_reason = _blocked_message(exc)
                 scan.hits = [hit for hit in scan.hits if not hit.unit.startswith(("pdfimg:", "pdfinline:", "pdfpage:"))]
@@ -1022,7 +1173,9 @@ def _scan_pdf(
                 if _cancelled(cancel):
                     return _mark_cancelled(scan)
                 try:
-                    _scan_pdf_visual_pages(document, engine, ids, scan, cancel=cancel, detail=detail)
+                    _scan_pdf_visual_pages(
+                        document, engine, ids, scan, cancel=cancel, detail=detail, _img_ctx=img_ctx
+                    )
                 except Exception:
                     scan.blocked_reason = "页面图片检查未完成，请重试或人工检查。"
                 if _cancelled(cancel):
@@ -1051,15 +1204,25 @@ def _scan_pdf_images(
     *,
     cancel: Event | None = None,
     detail=None,
+    _ctx_out: dict | None = None,
 ) -> None:
     seen: set[int] = set()
     skipped_xrefs: dict[int, int] = {}
+    skipped_keys: dict[tuple, int] = {}
+    by_xref: dict[int, tuple[tuple, tuple[int, int]]] = {}
+    by_key: dict[tuple, Image.Image] = {}
+    # Phase 1: sequential decode on the main thread (PyMuPDF Document is not thread-safe).
+    page_items: list[tuple[int, int, int, tuple]] = []  # (page_no, image_index, xref, key)
+    page_xref_order: list[tuple[int, int]] = []  # every non-mask (page_no, xref) occurrence
+    unique_jobs: list[tuple[tuple, Image.Image, int, int]] = []
+    seen_keys: set[tuple] = set()
     image_index = 0
     total_pages = len(document)
     for page in document:
         if _cancelled(cancel):
             _mark_cancelled(scan)
             return
+        page_no = page.number + 1
         images = page.get_images(full=True) or []
         masks = {item[1] for item in images if len(item) > 1 and item[1]}
         for item in images:
@@ -1067,40 +1230,110 @@ def _scan_pdf_images(
                 _mark_cancelled(scan)
                 return
             xref = item[0]
-            if xref in skipped_xrefs:
-                location = skipped_pdf_image(page.number + 1, skipped_xrefs[xref], f"pdfimg:{xref}")
-                if location not in scan.skipped_images:
-                    scan.skipped_images.append(location)
+            if xref and xref not in masks:
+                page_xref_order.append((page_no, xref))
             if not xref or xref in seen or xref in masks:
                 continue
             seen.add(xref)
             image_index += 1
             if detail is not None:
-                detail(f"第 {page.number + 1} / {total_pages} 页")
+                detail(f"第 {page_no} / {total_pages} 页")
+            smask = item[1] if len(item) > 1 else 0
             try:
-                image = pdf_xref_image(document, xref, item[1] if len(item) > 1 else 0)
+                image = pdf_xref_image(document, xref, smask)
             except Exception as exc:
-                raise WriteBlocked(MSG_BAD_IMAGE_AT.format(page=page.number + 1, index=image_index)) from exc
-            try:
-                entities = _ocr_entities(image, engine, page.number + 1, image_index)
-            except PdfImageOcrFailed:
-                scan.skipped_images.append(skipped_pdf_image(page.number + 1, image_index, f"pdfimg:{xref}"))
-                skipped_xrefs[xref] = image_index
-                continue
-            for entity in entities:
-                top = min(box[1] for box in entity["boxes"]) if entity["boxes"] else 0
-                scan.hits.append(
-                    LocatedHit(
-                        hit_id=ids.next(),
-                        category=entity["category"],
-                        text=entity["text"],
-                        approx=bool(entity.get("approx")),
-                        location=f"第 {page.number + 1} 页图 {image_index} · 图内 第 {_row_of(top)} 行",
-                        unit=f"pdfimg:{xref}",
-                        boxes=list(entity["boxes"]),
-                        page=page.number,
-                    )
+                raise WriteBlocked(MSG_BAD_IMAGE_AT.format(page=page_no, index=image_index)) from exc
+            key = image_content_key(image)
+            by_xref[xref] = (key, image.size)
+            page_items.append((page_no, image_index, xref, key))
+            if key not in seen_keys:
+                seen_keys.add(key)
+                by_key[key] = image
+                unique_jobs.append((key, image, page_no, image_index))
+
+    # Phase 2: OCR + entity detection across unique pixel content hashes.
+    def _run_ocr(image: Image.Image, page_no: int, idx: int):
+        if _cancelled(cancel):
+            return None, None
+        try:
+            return _ocr_entities(image, engine, page_no, idx), None
+        except PdfImageOcrFailed:
+            return None, "ocr_failed"
+        except Exception as exc:
+            return None, exc
+
+    ocr_by_key: dict[tuple, list[dict]] = {}
+    failed_keys: set[tuple] = set()
+    fatal_by_key: dict[tuple, Exception] = {}
+    if len(unique_jobs) <= 1:
+        for key, img, page_no, idx in unique_jobs:
+            entities, err = _run_ocr(img, page_no, idx)
+            if _cancelled(cancel):
+                _mark_cancelled(scan)
+                return
+            if err == "ocr_failed":
+                failed_keys.add(key)
+            elif err is not None:
+                raise err
+            else:
+                ocr_by_key[key] = entities
+    else:
+        workers = min(os.cpu_count() or 4, 6, len(unique_jobs))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [(key, pool.submit(_run_ocr, img, page_no, idx)) for key, img, page_no, idx in unique_jobs]
+            for key, fut in futs:
+                entities, err = fut.result()
+                if err == "ocr_failed":
+                    failed_keys.add(key)
+                elif err is not None:
+                    fatal_by_key[key] = err
+                elif entities is not None:
+                    ocr_by_key[key] = entities
+    if _cancelled(cancel):
+        _mark_cancelled(scan)
+        return
+    for key, _img, _p, _idx in unique_jobs:
+        if key in fatal_by_key:
+            raise fatal_by_key[key]
+
+    # Phase 3: emit hits and skipped_images deterministically in original page/xref order.
+    item_by_xref = {xref: (page_no, idx, key) for page_no, idx, xref, key in page_items}
+    emitted_xrefs: set[int] = set()
+    for page_no, xref in page_xref_order:
+        if xref in skipped_xrefs:
+            location = skipped_pdf_image(page_no, skipped_xrefs[xref], f"pdfimg:{xref}")
+            if location not in scan.skipped_images:
+                scan.skipped_images.append(location)
+        if xref in emitted_xrefs:
+            continue
+        emitted_xrefs.add(xref)
+        first_page_no, idx, key = item_by_xref[xref]
+        if key in failed_keys:
+            skip_idx = skipped_keys.setdefault(key, idx)
+            skipped_xrefs[xref] = skip_idx
+            location = skipped_pdf_image(first_page_no, skip_idx, f"pdfimg:{xref}")
+            if location not in scan.skipped_images:
+                scan.skipped_images.append(location)
+            continue
+        for entity in ocr_by_key[key]:
+            top = min(box[1] for box in entity["boxes"]) if entity["boxes"] else 0
+            scan.hits.append(
+                LocatedHit(
+                    hit_id=ids.next(),
+                    category=entity["category"],
+                    text=entity["text"],
+                    approx=bool(entity.get("approx")),
+                    location=f"第 {first_page_no} 页图 {idx} · 图内 第 {_row_of(top)} 行",
+                    unit=f"pdfimg:{xref}",
+                    boxes=list(entity["boxes"]),
+                    page=first_page_no - 1,
                 )
+            )
+
+    # Inline images: decode sequentially, dedup by content hash, parallelize OCR if >= 2 unique.
+    inline_items: list[tuple[int, int, int, dict, tuple[int, int], tuple]] = []
+    inline_unique: list[tuple[tuple, Image.Image, int, int]] = []
+    inline_seen_keys: set[tuple] = set()
     for page in document:
         if _cancelled(cancel):
             _mark_cancelled(scan)
@@ -1117,28 +1350,71 @@ def _scan_pdf_images(
             image_index += 1
             if detail is not None:
                 detail(f"第 {page.number + 1} / {total_pages} 页")
-            try:
-                entities = _ocr_entities(image, engine, page.number + 1, image_index)
-            except PdfImageOcrFailed:
-                scan.skipped_images.append(skipped_pdf_image(
-                    page.number + 1, image_index, f"pdfinline:{page.number}:{inline_index}"
-                ))
-                continue
-            for entity in entities:
-                top = min(box[1] for box in entity["boxes"]) if entity["boxes"] else 0
-                scan.hits.append(
-                    LocatedHit(
-                        hit_id=ids.next(),
-                        category=entity["category"],
-                        text=entity["text"],
-                        approx=bool(entity.get("approx")),
-                        location=f"第 {page.number + 1} 页图 {image_index} · 图内 第 {_row_of(top)} 行",
-                        unit=f"pdfinline:{page.number}:{inline_index}",
-                        boxes=list(entity["boxes"]),
-                        rects=inline_boxes_to_rects(info, image.size, entity["boxes"]),
-                        page=page.number,
-                    )
+            key = image_content_key(image)
+            inline_items.append((page.number, inline_index, image_index, info, image.size, key))
+            if key not in inline_seen_keys:
+                inline_seen_keys.add(key)
+                inline_unique.append((key, image, page.number + 1, image_index))
+
+    inline_ocr_by_key: dict[tuple, list[dict]] = {}
+    inline_failed_keys: set[tuple] = set()
+    inline_fatal_by_key: dict[tuple, Exception] = {}
+    if len(inline_unique) <= 1:
+        for key, img, page_no, idx in inline_unique:
+            entities, err = _run_ocr(img, page_no, idx)
+            if _cancelled(cancel):
+                _mark_cancelled(scan)
+                return
+            if err == "ocr_failed":
+                inline_failed_keys.add(key)
+            elif err is not None:
+                raise err
+            else:
+                inline_ocr_by_key[key] = entities
+    else:
+        workers = min(os.cpu_count() or 4, 6, len(inline_unique))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [(key, pool.submit(_run_ocr, img, page_no, idx)) for key, img, page_no, idx in inline_unique]
+            for key, fut in futs:
+                entities, err = fut.result()
+                if err == "ocr_failed":
+                    inline_failed_keys.add(key)
+                elif err is not None:
+                    inline_fatal_by_key[key] = err
+                elif entities is not None:
+                    inline_ocr_by_key[key] = entities
+    if _cancelled(cancel):
+        _mark_cancelled(scan)
+        return
+    for key, _img, _p, _idx in inline_unique:
+        if key in inline_fatal_by_key:
+            raise inline_fatal_by_key[key]
+    for page_index, inline_index, idx, info, img_size, key in inline_items:
+        if key in inline_failed_keys:
+            scan.skipped_images.append(
+                skipped_pdf_image(page_index + 1, idx, f"pdfinline:{page_index}:{inline_index}")
+            )
+            continue
+        for entity in inline_ocr_by_key[key]:
+            top = min(box[1] for box in entity["boxes"]) if entity["boxes"] else 0
+            scan.hits.append(
+                LocatedHit(
+                    hit_id=ids.next(),
+                    category=entity["category"],
+                    text=entity["text"],
+                    approx=bool(entity.get("approx")),
+                    location=f"第 {page_index + 1} 页图 {idx} · 图内 第 {_row_of(top)} 行",
+                    unit=f"pdfinline:{page_index}:{inline_index}",
+                    boxes=list(entity["boxes"]),
+                    rects=inline_boxes_to_rects(info, img_size, entity["boxes"]),
+                    page=page_index,
                 )
+            )
+    if _ctx_out is not None:
+        _ctx_out["by_xref"] = by_xref
+        _ctx_out["by_key"] = by_key
+        _ctx_out["skipped_xrefs"] = skipped_xrefs
+        _ctx_out["skipped_keys"] = skipped_keys
 
 
 def _scan_pdf_visual_pages(
@@ -1149,33 +1425,181 @@ def _scan_pdf_visual_pages(
     *,
     cancel: Event | None = None,
     detail=None,
+    _img_ctx: dict | None = None,
 ) -> None:
-    """Find QR codes, ID photos, and page-OCR ID numbers on upright page pixmaps."""
+    """Find QR codes, ID photos, and page-OCR ID numbers using 3-case page classification."""
     from PIL import Image as _Image
 
-    from doc_redactor.detectors import PHOTO_NAME, QR_NAME
+    from doc_redactor.detectors import (
+        PHOTO_NAME,
+        QR_NAME,
+        detect_visual_boxes,
+        photo_location_text,
+        qr_location_text,
+    )
     from doc_redactor.geometry import DETECT_DPI, pixmap_box_to_pdf_rect, render_page_pixmap
     from doc_redactor.idcard import ID15_NAME, ID18_NAME
     from doc_redactor.image_redactor import page_pixmap_id_entities, visual_entities
 
     visual_pages: list[int] = []
     detectors = getattr(engine, "detectors", set()) or set()
-    want_visual = QR_NAME in detectors or PHOTO_NAME in detectors
+    want_qr = QR_NAME in detectors
+    want_photo = PHOTO_NAME in detectors
+    want_visual = want_qr or want_photo
     want_id = engine.category_enabled(ID18_NAME)
     total_pages = len(document)
+    by_xref = (_img_ctx or {}).get("by_xref") or {}
+    by_key = (_img_ctx or {}).get("by_key") or {}
+    skipped_xrefs = (_img_ctx or {}).get("skipped_xrefs") or {}
+    decoded_xrefs = set(by_xref)
+
+    # First pass: classify each page on the main thread and collect unique visual jobs for Case 2.
+    page_plans: list[tuple[int, int, list[dict] | None, list[pymupdf.Rect]]] = []
+    # mode: 1 = zero-image, 2 = self-contained xrefs, 3 = full-page render fallback
+    visual_needed_keys: list[tuple] = []
+    seen_visual_keys: set[tuple] = set()
     for page in document:
         if _cancelled(cancel):
             _mark_cancelled(scan)
             return
         page_index = page.number
-        text = ""
-        if page_index < len(scan.pages):
-            text = "\n".join(scan.pages[page_index])
+        text = "\n".join(scan.pages[page_index]) if page_index < len(scan.pages) else ""
         images = page.get_images(full=True) or []
+        infos = page.get_image_info(xrefs=True)
         scan_like = bool(images) and len(text.strip()) < 80
         if scan_like:
             visual_pages.append(page_index)
-        needs_id_ocr = want_id and bool(images or page.get_image_info())
+        # Case 1: zero images on page.
+        if not images and not infos:
+            clusters: list[pymupdf.Rect] = []
+            if want_qr:
+                has_vec, clusters = has_qr_like_drawings(page)
+                if not has_vec:
+                    clusters = []
+            page_plans.append((page_index, 1, None, clusters))
+            continue
+        # Case 2: all placements are decoded, upright, non-overlapping embedded xrefs.
+        self_contained = False
+        if _img_ctx is not None and infos:
+            self_contained, infos = page_image_placements_self_contained(page, decoded_xrefs, skipped_xrefs)
+        if self_contained:
+            if want_visual:
+                for info in infos:
+                    key, img_size = by_xref[info["xref"]]
+                    if min(img_size) >= 32 and key not in seen_visual_keys:
+                        seen_visual_keys.add(key)
+                        visual_needed_keys.append(key)
+            clusters = []
+            if want_qr:
+                exclude = [pymupdf.Rect(info["bbox"]) for info in infos]
+                has_vec, clusters = has_qr_like_drawings(page, exclude_rects=exclude)
+                if not has_vec:
+                    clusters = []
+            page_plans.append((page_index, 2, infos, clusters))
+            continue
+        # Case 3: fallback.
+        page_plans.append((page_index, 3, infos, []))
+
+    # Run unique embedded-image visual detections (concurrently when >= 2 unique images).
+    visual_cache: dict[tuple, list[tuple[str, tuple[int, int, int, int]]]] = {}
+    if want_visual and visual_needed_keys:
+        def _detect_key(key: tuple):
+            if _cancelled(cancel):
+                return []
+            found = detect_visual_boxes(by_key[key], find_qr=want_qr, find_photo=want_photo)
+            return [(item.category, item.box) for item in found]
+
+        if len(visual_needed_keys) == 1:
+            key = visual_needed_keys[0]
+            visual_cache[key] = _detect_key(key)
+        else:
+            workers = min(os.cpu_count() or 4, 6, len(visual_needed_keys))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [(key, pool.submit(_detect_key, key)) for key in visual_needed_keys]
+                for key, fut in futs:
+                    visual_cache[key] = fut.result()
+
+    # Emit hits in strict page order on the main thread.
+    for page_index, mode, infos, clusters in page_plans:
+        if _cancelled(cancel):
+            _mark_cancelled(scan)
+            return
+        page = document[page_index]
+        if mode == 1:
+            if not clusters:
+                continue
+            if detail is not None:
+                detail(f"第 {page_index + 1} / {total_pages} 页")
+            qr_rects = detect_qr_in_clips(page, clusters, DETECT_DPI)
+            if qr_rects:
+                if page_index not in visual_pages:
+                    visual_pages.append(page_index)
+                for qr_i, rect in enumerate(qr_rects, start=1):
+                    label = qr_location_text(page_index + 1, qr_i)
+                    scan.hits.append(
+                        LocatedHit(
+                            hit_id=ids.next(),
+                            category=QR_NAME,
+                            text=label,
+                            location=label,
+                            unit=f"pdfpage:{page_index}",
+                            boxes=[],
+                            rects=[rect],
+                            page=page_index,
+                        )
+                    )
+            continue
+        if mode == 2:
+            if not want_visual:
+                continue
+            qr_i = 0
+            photo_i = 0
+            found_any = False
+            for info in infos:
+                key, img_size = by_xref[info["xref"]]
+                for category, box in visual_cache.get(key, ()):
+                    found_any = True
+                    if category == QR_NAME:
+                        qr_i += 1
+                        label = qr_location_text(page_index + 1, qr_i)
+                    else:
+                        photo_i += 1
+                        label = photo_location_text(page_index + 1, photo_i)
+                    rects = pixel_boxes_to_placement_rects(info, img_size, [box])
+                    scan.hits.append(
+                        LocatedHit(
+                            hit_id=ids.next(),
+                            category=category,
+                            text=label,
+                            location=label,
+                            unit=f"pdfpage:{page_index}",
+                            boxes=[],
+                            rects=rects,
+                            page=page_index,
+                        )
+                    )
+            if clusters:
+                for rect in detect_qr_in_clips(page, clusters, DETECT_DPI):
+                    found_any = True
+                    qr_i += 1
+                    label = qr_location_text(page_index + 1, qr_i)
+                    scan.hits.append(
+                        LocatedHit(
+                            hit_id=ids.next(),
+                            category=QR_NAME,
+                            text=label,
+                            location=label,
+                            unit=f"pdfpage:{page_index}",
+                            boxes=[],
+                            rects=[rect],
+                            page=page_index,
+                        )
+                    )
+            if found_any and page_index not in visual_pages:
+                visual_pages.append(page_index)
+            continue
+        # Case 3: full-page render fallback.
+        needs_id_ocr = want_id and bool(infos)
         if not want_visual and not needs_id_ocr:
             continue
         if detail is not None:
@@ -1184,8 +1608,6 @@ def _scan_pdf_visual_pages(
         image = _Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
         entities = visual_entities(image, engine, page=page_index + 1) if want_visual else []
         if needs_id_ocr:
-            # Embedded-image boxes use native pixels; page boxes use DETECT_DPI.
-            # Skip page-OCR IDs when this page already has an image ID hit.
             have_id = any(
                 hit.page == page_index and hit.category in (ID18_NAME, ID15_NAME) for hit in scan.hits
             )

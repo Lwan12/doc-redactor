@@ -8,6 +8,7 @@ not fit either, the box stays blank. A half-written label is never emitted.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import io
 import math
 import secrets
@@ -235,16 +236,35 @@ def _single_line_fits(text: str, fontsize: float, max_width: float, max_height: 
 
 def fitted_fontsize(rect, text: str, *, min_size: float = MIN_PLACEHOLDER_SIZE) -> float | None:
     box = pymupdf.Rect(rect)
-    if not text or box.is_empty or box.width <= 0 or box.height <= 0:
+    if not text or "\n" in text or box.is_empty or box.width <= 0 or box.height <= 0:
         return None
     info = _fontinfo(_font_for(text))
-    half = int(math.floor(min(float(box.height), 72.0) * 2 + 1e-9))
     min_half = int(round(min_size * 2))
+    max_half = int(math.floor(min(float(box.height), 72.0) * 2 + 1e-9))
+    if max_half < min_half:
+        return None
+    max_width = float(box.width)
+    max_height = float(box.height)
+    ascender = info["ascender"]
+    descender = info["descender"]
+    factor = 1.2 if ascender - descender <= 1 else ascender - descender
+    line_factor = factor - descender
+    max_h = (max_height + _HEIGHT_EPSILON) / line_factor if line_factor > 0 else max_height
+    ordering = info["ordering"]
+    glyphs = info["glyphs"]
+    expanded = text.expandtabs(1)
+    if ordering >= 0:
+        unit_w = float(len(expanded))
+    else:
+        unit_w = sum(glyphs[ord(ch)][1] for ch in expanded)
+    max_w = max_width / max(unit_w, 1e-9)
+    est_half = int(math.ceil(min(max_h, max_w) * 2)) + 1
+    half = min(max_half, est_half)
     if half < min_half:
         return None
     while half >= min_half:
         size = half / 2.0
-        if _single_line_fits(text, size, float(box.width), float(box.height), info):
+        if _single_line_fits(text, size, max_width, max_height, info):
             return size
         half -= 1
     return None
@@ -372,7 +392,11 @@ def prepare_pdf(document) -> None:
             keys = document.xref_get_keys(xref)
         except Exception:
             continue
-        if document.xref_is_stream(xref) and document.xref_get_key(xref, "Subtype") == ("name", "/Form"):
+        if (
+            "Subtype" in keys
+            and document.xref_is_stream(xref)
+            and document.xref_get_key(xref, "Subtype") == ("name", "/Form")
+        ):
             streams.add(xref)
         # Property lists stored as their own objects (``/Span /MC0 BDC``).
         tagged = [key for key in ("ActualText", "Alt") if key in keys]
@@ -588,9 +612,10 @@ def redact_pdf(
             raise WriteBlocked(reason)
         order = list(getattr(engine, "category_order", []) or [])
         stats = redact_text_placeholders(document, items, engine.label, order)
-        image_counts = _redact_images(document, engine)
+        image_cache: dict = {}
+        image_counts = _redact_images(document, engine, _cache=image_cache)
         merge_counts(counts, image_counts)
-        merge_counts(counts, _redact_page_visuals(document, engine))
+        merge_counts(counts, _redact_page_visuals(document, engine, image_cache=image_cache))
         if stats.used:
             append_legend(document, legend_lines(stats.used))
         clear_pdf_hidden(document)
@@ -699,8 +724,16 @@ def redact_text_placeholders(document, items, label, category_order: list[str] |
         glyphs = _GlyphIndex(_page_glyphs(page))
         # Images and vector paths are not deleted, only covered by the white
         # fill; a box that meets one keeps its whole height (M1, PR #40).
-        under = [pymupdf.Rect(info["bbox"]) for info in page.get_image_info()]
-        under += [pymupdf.Rect(path["rect"]) for path in page.get_drawings()]
+        under_boxes: list[tuple[float, float, float, float]] = []
+        for info in page.get_image_info():
+            r = info["bbox"]
+            if r[2] > r[0] and r[3] > r[1]:
+                under_boxes.append((float(r[0]), float(r[1]), float(r[2]), float(r[3])))
+        for path in page.get_drawings():
+            r = path["rect"]
+            if r.x1 > r.x0 and r.y1 > r.y0:
+                under_boxes.append((float(r.x0), float(r.y0), float(r.x1), float(r.y1)))
+        under_boxes.sort(key=lambda b: b[1])
         trimmed: list[tuple] = []
         for rects, category, text in jobs:
             usable = []
@@ -708,7 +741,15 @@ def redact_text_placeholders(document, items, label, category_order: list[str] |
                 box = pymupdf.Rect(rect)
                 if box.is_empty or box.width <= 0 or box.height <= 0:
                     continue
-                if any(box.intersects(shape) for shape in under):
+                bx0, by0, bx1, by1 = float(box.x0), float(box.y0), float(box.x1), float(box.y1)
+                hits_under = False
+                for ux0, uy0, ux1, uy1 in under_boxes:
+                    if uy0 >= by1:
+                        break
+                    if uy1 > by0 and ux0 < bx1 and ux1 > bx0:
+                        hits_under = True
+                        break
+                if hits_under:
                     cut = box
                 else:
                     cut = _redaction_box(box, glyphs)
@@ -1000,6 +1041,8 @@ def locate_text_hits(page, hits, textpage=None) -> list[list[tuple[float, float,
     Hits on this page whose rectangles are the same, or overlap by more than
     half the smaller box, are all returned empty so each one is counted.
     """
+    if not hits:
+        return []
     if textpage is None:
         textpage = page_textpage(page)
     text = page.get_text("text", textpage=textpage)
@@ -1395,23 +1438,252 @@ def _boxes_close(a, b, overlap: float = 0.3) -> bool:
     return inter / min(max(aw * ah, 1), max(bw * bh, 1)) >= overlap
 
 
-def _redact_page_visuals(document, engine: RedactionEngine) -> dict[str, int]:
-    """Paint QR / ID-photo / page-OCR ID boxes found on upright page pixmaps."""
+def image_content_key(image: Image.Image) -> tuple[str, tuple[int, int], bytes]:
+    """Content-addressable pixel key so duplicate images across xrefs run OCR/vision once."""
+    return (image.mode, image.size, hashlib.blake2b(image.tobytes(), digest_size=16).digest())
+
+
+def has_qr_like_drawings(
+    page, *, exclude_rects: list[pymupdf.Rect] | None = None
+) -> tuple[bool, list[pymupdf.Rect]]:
+    """Detect tight clusters of compact vector primitives that could be a drawn QR code.
+
+    Excludes long thin borders/rules, large cell backgrounds, and sparse corner dots.
+    Returns ``(found, cluster_rects)`` in unrotated redaction space.
+    """
+    boxes: list[tuple[float, float, float, float]] = []
+    for d in page.get_drawings():
+        r = pymupdf.Rect(d["rect"])
+        if r.is_empty or r.width <= 0 or r.height <= 0:
+            continue
+        w, h = r.width, r.height
+        mn, mx = min(w, h), max(w, h)
+        items = d.get("items") or ()
+        if len(items) >= 15:
+            re_rects: list[tuple[float, float, float, float]] = []
+            for it in items:
+                if it and it[0] == "re" and len(it) >= 2:
+                    rr = pymupdf.Rect(it[1])
+                    if not rr.is_empty and rr.width > 0 and rr.height > 0:
+                        rmn, rmx = min(rr.width, rr.height), max(rr.width, rr.height)
+                        if (rmn < 1.0 and rmx > 20.0) or (rmx / rmn > 10.0 and rmx > 15.0):
+                            continue
+                        re_rects.append((float(rr.x0), float(rr.y0), float(rr.x1), float(rr.y1)))
+            if len(re_rects) >= 15:
+                boxes.extend(re_rects)
+                continue
+            if 12.0 <= mx <= 400.0 and mx / max(mn, 1e-6) <= 2.5:
+                box_t = (float(r.x0), float(r.y0), float(r.x1), float(r.y1))
+                boxes.extend([box_t] * min(len(items), 20))
+            continue
+        if (mn < 1.0 and mx > 20.0) or (mx / mn > 10.0 and mx > 15.0):
+            continue
+        if mx > 40.0:
+            continue
+        boxes.append((float(r.x0), float(r.y0), float(r.x1), float(r.y1)))
+    if exclude_rects:
+        ex = [(float(er.x0), float(er.y0), float(er.x1), float(er.y1)) for er in exclude_rects]
+        boxes = [
+            b
+            for b in boxes
+            if not any(b[0] >= e[0] and b[1] >= e[1] and b[2] <= e[2] and b[3] <= e[3] for e in ex)
+        ]
+    if len(boxes) < 15:
+        return False, []
+    gap = 8.0
+    clusters: list[tuple[float, float, float, float, int]] = []
+    for bx0, by0, bx1, by1 in sorted(boxes):
+        merged: list[tuple[float, float, float, float, int]] = []
+        nx0, ny0, nx1, ny1, ncnt = bx0, by0, bx1, by1, 1
+        for cx0, cy0, cx1, cy1, ccnt in clusters:
+            if nx0 - gap <= cx1 and cx0 - gap <= nx1 and ny0 - gap <= cy1 and cy0 - gap <= ny1:
+                nx0, ny0, nx1, ny1 = min(nx0, cx0), min(ny0, cy0), max(nx1, cx1), max(ny1, cy1)
+                ncnt += ccnt
+            else:
+                merged.append((cx0, cy0, cx1, cy1, ccnt))
+        merged.append((nx0, ny0, nx1, ny1, ncnt))
+        clusters = merged
+    out: list[pymupdf.Rect] = []
+    page_rect = page.mediabox
+    for cx0, cy0, cx1, cy1, ccnt in clusters:
+        if ccnt < 15:
+            continue
+        cw, ch = cx1 - cx0, cy1 - cy0
+        mn, mx = min(cw, ch), max(cw, ch)
+        if mx < 12.0 or mn <= 0 or mx / mn > 2.5:
+            continue
+        if mx > 350.0 and ccnt < 100:
+            continue
+        pad = max(8.0, 0.15 * mx)
+        rect = pymupdf.Rect(cx0 - pad, cy0 - pad, cx1 + pad, cy1 + pad) & page_rect
+        if not rect.is_empty:
+            out.append(rect)
+    return bool(out), out
+
+
+def page_image_placements_self_contained(
+    page, decoded_xrefs: set[int], skipped_xrefs: dict[int, int]
+) -> tuple[bool, list[dict]]:
+    """True when every image placement on ``page`` is a decoded, upright, non-overlapping xref."""
+    infos = page.get_image_info(xrefs=True)
+    if not infos:
+        return False, infos
+    if page.rotation != 0:
+        return False, infos
+    rects: list[tuple[float, float, float, float, float]] = []
+    for info in infos:
+        xref = info.get("xref") or 0
+        if xref <= 0 or xref in skipped_xrefs or xref not in decoded_xrefs:
+            return False, infos
+        a, b, c, d, _e, _f = info.get("transform", (1, 0, 0, 1, 0, 0))
+        if abs(b) > 1e-4 or abs(c) > 1e-4 or a <= 0 or d <= 0:
+            return False, infos
+        bx0, by0, bx1, by1 = info["bbox"]
+        area = max(0.0, bx1 - bx0) * max(0.0, by1 - by0)
+        rects.append((float(bx0), float(by0), float(bx1), float(by1), area))
+    for i in range(len(rects)):
+        ax0, ay0, ax1, ay1, a_area = rects[i]
+        for j in range(i + 1, len(rects)):
+            bx0, by0, bx1, by1, b_area = rects[j]
+            ix = min(ax1, bx1) - max(ax0, bx0)
+            iy = min(ay1, by1) - max(ay0, by0)
+            if ix > 0 and iy > 0:
+                min_area = min(a_area, b_area)
+                if min_area > 0 and ix * iy > 0.05 * min_area:
+                    return False, infos
+    return True, infos
+
+
+def pixel_boxes_to_placement_rects(
+    info: dict, img_size: tuple[int, int], boxes
+) -> list[tuple[float, float, float, float]]:
+    """Map embedded image pixel boxes (left, top, width, height) to redaction-space rects."""
+    area = pymupdf.Rect(info["bbox"])
+    img_w, img_h = img_size
+    sx = area.width / max(1, img_w)
+    sy = area.height / max(1, img_h)
+    return [
+        (
+            float(area.x0 + left * sx),
+            float(area.y0 + top * sy),
+            float(area.x0 + (left + bw) * sx),
+            float(area.y0 + (top + bh) * sy),
+        )
+        for left, top, bw, bh in boxes
+    ]
+
+
+def detect_qr_in_clips(page, clusters: list[pymupdf.Rect], dpi: float) -> list[tuple[float, float, float, float]]:
+    """Render tight vector-QR cluster clips at ``dpi`` and return redaction-space QR rects."""
     from PIL import Image as _Image
 
-    from doc_redactor.detectors import PHOTO_NAME, QR_NAME
+    from doc_redactor.detectors import detect_qr_boxes
+    from doc_redactor.geometry import preview_matrix
+
+    rects: list[tuple[float, float, float, float]] = []
+    scale = float(dpi) / 72.0
+    mat = preview_matrix(dpi)
+    derot = page.derotation_matrix
+    rot = page.rotation_matrix
+    page_rect = page.rect
+    for cluster in clusters:
+        visual_clip = (cluster * rot) & page_rect
+        if visual_clip.is_empty or visual_clip.width <= 0 or visual_clip.height <= 0:
+            continue
+        pix = page.get_pixmap(matrix=mat, clip=visual_clip, alpha=False)
+        if pix.width < 8 or pix.height < 8:
+            continue
+        clip_img = _Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        for left, top, bw, bh in detect_qr_boxes(clip_img):
+            visual = pymupdf.Rect(
+                visual_clip.x0 + left / scale,
+                visual_clip.y0 + top / scale,
+                visual_clip.x0 + (left + bw) / scale,
+                visual_clip.y0 + (top + bh) / scale,
+            )
+            unrot = visual * derot
+            rects.append((float(unrot.x0), float(unrot.y0), float(unrot.x1), float(unrot.y1)))
+    return rects
+
+
+def _redact_page_visuals(
+    document, engine: RedactionEngine, image_cache: dict | None = None
+) -> dict[str, int]:
+    """Paint QR / ID-photo / page-OCR ID boxes using 3-case page classification."""
+    from PIL import Image as _Image
+
+    from doc_redactor.detectors import PHOTO_NAME, QR_NAME, detect_visual_boxes
     from doc_redactor.geometry import DETECT_DPI, pixmap_box_to_pdf_rect, render_page_pixmap
     from doc_redactor.idcard import ID18_NAME
     from doc_redactor.image_redactor import page_pixmap_id_entities, visual_entities
 
     detectors = getattr(engine, "detectors", set()) or set()
-    want_visual = QR_NAME in detectors or PHOTO_NAME in detectors
+    want_qr = QR_NAME in detectors
+    want_photo = PHOTO_NAME in detectors
+    want_visual = want_qr or want_photo
     want_id = engine.category_enabled(ID18_NAME)
     if not want_visual and not want_id:
         return {}
+    by_xref = (image_cache or {}).get("by_xref") or {}
+    by_key = (image_cache or {}).get("by_key") or {}
+    skipped_xrefs = (image_cache or {}).get("skipped_xrefs") or {}
+    qr_checked_keys = (image_cache or {}).get("qr_checked_keys") or set()
+    decoded_xrefs = set(by_xref)
+    visual_cache: dict[tuple, list[tuple[str, tuple[int, int, int, int]]]] = {}
     counts: dict[str, int] = {}
     for page in document:
-        needs_id_ocr = want_id and bool(page.get_image_info())
+        images = page.get_images(full=True) or []
+        infos = page.get_image_info(xrefs=True)
+        # Case 1: zero images on page — skip full-page render, PHOTO, and ID OCR.
+        if not images and not infos:
+            if want_qr:
+                has_vec, clusters = has_qr_like_drawings(page)
+                if has_vec:
+                    qr_rects = detect_qr_in_clips(page, clusters, DETECT_DPI)
+                    if qr_rects:
+                        for rect in qr_rects:
+                            page.add_redact_annot(pymupdf.Rect(rect), fill=pdf_fill(), cross_out=False)
+                        counts[QR_NAME] = counts.get(QR_NAME, 0) + len(qr_rects)
+                        page.apply_redactions()
+            continue
+        # Case 2: all placements are decoded, upright, non-overlapping embedded xrefs.
+        self_contained = False
+        if image_cache is not None and infos:
+            self_contained, infos = page_image_placements_self_contained(page, decoded_xrefs, skipped_xrefs)
+        if self_contained:
+            page_rects: list[tuple[str, tuple[float, float, float, float]]] = []
+            if want_visual:
+                for info in infos:
+                    xref = info["xref"]
+                    key, img_size = by_xref[xref]
+                    if min(img_size) < 32:
+                        continue
+                    find_qr = want_qr and key not in qr_checked_keys
+                    find_photo = want_photo
+                    if not find_qr and not find_photo:
+                        continue
+                    cache_key = (key, find_qr, find_photo)
+                    if cache_key not in visual_cache:
+                        img = by_key[key]
+                        found = detect_visual_boxes(img, find_qr=find_qr, find_photo=find_photo)
+                        visual_cache[cache_key] = [(item.category, item.box) for item in found]
+                    for category, box in visual_cache[cache_key]:
+                        for rect in pixel_boxes_to_placement_rects(info, img_size, [box]):
+                            page_rects.append((category, rect))
+                if want_qr:
+                    exclude = [pymupdf.Rect(info["bbox"]) for info in infos]
+                    has_vec, clusters = has_qr_like_drawings(page, exclude_rects=exclude)
+                    if has_vec:
+                        for rect in detect_qr_in_clips(page, clusters, DETECT_DPI):
+                            page_rects.append((QR_NAME, rect))
+            if page_rects:
+                for category, rect in page_rects:
+                    page.add_redact_annot(pymupdf.Rect(rect), fill=pdf_fill(), cross_out=False)
+                    counts[category] = counts.get(category, 0) + 1
+                page.apply_redactions()
+            continue
+        # Case 3: complex / composited / inline / tiled / skewed / rotated / skipped-image page.
+        needs_id_ocr = want_id and bool(infos)
         if not want_visual and not needs_id_ocr:
             continue
         pix = render_page_pixmap(page, DETECT_DPI)
@@ -1432,11 +1704,19 @@ def _redact_page_visuals(document, engine: RedactionEngine) -> dict[str, int]:
     return counts
 
 
-def _redact_images(document, engine: RedactionEngine) -> RedactionCounts:
+def _redact_images(document, engine: RedactionEngine, _cache: dict | None = None) -> RedactionCounts:
+    from doc_redactor.detectors import QR_NAME
+
     counts: dict[str, int] = {}
     seen: set[int] = set()
     skipped: list[dict] = []
     skipped_xrefs: dict[int, int] = {}
+    skipped_keys: dict[tuple, int] = {}
+    ocr_cache: dict[tuple, list[dict]] = {}
+    by_xref: dict[int, tuple[tuple, tuple[int, int]]] = {}
+    by_key: dict[tuple, Image.Image] = {}
+    qr_checked_keys: set[tuple] = set()
+    want_qr = QR_NAME in (getattr(engine, "detectors", set()) or set())
     image_index = 0
     for page in document:
         images = page.get_images(full=True) or []
@@ -1451,36 +1731,67 @@ def _redact_images(document, engine: RedactionEngine) -> RedactionCounts:
                 continue
             seen.add(xref)
             image_index += 1
-            image = pdf_xref_image(document, xref, item[1] if len(item) > 1 else 0)
-            try:
-                entities = checked_pdf_image_entities(
-                    image, engine, page.number + 1, image_index, analyze=_analyze_pdf_image
-                )
-            except PdfImageOcrFailed:
-                skipped.append(skipped_pdf_image(page.number + 1, image_index, f"pdfimg:{xref}"))
-                skipped_xrefs[xref] = image_index
+            smask = item[1] if len(item) > 1 else 0
+            image = pdf_xref_image(document, xref, smask)
+            key = image_content_key(image)
+            by_xref[xref] = (key, image.size)
+            if key not in by_key:
+                by_key[key] = image
+            if key in skipped_keys:
+                skipped_xrefs[xref] = skipped_keys[key]
+                location = skipped_pdf_image(page.number + 1, skipped_keys[key], f"pdfimg:{xref}")
+                if location not in skipped:
+                    skipped.append(location)
                 continue
+            if key in ocr_cache:
+                entities = ocr_cache[key]
+            else:
+                try:
+                    entities = checked_pdf_image_entities(
+                        image, engine, page.number + 1, image_index, analyze=_analyze_pdf_image
+                    )
+                except PdfImageOcrFailed:
+                    skipped.append(skipped_pdf_image(page.number + 1, image_index, f"pdfimg:{xref}"))
+                    skipped_xrefs[xref] = image_index
+                    skipped_keys[key] = image_index
+                    continue
+                ocr_cache[key] = entities
+                if want_qr and min(image.size) <= 800:
+                    qr_checked_keys.add(key)
             if not entities:
                 continue
             # Painting/replacement errors still block the file.
             redacted = paint_image_boxes(image, [box for entity in entities for box in entity["boxes"]])
-            replace_xref_image(page, xref, redacted, item[1] if len(item) > 1 else 0)
+            replace_xref_image(page, xref, redacted, smask)
             for entity in entities:
                 category = entity["category"]
                 counts[category] = counts.get(category, 0) + 1
+    inline_ocr_cache: dict[tuple, list[dict]] = {}
+    inline_failed_keys: set[tuple] = set()
     for page in document:
         jobs = []
         for inline_index, (info, image) in enumerate(inline_images(page)):
             image_index += 1
-            try:
-                entities = checked_pdf_image_entities(
-                    image, engine, page.number + 1, image_index, analyze=_analyze_pdf_image
-                )
-            except PdfImageOcrFailed:
+            key = image_content_key(image)
+            if key in inline_failed_keys:
                 skipped.append(skipped_pdf_image(
                     page.number + 1, image_index, f"pdfinline:{page.number}:{inline_index}"
                 ))
                 continue
+            if key in inline_ocr_cache:
+                entities = inline_ocr_cache[key]
+            else:
+                try:
+                    entities = checked_pdf_image_entities(
+                        image, engine, page.number + 1, image_index, analyze=_analyze_pdf_image
+                    )
+                except PdfImageOcrFailed:
+                    skipped.append(skipped_pdf_image(
+                        page.number + 1, image_index, f"pdfinline:{page.number}:{inline_index}"
+                    ))
+                    inline_failed_keys.add(key)
+                    continue
+                inline_ocr_cache[key] = entities
             if not entities:
                 continue
             boxes = [box for entity in entities for box in entity["boxes"]]
@@ -1488,6 +1799,12 @@ def _redact_images(document, engine: RedactionEngine) -> RedactionCounts:
             for entity in entities:
                 counts[entity["category"]] = counts.get(entity["category"], 0) + 1
         paint_inline_images(page, jobs, protected_rects=skipped_image_rects(page, skipped))
+    if _cache is not None:
+        _cache["by_xref"] = by_xref
+        _cache["by_key"] = by_key
+        _cache["skipped_xrefs"] = skipped_xrefs
+        _cache["skipped_keys"] = skipped_keys
+        _cache["qr_checked_keys"] = qr_checked_keys
     return RedactionCounts(counts, skipped_images=skipped)
 
 
