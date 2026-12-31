@@ -696,8 +696,8 @@ class ResultView:
             box = tk.Frame(parent, bg=BG_INSET)
             box.pack(side="bottom", fill="x")
             for name, text, *tone in notices:
-                tk.Label(box, text=name, bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(
-                    anchor="w", padx=8, pady=(2, 0)
+                _wrap_label(box, name, bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(
+                    fill="x", padx=6, pady=(2, 0)
                 )
                 fg = _tone_fg(tone[0]) if tone else INK
                 _wrap_label(box, text, bg=BG_INSET, fg=fg, font=fonts["small"]).pack(fill="x", padx=6, pady=(0, 2))
@@ -716,9 +716,28 @@ class ResultView:
             show="headings",
             selectmode="browse",
             style="Files.Treeview",
-            yscrollcommand=file_scroll.set,
         )
         file_scroll.configure(command=tree.yview)
+
+        def on_file_yscroll(first, last) -> None:
+            file_scroll.set(first, last)
+            try:
+                f, l = float(first), float(last)
+            except (TypeError, ValueError):
+                return
+            try:
+                if f <= 0.0 and l >= 1.0:
+                    if file_scroll.winfo_ismapped():
+                        file_scroll.pack_forget()
+                elif not file_scroll.winfo_ismapped():
+                    if tree.winfo_manager() == "pack":
+                        file_scroll.pack(side="right", fill="y", before=tree)
+                    else:
+                        file_scroll.pack(side="right", fill="y")
+            except tk.TclError:
+                pass
+
+        tree.configure(yscrollcommand=on_file_yscroll)
         self._file_tree = tree
         tree.heading("name", text="文件")
         tree.heading("n", text="替换数")
@@ -775,7 +794,6 @@ class ResultView:
         saved_file_y = self._saved_scroll.get("file_tree")
         if saved_file_y is None:
             tree.see(target)
-        file_scroll.pack(side="right", fill="y")
         tree.pack(side="left", fill="both", expand=True)
         if saved_file_y is not None:
             tree.yview_moveto(saved_file_y)
@@ -2494,7 +2512,9 @@ class ResultView:
         loc.column("on", width=32, minwidth=32, stretch=False, anchor="center")
         loc.column("loc", width=128, minwidth=126, stretch=False)
         loc.column("cat", width=28, minwidth=28, stretch=False)
-        loc.column("text", width=126, minwidth=124, stretch=True)
+        text_w = 104 if self.app.narrow else 126
+        text_minw = 100 if self.app.narrow else 124
+        loc.column("text", width=text_w, minwidth=text_minw, stretch=True)
         cat_index = {c: i for i, c in enumerate(cats)}
         unwritten_ids: set[int] = set()
         if self.app.written:
@@ -2507,7 +2527,7 @@ class ResultView:
                 # width and the middle column does not shrink.
                 spare = max(0, width - 32)
                 loc.column("on", width=width, minwidth=width)
-                loc.column("text", width=max(60, 126 - spare), minwidth=max(60, 124 - spare))
+                loc.column("text", width=max(60, text_w - spare), minwidth=max(60, text_minw - spare))
         self._loc_unwritten_ids = unwritten_ids
         tips: dict[str, str] = {}
         sheet_mode = (
