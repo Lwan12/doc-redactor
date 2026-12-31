@@ -494,19 +494,6 @@ def evaluate_rule_form(
             guess=guess,
         )
 
-    trimmed = name.strip()
-    duplicate = bool(trimmed) and _is_duplicate(trimmed, existing_names, editing_name)
-    if duplicate and not overwrite:
-        return FormEval(
-            status="dup",
-            message=MSG_DUP.format(name=trimmed),
-            icon="✕",
-            tone="err",
-            guess=guess,
-            duplicate=True,
-            pattern=pattern,
-        )
-
     hits: list[TestHit] = []
     if inner and test_text:
         try:
@@ -533,6 +520,21 @@ def evaluate_rule_form(
                 invalid=True,
                 pattern=pattern,
             )
+
+    trimmed = name.strip()
+    duplicate = bool(trimmed) and _is_duplicate(trimmed, existing_names, editing_name)
+    if duplicate and not overwrite:
+        return FormEval(
+            status="dup",
+            message=MSG_DUP.format(name=trimmed),
+            icon="✕",
+            tone="err",
+            guess=guess,
+            hits=hits,
+            duplicate=True,
+            can_save=False,
+            pattern=pattern,
+        )
 
     can_save = bool(trimmed) and bool(inner) and (guess.ok or active_advanced is not None)
     if duplicate and not overwrite:

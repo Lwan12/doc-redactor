@@ -22,9 +22,13 @@ MSG_STEP_TIP_LOSE = "回到这一步。这次的扫描结果会清除，要重�
 MSG_STEP_TIP_KEEP = "回到这一步，不会丢失已添加的文件。"
 MSG_STEP_TIP_RESCAN_LOSE = "将清除当前扫描结果，并立即重新扫描。"
 MSG_STEP_TIP_RESCAN_WRITTEN = "已写出的文件会保留，将立即重新扫描。"
-MSG_WRITTEN_TOP = "已写出 {n} 个文件。想改规则，点「返回修改」，改完再出一份新的，这一份会保留。"
+MSG_WRITTEN_TOP = "已写出 {n} 个文件。想改规则，点「改规则再出一份」，改完再出一份新的，这一份会保留。"
 MSG_STALE = "规则改过了，请重新扫描"
 MSG_STALE_DROP = "规则改过了，请重新扫描。原来取消勾选的位置会清除"
+MSG_STALE_FILES = "文件列表改过了，请重新扫描"
+MSG_STALE_FILES_DROP = "文件列表改过了，请重新扫描。原来取消勾选的位置会清除"
+MSG_STALE_BOTH = "文件和规则改过了，请重新扫描"
+MSG_STALE_BOTH_DROP = "文件和规则改过了，请重新扫描。原来取消勾选的位置会清除"
 MSG_KEPT = "文件和规则没变，重新扫描后你取消勾选的 {n} 处仍保留。"
 MSG_CLEARED_TOP = "文件或规则改过了，原来取消勾选的位置已清除，现在全部按命中处理。"
 MSG_RESTORE = "恢复全部（已取消 {n} 处）"
@@ -196,16 +200,26 @@ def step_tip(*, on_result: bool, written: bool, target: int | None = None) -> st
     return MSG_STEP_TIP_KEEP
 
 
-def rescan_hint(*, from_result: bool, cancelled: bool, signature_matches: bool, unchecked: int) -> str | None:
+def rescan_hint(
+    *,
+    from_result: bool,
+    cancelled: bool,
+    signature_matches: bool,
+    unchecked: int,
+    files_changed: bool | None = None,
+    rules_changed: bool | None = None,
+) -> str | None:
     if not from_result or cancelled:
         return None
     if signature_matches:
         if unchecked <= 0:
             return None
         return MSG_KEPT.format(n=unchecked)
-    if unchecked > 0:
-        return MSG_STALE_DROP
-    return MSG_STALE
+    if files_changed and rules_changed:
+        return MSG_STALE_BOTH_DROP if unchecked > 0 else MSG_STALE_BOTH
+    if files_changed and rules_changed is False:
+        return MSG_STALE_FILES_DROP if unchecked > 0 else MSG_STALE_FILES
+    return MSG_STALE_DROP if unchecked > 0 else MSG_STALE
 
 
 def write_allowed(*, has_fresh_scans: bool) -> bool:

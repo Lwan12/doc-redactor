@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -320,11 +321,16 @@ def session_payload(
 
 
 def parse_remove_hf(raw: str) -> bool:
-    """Missing key (older file): on. Anything but true/false: damaged file."""
-    data = json.loads(raw)
-    value = data.get("remove_header_footer", True) if isinstance(data, dict) else True
+    """Missing key or a non-boolean value: on. The file is not marked corrupt."""
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return True
+    if not isinstance(data, dict):
+        return True
+    value = data.get("remove_header_footer", True)
     if not isinstance(value, bool):
-        raise ValueError("remove_header_footer")
+        return True
     return value
 
 
@@ -512,6 +518,7 @@ def reveal_directory(
     *,
     platform: str | None = None,
     startfile=None,
+    opener=None,
 ) -> RevealResult:
     plat = sys.platform if platform is None else platform
     shown = str(directory)
@@ -520,15 +527,26 @@ def reveal_directory(
     except OSError:
         return RevealResult(opened=False, copied=True, path=shown, message=MSG_COPIED)
     if plat.startswith("win"):
-        opener = startfile if startfile is not None else getattr(os, "startfile", None)
-        if opener is None:
+        win_opener = startfile if startfile is not None else getattr(os, "startfile", None)
+        if win_opener is None:
             return RevealResult(opened=False, copied=True, path=shown, message=MSG_COPIED)
         try:
-            opener(shown)
+            win_opener(shown)
         except OSError:
             return RevealResult(opened=False, copied=True, path=shown, message=MSG_COPIED)
         return RevealResult(opened=True, copied=False, path=shown, message=MSG_OPENED)
-    return RevealResult(opened=False, copied=True, path=shown, message=MSG_COPIED)
+    if plat == "darwin":
+        cmd = ["open", shown]
+    elif plat.startswith("linux"):
+        cmd = ["xdg-open", shown]
+    else:
+        return RevealResult(opened=False, copied=True, path=shown, message=MSG_COPIED)
+    run = opener if opener is not None else subprocess.Popen
+    try:
+        run(cmd)
+    except OSError:
+        return RevealResult(opened=False, copied=True, path=shown, message=MSG_COPIED)
+    return RevealResult(opened=True, copied=False, path=shown, message=MSG_OPENED)
 
 
 def payload_leaks_source(text: str, forbidden: list[str]) -> list[str]:
