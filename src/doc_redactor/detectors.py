@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import threading
+import weakref
 
 from PIL import Image, ImageFilter
 
@@ -25,6 +27,10 @@ _MIN_PHOTO_FRAC = 0.03
 _MIN_PHOTO_AREA_FRAC = 0.0012
 _ROTATIONS = (0, 90, 180, 270)
 
+_MODEL_BYTES_LOCK = threading.Lock()
+_MODEL_BYTES_CACHE: dict[tuple[str, int, int], bytes] = {}
+_YUNET_LOCAL = threading.local()
+
 
 @dataclass(frozen=True)
 class PixelBox:
@@ -33,11 +39,115 @@ class PixelBox:
     label: str
 
 
+def _make_cls_ref(cls):
+    try:
+        return weakref.ref(cls)
+    except TypeError:
+        return cls
+
+
+def _same_cls(ref, current) -> bool:
+    if ref is current:
+        return True
+    if isinstance(ref, weakref.ReferenceType):
+        return ref() is current
+    return False
+
+
+def _load_model_bytes(path: Path) -> tuple[tuple[str, int, int], bytes]:
+    st = path.stat()
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    with _MODEL_BYTES_LOCK:
+        data = _MODEL_BYTES_CACHE.get(key)
+        if data is None:
+            data = path.read_bytes()
+            _MODEL_BYTES_CACHE[key] = data
+    return key, data
+
+
+def _get_yunet_detector(cv2, model_path: str | None, width: int, height: int, score: float):
+    # OpenCV's Windows file reader cannot reliably open Unicode paths.
+    path = Path(model_path) if model_path else yunet_model_path()
+    model_key, model_bytes = _load_model_bytes(path)
+    detector_cls = cv2.FaceDetectorYN
+    cache = getattr(_YUNET_LOCAL, "detectors", None)
+    if cache is None:
+        cache = {}
+        _YUNET_LOCAL.detectors = cache
+    key = (id(detector_cls), model_key, float(score))
+    entry = cache.get(key)
+    if entry is not None:
+        cls_ref, detector, last_size = entry
+        if _same_cls(cls_ref, detector_cls):
+            if last_size != (width, height):
+                detector.setInputSize((width, height))
+                cache[key] = (cls_ref, detector, (width, height))
+            return detector
+    detector = detector_cls.create("onnx", model_bytes, b"", (width, height), float(score))
+    detector.setInputSize((width, height))
+    cache[key] = (_make_cls_ref(detector_cls), detector, (width, height))
+    return detector
+
+
 def _to_rgb_array(image: Image.Image):
     import numpy as np
 
+    if isinstance(image, np.ndarray):
+        return image
     rgb = image.convert("RGB")
     return np.asarray(rgb)
+
+
+def _to_bgr_array(image):
+    import cv2
+    import numpy as np
+
+    if isinstance(image, np.ndarray):
+        if image.ndim == 2:
+            return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+        return image
+    rgb = np.asarray(image.convert("RGB"))
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+
+def _to_gray_array(image):
+    import cv2
+    import numpy as np
+
+    if isinstance(image, np.ndarray):
+        if image.ndim == 2:
+            return image
+        return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    if image.mode == "L":
+        return np.asarray(image)
+    return np.asarray(image.convert("L"))
+
+
+def _rotate_array(array, angle: int):
+    import cv2
+
+    angle = angle % 360
+    if angle == 0:
+        return array
+    if angle == 90:
+        return cv2.rotate(array, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    if angle == 180:
+        return cv2.rotate(array, cv2.ROTATE_180)
+    if angle == 270:
+        return cv2.rotate(array, cv2.ROTATE_90_CLOCKWISE)
+    return array
+
+
+def _resize_array(array, scale: float):
+    import cv2
+
+    if scale == 1:
+        return array
+    height, width = array.shape[0], array.shape[1]
+    new_w = max(1, int(round(width * scale)))
+    new_h = max(1, int(round(height * scale)))
+    interp = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+    return cv2.resize(array, (new_w, new_h), interpolation=interp)
 
 
 def _iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
@@ -105,7 +215,7 @@ def _quad_box(points, width: int, height: int, pad: float = _QR_PAD) -> tuple[in
     return clip_box((x0 - extra_x, y0 - extra_y, bw + 2 * extra_x, bh + 2 * extra_y), width, height)
 
 
-def _zxing_boxes(image: Image.Image, *, denoise: bool = True) -> list[tuple[int, int, int, int]]:
+def _zxing_boxes_gray(gray, *, denoise: bool = True) -> list[tuple[int, int, int, int]]:
     import zxingcpp
 
     formats = (
@@ -113,16 +223,16 @@ def _zxing_boxes(image: Image.Image, *, denoise: bool = True) -> list[tuple[int,
         zxingcpp.BarcodeFormat.MicroQRCode,
         zxingcpp.BarcodeFormat.RMQRCode,
     )
-    rgb = image.convert("RGB")
+    height, width = gray.shape[0], gray.shape[1]
     try:
-        results = zxingcpp.read_barcodes(rgb, formats=formats, try_denoise=denoise)
+        results = zxingcpp.read_barcodes(gray, formats=formats, try_denoise=denoise)
     except TypeError:
         try:
-            results = zxingcpp.read_barcodes(rgb, formats=formats)
+            results = zxingcpp.read_barcodes(gray, formats=formats)
         except TypeError:
             results = [
                 item
-                for item in zxingcpp.read_barcodes(rgb)
+                for item in zxingcpp.read_barcodes(gray)
                 if "QR" in str(item.format).upper()
             ]
     boxes = []
@@ -137,18 +247,22 @@ def _zxing_boxes(image: Image.Image, *, denoise: bool = True) -> list[tuple[int,
             (pos.bottom_right.x, pos.bottom_right.y),
             (pos.bottom_left.x, pos.bottom_left.y),
         ]
-        box = _quad_box(points, image.width, image.height)
+        box = _quad_box(points, width, height)
         if box and box not in seen:
             seen.add(box)
             boxes.append(box)
     return boxes
 
 
-def _opencv_qr_boxes(image: Image.Image) -> list[tuple[int, int, int, int]]:
+def _zxing_boxes(image: Image.Image, *, denoise: bool = True) -> list[tuple[int, int, int, int]]:
+    return _zxing_boxes_gray(_to_gray_array(image), denoise=denoise)
+
+
+def _opencv_qr_boxes_array(array) -> list[tuple[int, int, int, int]]:
     import cv2
     import numpy as np
 
-    array = _to_rgb_array(image)
+    height, width = array.shape[0], array.shape[1]
     boxes: list[tuple[int, int, int, int]] = []
     seen: set[tuple[int, int, int, int]] = set()
 
@@ -157,7 +271,7 @@ def _opencv_qr_boxes(image: Image.Image) -> list[tuple[int, int, int, int]]:
             return
         for quad in np.asarray(points):
             pts = [(float(x), float(y)) for x, y in quad]
-            box = _quad_box(pts, image.width, image.height)
+            box = _quad_box(pts, width, height)
             if box and box not in seen:
                 seen.add(box)
                 boxes.append(box)
@@ -184,11 +298,14 @@ def _opencv_qr_boxes(image: Image.Image) -> list[tuple[int, int, int, int]]:
     return boxes
 
 
+def _opencv_qr_boxes(image: Image.Image) -> list[tuple[int, int, int, int]]:
+    return _opencv_qr_boxes_array(_to_rgb_array(image))
+
+
 def _clahe_rgb(image: Image.Image) -> Image.Image:
     import cv2
-    import numpy as np
 
-    gray = np.asarray(image.convert("L"))
+    gray = _to_gray_array(image)
     enhanced = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
     return Image.fromarray(enhanced).convert("RGB")
 
@@ -219,59 +336,69 @@ def _scale_box(box: tuple[int, int, int, int], scale: float, width: int, height:
 
 def detect_qr_boxes(image: Image.Image) -> list[tuple[int, int, int, int]]:
     """Locate QR codes. zxing-cpp first; OpenCV as fallback; retry at 2× and on CLAHE."""
+    import cv2
+    import numpy as np
+
+    gray = _to_gray_array(image)
+    height, width = gray.shape[0], gray.shape[1]
+    if gray.size == 0 or float((gray < 230).mean()) < 0.002:
+        return []
+
     found: list[tuple[int, int, int, int]] = []
 
     def add(boxes, scale: float = 1.0) -> None:
         for box in boxes:
-            mapped = _scale_box(box, scale, image.width, image.height)
+            mapped = _scale_box(box, scale, width, height)
             if mapped:
                 found.append(mapped)
 
-    add(_zxing_boxes(image))
-    add(_opencv_qr_boxes(image))
+    add(_zxing_boxes_gray(gray, denoise=False))
+    if not found:
+        add(_zxing_boxes_gray(gray, denoise=True))
     # A clean large code can be found at native size while a small page-corner
     # or slightly blurred code still needs more pixels.
-    short = min(image.width, image.height)
-    # Full-frame 2× is worth it on small or mid-size rasters. A 3000-px
-    # page scan already has enough pixels; corner crops below cover margin codes.
-    if short <= 1600:
+    short = min(width, height)
+    if short <= 1000:
         scale = 2.0
-        up = _scaled(image, scale)
-        add(_zxing_boxes(up), scale)
-        add(_opencv_qr_boxes(up), scale)
-    # Scan the four corners at 3× — app-generated codes often sit in a margin
-    # and are a small fraction of a full-page scan.
-    add(_corner_qr_boxes(image))
+        up = _resize_array(gray, scale)
+        add(_zxing_boxes_gray(up, denoise=False), scale)
+    # Scan the four corners (capped at ~900px) — app-generated codes often sit
+    # in a margin and are a small fraction of a full-page scan.
+    add(_corner_qr_boxes_gray(gray))
     if not found:
-        enhanced = _clahe_rgb(image)
-        add(_zxing_boxes(enhanced))
-        add(_opencv_qr_boxes(enhanced))
-        sharp = image.filter(ImageFilter.UnsharpMask(radius=2, percent=150, threshold=3))
-        add(_zxing_boxes(sharp))
+        max_side = max(width, height)
+        cv_scale = min(1.0, 1200.0 / max_side) if max_side > 1200 else 1.0
+        cv_work = _resize_array(gray, cv_scale) if cv_scale < 1.0 else gray
+        add(_opencv_qr_boxes_array(cv_work), cv_scale)
+    if not found:
+        enhanced = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+        add(_zxing_boxes_gray(enhanced, denoise=True))
+    if not found:
+        sharp = np.asarray(
+            Image.fromarray(gray).filter(ImageFilter.UnsharpMask(radius=2, percent=150, threshold=3))
+        )
+        add(_zxing_boxes_gray(sharp, denoise=True))
     if not found:
         # Fine modules can bleed into the quiet gaps. Only the location
         # matters for masking, even if the payload cannot be decoded.
-        import cv2
-        import numpy as np
-
-        ink = image.convert("L").point(lambda value: 255 if value > 85 else 0)
-        pixels = np.asarray(ink)
+        pixels = np.where(gray > 85, np.uint8(255), np.uint8(0))
         ok, points = cv2.QRCodeDetector().detect(pixels)
         if ok:
             # Sparse ruled forms can produce the same four corners.
             x, y, w, h = cv2.boundingRect(points[0])
-            region = pixels[max(0, y):y+h, max(0, x):x+w]
+            region = pixels[max(0, y) : y + h, max(0, x) : x + w]
             if region.size and 0.25 <= (region == 0).mean() <= 0.75:
-                box = _quad_box(points[0], *image.size)
+                box = _quad_box(points[0], width, height)
                 if box:
                     found.append(box)
     return _merge_unique(found, overlap=0.3)
 
 
-def _corner_qr_boxes(image: Image.Image) -> list[tuple[int, int, int, int]]:
-    width, height = image.size
+def _corner_qr_boxes_gray(gray) -> list[tuple[int, int, int, int]]:
+    height, width = gray.shape[0], gray.shape[1]
     frac = 0.28
     cw, ch = max(96, int(width * frac)), max(96, int(height * frac))
+    cw, ch = min(cw, width), min(ch, height)
     origins = (
         (0, 0),
         (width - cw, 0),
@@ -279,11 +406,13 @@ def _corner_qr_boxes(image: Image.Image) -> list[tuple[int, int, int, int]]:
         (width - cw, height - ch),
     )
     found: list[tuple[int, int, int, int]] = []
-    scale = 3.0
+    scale = min(3.0, max(1.0, 900.0 / max(cw, ch)))
     for x0, y0 in origins:
-        crop = image.crop((x0, y0, x0 + cw, y0 + ch))
-        work = _scaled(crop, scale)
-        for box in _zxing_boxes(work) + _opencv_qr_boxes(work):
+        crop = gray[y0 : y0 + ch, x0 : x0 + cw]
+        if crop.size == 0 or float((crop < 235).mean()) < 0.003:
+            continue
+        work = _resize_array(crop, scale)
+        for box in _zxing_boxes_gray(work, denoise=True):
             mapped = _scale_box(box, scale, cw, ch)
             if not mapped:
                 continue
@@ -292,6 +421,10 @@ def _corner_qr_boxes(image: Image.Image) -> list[tuple[int, int, int, int]]:
             if adjusted:
                 found.append(adjusted)
     return found
+
+
+def _corner_qr_boxes(image: Image.Image) -> list[tuple[int, int, int, int]]:
+    return _corner_qr_boxes_gray(_to_gray_array(image))
 
 
 def expand_face_box(
@@ -323,19 +456,17 @@ def _photo_large_enough(box: tuple[int, int, int, int], width: int, height: int)
     return True
 
 
-def _yunet_faces(
-    image: Image.Image, *, score: float, model_path: str | None, enlarged: bool = False
+def _yunet_faces_bgr(
+    bgr, *, score: float, model_path: str | None, enlarged: bool = False
 ) -> list[tuple[int, int, int, int]]:
     import cv2
     import numpy as np
 
-    array = _to_rgb_array(image)
-    height, width = array.shape[0], array.shape[1]
-    # OpenCV's Windows file reader cannot reliably open Unicode paths.
-    path = Path(model_path) if model_path else yunet_model_path()
-    detector = cv2.FaceDetectorYN.create("onnx", path.read_bytes(), b"", (width, height), float(score))
-    detector.setInputSize((width, height))
-    _retval, faces = detector.detect(cv2.cvtColor(array, cv2.COLOR_RGB2BGR))
+    if bgr.size == 0 or int(bgr.max()) - int(bgr.min()) < 15:
+        return []
+    height, width = bgr.shape[0], bgr.shape[1]
+    detector = _get_yunet_detector(cv2, model_path, width, height, score)
+    _retval, faces = detector.detect(bgr)
     if faces is None or len(faces) == 0:
         return []
     boxes = []
@@ -348,51 +479,64 @@ def _yunet_faces(
             # Enlarged paper grain and printed rules can resemble a face.
             # Ignore the border and outlying strokes when checking contrast.
             x, y, w, h = box
-            center = array[y + h//6:y + h - h//6, x + w//6:x + w - w//6]
-            low, high = np.percentile(cv2.cvtColor(center, cv2.COLOR_RGB2GRAY), [20, 80])
-            if high - low < 20:
-                continue
+            center = bgr[y + h // 6 : y + h - h // 6, x + w // 6 : x + w - w // 6]
+            if center.size:
+                low, high = np.percentile(cv2.cvtColor(center, cv2.COLOR_BGR2GRAY), [20, 80])
+                if high - low < 20:
+                    continue
         boxes.append(box)
     return boxes
 
 
-def _yunet_multiscale(image: Image.Image, *, score: float, model_path: str | None) -> list[tuple[int, int, int, int]]:
+def _yunet_faces(
+    image: Image.Image, *, score: float, model_path: str | None, enlarged: bool = False
+) -> list[tuple[int, int, int, int]]:
+    return _yunet_faces_bgr(_to_bgr_array(image), score=score, model_path=model_path, enlarged=enlarged)
+
+
+def _yunet_multiscale_bgr(bgr, *, score: float, model_path: str | None) -> list[tuple[int, int, int, int]]:
     found: list[tuple[int, int, int, int]] = []
-    short = min(image.width, image.height)
+    height, width = bgr.shape[0], bgr.shape[1]
+    if bgr.size == 0 or int(bgr.max()) - int(bgr.min()) < 15:
+        return []
+    short = min(width, height)
     scales = [1.0]
     # A very large render can hide faces that YuNet finds at a mid size; a
     # small render can hide faces that need more pixels.
     if short >= 1400:
         scales.append(0.5)
-    if short <= 1600:
+    if short <= 550:
         scales.append(2.0)
     for scale in scales:
-        work = _scaled(image, scale)
-        for box in _yunet_faces(work, score=score, model_path=model_path, enlarged=scale > 1):
-            mapped = _scale_box(box, scale, image.width, image.height)
+        work = _resize_array(bgr, scale)
+        for box in _yunet_faces_bgr(work, score=score, model_path=model_path, enlarged=scale > 1):
+            mapped = _scale_box(box, scale, width, height)
             if mapped:
                 found.append(mapped)
     return _merge_unique(found)
 
 
-def _snap_to_frame(
-    image: Image.Image, face: tuple[int, int, int, int]
+def _yunet_multiscale(image: Image.Image, *, score: float, model_path: str | None) -> list[tuple[int, int, int, int]]:
+    return _yunet_multiscale_bgr(_to_bgr_array(image), score=score, model_path=model_path)
+
+
+def _snap_to_frame_bgr(
+    bgr, face: tuple[int, int, int, int]
 ) -> tuple[int, int, int, int] | None:
     """Grow a face box to a nearby rectangular photo frame when one is visible."""
     import cv2
-    import numpy as np
 
-    width, height = image.size
+    height, width = bgr.shape[0], bgr.shape[1]
     left, top, box_w, box_h = face
     # Search a generous neighbourhood around the face.
     x0 = max(0, int(left - box_w * 1.2))
     y0 = max(0, int(top - box_h * 1.2))
     x1 = min(width, int(left + box_w * 2.2))
     y1 = min(height, int(top + box_h * 2.6))
-    region = _to_rgb_array(image)[y0:y1, x0:x1]
+    region = bgr[y0:y1, x0:x1]
     if region.size == 0:
         return None
-    gray = cv2.cvtColor(region, cv2.COLOR_RGB2GRAY)
+    gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
     edges = cv2.Canny(gray, 40, 120)
     edges = cv2.dilate(edges, cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3)))
     contours, _ = cv2.findContours(edges, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -418,14 +562,21 @@ def _snap_to_frame(
     return clip_box(best, width, height) if best else None
 
 
-def _mosaic_or_slot_boxes(image: Image.Image) -> list[tuple[int, int, int, int]]:
+def _snap_to_frame(
+    image: Image.Image, face: tuple[int, int, int, int]
+) -> tuple[int, int, int, int] | None:
+    return _snap_to_frame_bgr(_to_bgr_array(image), face)
+
+
+def _mosaic_or_slot_boxes_bgr(bgr) -> list[tuple[int, int, int, int]]:
     """Find ID-photo slots when YuNet cannot see a face (mosaic / heavy blur)."""
     import cv2
     import numpy as np
 
-    array = _to_rgb_array(image)
-    height, width = array.shape[0], array.shape[1]
-    gray = cv2.cvtColor(array, cv2.COLOR_RGB2GRAY)
+    if bgr.size == 0 or int(bgr.max()) - int(bgr.min()) < 15:
+        return []
+    height, width = bgr.shape[0], bgr.shape[1]
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     found: list[tuple[int, int, int, int]] = []
 
     # Join adjacent blocks of a pixelated portrait even without a frame.
@@ -434,18 +585,22 @@ def _mosaic_or_slot_boxes(image: Image.Image) -> list[tuple[int, int, int, int]]
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     for contour in contours:
         x, y, w, h = cv2.boundingRect(contour)
-        if not (0.48 <= w / h <= 0.92 and 0.006 <= w*h/(width*height) <= 0.16):
+        if not (0.48 <= w / h <= 0.92 and 0.006 <= w * h / (width * height) <= 0.16):
             continue
-        roi = array[y:y+h, x:x+w].astype(np.int16)
-        red, green, blue = roi.transpose(2, 0, 1)
+        roi = bgr[y : y + h, x : x + w].astype(np.int16)
+        blue, green, red = roi.transpose(2, 0, 1)
         warm = (red > green + 8) & (green > blue + 4) & (red > 90)
-        if warm.mean() < 0.10 or (gray[y:y+h, x:x+w] < 95).mean() < 0.08:
+        if warm.mean() < 0.10 or (gray[y : y + h, x : x + w] < 95).mean() < 0.08:
             continue
         pad = max(2, w // 30)
-        box = clip_box((x-pad, y-pad, w+2*pad, h+3*pad), width, height)
+        box = clip_box((x - pad, y - pad, w + 2 * pad, h + 3 * pad), width, height)
         if box:
             found.append(box)
     return _merge_unique(found, overlap=0.3)
+
+
+def _mosaic_or_slot_boxes(image: Image.Image) -> list[tuple[int, int, int, int]]:
+    return _mosaic_or_slot_boxes_bgr(_to_bgr_array(image))
 
 
 def detect_photo_boxes(image: Image.Image, *, model_path: str | None = None) -> list[tuple[int, int, int, int]]:
@@ -454,31 +609,46 @@ def detect_photo_boxes(image: Image.Image, *, model_path: str | None = None) -> 
     Also retries 90/180/270° (visually rotated scans), a second scale, and a
     classical photo-slot / mosaic finder when no face is found.
     """
-    width, height = image.size
+    bgr = _to_bgr_array(image)
+    height, width = bgr.shape[0], bgr.shape[1]
+    if bgr.size == 0 or int(bgr.max()) - int(bgr.min()) < 15:
+        return []
     scale = min(1.0, 1100 / max(width, height))
-    if scale < 1:
-        small = _scaled(image, scale)
-        return [mapped for box in detect_photo_boxes(small, model_path=model_path)
-                if (mapped := _scale_box(box, scale, width, height))]
+    work_bgr = _resize_array(bgr, scale) if scale < 1 else bgr
+    work_h, work_w = work_bgr.shape[0], work_bgr.shape[1]
     faces = []
+    angle = 0
+    rotated_work = work_bgr
     for angle in _ROTATIONS:
-        work = image.rotate(angle, expand=True) if angle else image
-        candidates = _yunet_multiscale(work, score=_YUNET_SCORE, model_path=model_path)
-        faces = [box for box in candidates if _photo_large_enough(box, *work.size)]
+        rotated_work = _rotate_array(work_bgr, angle) if angle else work_bgr
+        candidates = _yunet_multiscale_bgr(rotated_work, score=_YUNET_SCORE, model_path=model_path)
+        rh, rw = rotated_work.shape[0], rotated_work.shape[1]
+        faces = [box for box in candidates if _photo_large_enough(box, rw, rh)]
         if faces:
             break
     if faces and angle:
         # Expand in portrait orientation so the shoulder margin follows the scan.
-        return [mapped for box in _expand_photos(work, faces)
-                if (mapped := map_box_from_rotated(box, angle, width, height))]
-    return _expand_photos(image, faces)
+        expanded = [
+            mapped
+            for box in _expand_photos_bgr(rotated_work, faces)
+            if (mapped := map_box_from_rotated(box, angle, work_w, work_h))
+        ]
+    else:
+        expanded = _expand_photos_bgr(work_bgr, faces)
+    if scale < 1:
+        return [
+            mapped
+            for box in expanded
+            if (mapped := _scale_box(box, scale, width, height))
+        ]
+    return expanded
 
 
-def _expand_photos(image, faces):
-    width, height = image.size
+def _expand_photos_bgr(bgr, faces):
+    height, width = bgr.shape[0], bgr.shape[1]
     expanded: list[tuple[int, int, int, int]] = []
     for face in faces:
-        snapped = _snap_to_frame(image, face)
+        snapped = _snap_to_frame_bgr(bgr, face)
         # A full-page portrait needs less vertical padding than a small
         # certificate inset to keep the name immediately below it readable.
         if face[3] >= height * 0.15:
@@ -493,24 +663,28 @@ def _expand_photos(image, faces):
         if snapped:
             x, y, w, h = snapped
             fx, fy, fw, fh = face
-            if (x <= fx and y <= fy and x+w >= fx+fw and y+h >= fy+fh
+            if (x <= fx and y <= fy and x + w >= fx + fw and y + h >= fy + fh
                     and w >= 1.4 * fw and h >= 1.6 * fh):
                 expanded.append(snapped)
                 continue
         if grown:
             expanded.append(grown)
     if not expanded:
-        expanded.extend(_mosaic_or_slot_boxes(image))
+        expanded.extend(_mosaic_or_slot_boxes_bgr(bgr))
         if not expanded:
             for angle in _ROTATIONS[1:]:
-                rotated = image.rotate(angle, expand=True)
-                for box in _mosaic_or_slot_boxes(rotated):
+                rotated = _rotate_array(bgr, angle)
+                for box in _mosaic_or_slot_boxes_bgr(rotated):
                     mapped = map_box_from_rotated(box, angle, width, height)
                     if mapped and _photo_large_enough(mapped, width, height):
                         expanded.append(mapped)
                 if expanded:
                     break
     return _merge_unique(expanded, overlap=0.3)
+
+
+def _expand_photos(image, faces):
+    return _expand_photos_bgr(_to_bgr_array(image), faces)
 
 
 def detect_visual_boxes(

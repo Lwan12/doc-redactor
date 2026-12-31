@@ -16,7 +16,7 @@ from PIL import Image, ImageFilter
 
 from doc_redactor.engine import RedactionEngine
 from doc_redactor.export_style import is_certificate_export
-from doc_redactor.tesseract_cmd import find_tesseract, require_tesseract
+from doc_redactor.tesseract_cmd import find_tesseract, ocr_image_to_data, require_tesseract
 
 _OCR_LANG = "chi_sim+eng"
 _PAD = 4
@@ -66,12 +66,25 @@ def analyze_image_entities(
         # Always merge checksum-valid 18-digit windows from the same OCR
         # string. A bounded regex hit must not hide a second number on the page.
         entities.extend(_id18_from_ocr_dict(ocr_text, ocr_dict, entities, prepared.size, scale=scale))
+        ctx_dict = ocr_dict if scale == 1.0 else None
+        ctx_text = ocr_text if scale == 1.0 else ""
+        strips = None
         if not any(item.get("category") == ID18_NAME for item in entities):
-            entities.extend(_id18_image_entities(prepared, entities))
+            if min(prepared.size) >= 400:
+                strips = _number_strips(prepared)
+            entities.extend(
+                _id18_image_entities(
+                    prepared,
+                    entities,
+                    ocr_dict=ctx_dict,
+                    ocr_text=ctx_text,
+                    strips=strips,
+                )
+            )
         # Field label is enough to paint the value even when digit OCR fails the check.
         entities.extend(_id18_from_field_label(ocr_dict, entities, prepared.size, scale=scale))
         if not any(item["category"] == ID18_NAME for item in entities):
-            entities.extend(_retry_id_rows(prepared))
+            entities.extend(_retry_id_rows(prepared, ocr_dict=ctx_dict, strips=strips))
     if engine.category_enabled("出生日期") and ocr_dict:
         _cover_birth_fields(ocr_dict, entities, prepared.size, scale)
         if (not any(item["category"] == "出生日期" for item in entities)
@@ -167,13 +180,20 @@ def _id18_from_ocr_dict(
     return added
 
 
-def _id18_image_entities(image: Image.Image, existing: list[dict]) -> list[dict]:
+def _id18_image_entities(
+    image: Image.Image,
+    existing: list[dict],
+    *,
+    ocr_dict: dict | None = None,
+    ocr_text: str = "",
+    strips=None,
+) -> list[dict]:
     """Extra pass for faint, struck-through, or embedded 18-digit numbers."""
     from doc_redactor.idcard import ID18_NAME
 
     already = [box for item in existing if item.get("category") == ID18_NAME for box in item.get("boxes") or []]
     added = []
-    for box, snippet in detect_id18_boxes(image):
+    for box, snippet in detect_id18_boxes(image, ocr_dict=ocr_dict, ocr_text=ocr_text, strips=strips):
         if any(_boxes_overlap(box, other) for other in already):
             continue
         already.append(box)
@@ -255,7 +275,6 @@ def _cover_birth_fields(data, entities, size, scale):
 
 def _sideways_fields(image, engine):
     """Retry sparse, sideways certificate text at reading resolution."""
-    import pytesseract
     from doc_redactor.detectors import map_box_from_rotated
     from doc_redactor.idcard import ID18_NAME
 
@@ -263,8 +282,9 @@ def _sideways_fields(image, engine):
     small.thumbnail((1200, 1200), Image.Resampling.LANCZOS)
     for angle in (90, 270):
         work = small.rotate(angle, expand=True).convert("L").filter(ImageFilter.GaussianBlur(1))
-        data = pytesseract.image_to_data(work, lang=_OCR_LANG, config="--psm 11",
-                                        output_type=pytesseract.Output.DICT)
+        data = ocr_image_to_data(work, lang=_OCR_LANG, config="--psm 11")
+        if not data or not data.get("text"):
+            continue
         found = []
         scale = image.height / work.width
         size = (image.height, image.width)
@@ -438,14 +458,120 @@ def _number_strips(image: Image.Image):
     return strips
 
 
-def _retry_id_rows(image: Image.Image) -> list[dict]:
-    """Read a short label and its separated, faint number as a single row."""
-    import pytesseract
+_ID_LABEL_CHARS = frozenset("身份证号IDid")
 
+
+def _is_upright_ocr(ocr_dict: dict | None) -> bool:
+    """True when primary OCR already found >= 8 confident upright tokens."""
+    if not ocr_dict:
+        return False
+    texts = ocr_dict.get("text") or []
+    confs = ocr_dict.get("conf") or []
+    good = 0
+    for index, raw in enumerate(texts):
+        token = (raw or "").strip()
+        if not token:
+            continue
+        try:
+            conf = float(confs[index])
+        except (IndexError, TypeError, ValueError):
+            continue
+        if conf >= 55 and (
+            len(token) >= 2
+            or any(ch.isalpha() or "\u4e00" <= ch <= "\u9fff" for ch in token)
+        ):
+            good += 1
+            if good >= 8:
+                return True
+    return False
+
+
+def _prune_non_digit_strips(strips, ocr_dict: dict | None):
+    """Drop strips cleanly covered by confident non-digit, non-ID-label prose."""
+    if not ocr_dict or not strips:
+        return strips
+    texts = ocr_dict.get("text") or []
+    confs = ocr_dict.get("conf") or []
+    lefts = ocr_dict.get("left") or []
+    tops = ocr_dict.get("top") or []
+    widths = ocr_dict.get("width") or []
+    heights = ocr_dict.get("height") or []
+    tokens = []
+    for index, raw in enumerate(texts):
+        token = (raw or "").strip()
+        if not token:
+            continue
+        try:
+            bw, bh = int(widths[index]), int(heights[index])
+            bx, by = int(lefts[index]), int(tops[index])
+        except (IndexError, TypeError, ValueError):
+            continue
+        if bw <= 0 or bh <= 0:
+            continue
+        try:
+            conf = float(confs[index])
+        except (IndexError, TypeError, ValueError):
+            conf = -1.0
+        has_digit_or_id = any(ch.isdigit() or ch in _ID_LABEL_CHARS for ch in token)
+        tokens.append((bx, by, bx + bw, by + bh, conf, has_digit_or_id))
+    if not tokens:
+        return strips
+
+    kept = []
+    for item in strips:
+        sx0, sy0, sx1, sy1 = item[0]
+        sw = max(1, sx1 - sx0)
+        sh = max(1, sy1 - sy0)
+        strip_area = sw * sh
+        has_risky = False
+        cov_area = 0
+        x_spans: list[tuple[int, int]] = []
+        for tx0, ty0, tx1, ty1, conf, has_digit_or_id in tokens:
+            ix0 = max(sx0, tx0)
+            iy0 = max(sy0, ty0)
+            ix1 = min(sx1, tx1)
+            iy1 = min(sy1, ty1)
+            if ix1 <= ix0 or iy1 <= iy0:
+                continue
+            if has_digit_or_id:
+                has_risky = True
+                break
+            if conf >= 65:
+                cov_area += (ix1 - ix0) * (iy1 - iy0)
+                x_spans.append((ix0, ix1))
+        if not has_risky and x_spans:
+            x_spans.sort()
+            merged_w = 0
+            cur_s, cur_e = x_spans[0]
+            for s, e in x_spans[1:]:
+                if s <= cur_e:
+                    if e > cur_e:
+                        cur_e = e
+                else:
+                    merged_w += cur_e - cur_s
+                    cur_s, cur_e = s, e
+            merged_w += cur_e - cur_s
+            if cov_area >= 0.70 * strip_area or merged_w >= 0.70 * sw:
+                continue
+        kept.append(item)
+    return kept
+
+
+def _retry_id_rows(
+    image: Image.Image,
+    *,
+    ocr_dict: dict | None = None,
+    strips=None,
+) -> list[dict]:
+    """Read a short label and its separated, faint number as a single row."""
     if image.width < 240 or image.height < 120:
         return []
+    if strips is None:
+        strips = _number_strips(image)
+    if ocr_dict:
+        strips = _prune_non_digit_strips(strips, ocr_dict)
     found = []
-    for (x, y, end, base), _ in _number_strips(image):
+    for (x, y, end, base), _ in strips:
         height = base - y
         if not 5 * height <= end - x <= 12 * height:
             continue
@@ -454,8 +580,9 @@ def _retry_id_rows(image: Image.Image) -> list[dict]:
         pad = int(height * 0.15)
         top = max(0, y - pad)
         row = image.crop((left, top, end, min(image.height, base + pad)))
-        data = pytesseract.image_to_data(row, lang=_OCR_LANG, config="--psm 7",
-                                         output_type=pytesseract.Output.DICT)
+        data = ocr_image_to_data(row, lang=_OCR_LANG, config="--psm 7")
+        if not data or not data.get("text"):
+            continue
         for hit in _id18_from_field_label(data, [], row.size):
             # Keep the whole digit run even when OCR loses the last few digits.
             bx, by, w, h = hit["boxes"][0]
@@ -471,10 +598,14 @@ def _retry_id_rows(image: Image.Image) -> list[dict]:
     return found
 
 
-def detect_id18_boxes(image: Image.Image) -> list[tuple[tuple[int, int, int, int], str]]:
+def detect_id18_boxes(
+    image: Image.Image,
+    *,
+    ocr_dict: dict | None = None,
+    ocr_text: str = "",
+    strips=None,
+) -> list[tuple[tuple[int, int, int, int], str]]:
     """Locate checksum-valid 18-digit numbers on a raster, including rotated pages."""
-    import pytesseract
-
     from doc_redactor.detectors import map_box_from_rotated
     from doc_redactor.geometry import clip_box
     from doc_redactor.idcard import is_plausible_id18
@@ -489,25 +620,23 @@ def detect_id18_boxes(image: Image.Image) -> list[tuple[tuple[int, int, int, int
     def variants(src: Image.Image) -> list[Image.Image]:
         import cv2
         import numpy as np
-        from PIL import ImageEnhance
 
-        out = [src]
         gray = np.asarray(src.convert("L"))
         clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
-        out.append(Image.fromarray(clahe).convert("RGB"))
-        out.append(ImageEnhance.Contrast(src).enhance(2.0))
+        out = [Image.fromarray(clahe).convert("RGB"), src]
         binary = cv2.adaptiveThreshold(clahe, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 31, 15)
         # Drop long horizontal strokes that often strike through handwritten numbers.
         inv = 255 - binary
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(20, src.width // 40), 1))
         strokes = cv2.morphologyEx(inv, cv2.MORPH_OPEN, kernel)
-        cleaned = cv2.bitwise_or(binary, strokes)
-        out.append(Image.fromarray(cleaned).convert("RGB"))
+        if np.any(strokes):
+            cleaned = cv2.bitwise_or(binary, strokes)
+            out.append(Image.fromarray(cleaned).convert("RGB"))
         return out
 
     def boxes_from(src: Image.Image, config: str) -> list[tuple[tuple[int, int, int, int], str]]:
-        data = pytesseract.image_to_data(src, lang="eng", config=config, output_type=pytesseract.Output.DICT)
-        texts = data.get("text") or []
+        data = ocr_image_to_data(src, lang="eng", config=config)
+        texts = data.get("text") or [] if data else []
         n = len(texts)
         items = []
         for i in range(n):
@@ -561,27 +690,39 @@ def detect_id18_boxes(image: Image.Image) -> list[tuple[tuple[int, int, int, int
                     index += 1
         return hits
 
+    upright = _is_upright_ocr(ocr_dict)
+    angles = (0,) if upright else (0, 90)
+    turns = (0,) if upright else (0, 180)
     digits = "--psm 6 -c tessedit_char_whitelist=0123456789Xx"
-    for angle in (0, 90):
-        work = prepared if angle == 0 else prepared.rotate(angle, expand=True)
-        strips = _number_strips(work)
-        if not strips:
+    for angle in angles:
+        if angle == 0:
+            cur_strips = strips if strips is not None else _number_strips(prepared)
+            if ocr_dict:
+                cur_strips = _prune_non_digit_strips(cur_strips, ocr_dict)
+        else:
+            work = prepared.rotate(angle, expand=True)
+            cur_strips = _number_strips(work)
+        if not cur_strips:
             continue
-        for offset in range(0, len(strips), 64):
-            batch = strips[offset:offset + 64]
+        for offset in range(0, len(cur_strips), 64):
+            batch = cur_strips[offset : offset + 64]
             canvas = Image.new("RGB", (max(row.width for _, row in batch), 64 * len(batch)), "white")
             for index, (_, row) in enumerate(batch):
                 canvas.paste(row, (0, 64 * index))
             for variant in variants(canvas):
-                for turn in (0, 180):
+                for turn in turns:
                     view = variant if not turn else variant.rotate(turn)
                     for box, snippet in boxes_from(view, digits):
                         x, y, w, h = map_box_from_rotated(box, turn, *canvas.size)
                         index = (y + h // 2) // 64
                         (left, top, right, bottom), row = batch[index]
                         sx, sy = (right - left) / row.width, (bottom - top) / 64
-                        source = (left + int(x * sx), top + int((y - index * 64) * sy),
-                                  int(w * sx) + 2, int(h * sy) + 2)
+                        source = (
+                            left + int(x * sx),
+                            top + int((y - index * 64) * sy),
+                            int(w * sx) + 2,
+                            int(h * sy) + 2,
+                        )
                         mapped = map_box_from_rotated(source, angle, orig_w, orig_h)
                         if mapped:
                             found.append((mapped, snippet))
@@ -706,36 +847,61 @@ def _ocr_entities(
     engine: RedactionEngine,
     *,
     config: str | None = None,
-) -> tuple[list[dict], str]:
-    analyzer = _build_image_analyzer(engine)
-    ocr_kwargs = {"lang": _OCR_LANG}
-    if config:
-        ocr_kwargs["config"] = config
-    boxes = analyzer.analyze(image, ocr_kwargs=ocr_kwargs, language="en")
-    grouped: dict[tuple[str, int, int], dict] = {}
-    for box in boxes:
-        key = (box.entity_type, int(box.start), int(box.end))
-        item = grouped.get(key)
-        rect = (int(box.left), int(box.top), int(box.width), int(box.height))
-        if item is None:
-            grouped[key] = {
-                "category": box.entity_type,
-                "start": int(box.start),
-                "end": int(box.end),
-                "text": "",
-                "boxes": [rect],
-            }
-        else:
-            item["boxes"].append(rect)
-    ocr_text = getattr(analyzer, "last_ocr_text", "") or ""
-    ocr_dict = getattr(analyzer, "last_ocr_dict", None)
-    for item in grouped.values():
-        # What OCR read for this hit. Kept in memory for the screen only: the
-        # hit list and reports carry category counts, never this text.
-        read = ocr_text[item["start"] : item["end"]].strip()
-        item["text"] = read or _ocr_crop(image, item["boxes"][0]) or item["category"]
-        item["approx"] = engine.is_approximate_ocr_match(read) if read else False
-    return list(grouped.values()), ocr_text, ocr_dict
+) -> tuple[list[dict], str, dict]:
+    raw_dict = ocr_image_to_data(image, lang=_OCR_LANG, config=config or "")
+    if not raw_dict or not raw_dict.get("text"):
+        return [], "", {}
+    # Match ImageAnalyzerEngine.remove_space_boxes identically.
+    texts = raw_dict["text"]
+    idx = [i for i, text in enumerate(texts) if text != "" and not text.isspace()]
+    if not idx:
+        return [], "", {key: [] for key in raw_dict}
+    ocr_dict = {key: [raw_dict[key][i] for i in idx] for key in raw_dict}
+    words = ocr_dict["text"]
+    # Match OCR.get_text_from_ocr_dict identically (single space join).
+    ocr_text = " ".join(words)
+    hits = engine.for_ocr().find_hits(ocr_text)
+    grouped: list[dict] = []
+    if hits:
+        intervals: list[tuple[int, int, str, tuple[int, int, int, int]]] = []
+        pos = 0
+        lefts = ocr_dict["left"]
+        tops = ocr_dict["top"]
+        widths = ocr_dict["width"]
+        heights = ocr_dict["height"]
+        for i, word in enumerate(words):
+            start = pos
+            end = pos + len(word)
+            intervals.append((start, end, word, (int(lefts[i]), int(tops[i]), int(widths[i]), int(heights[i]))))
+            pos = end + 1
+        seen: dict[tuple[str, int, int], dict] = {}
+        for hit in hits:
+            hit_boxes = [
+                rect
+                for w_start, w_end, w_text, rect in intervals
+                if w_text and not w_text.isspace() and max(w_start, hit.start) < min(hit.end, w_end)
+            ]
+            if not hit_boxes:
+                continue
+            key = (hit.category, int(hit.start), int(hit.end))
+            item = seen.get(key)
+            if item is None:
+                read = ocr_text[hit.start : hit.end].strip()
+                item = {
+                    "category": hit.category,
+                    "start": int(hit.start),
+                    "end": int(hit.end),
+                    # What OCR read for this hit. Kept in memory for the screen only:
+                    # the hit list and reports carry category counts, never this text.
+                    "text": read or _ocr_crop(image, hit_boxes[0]) or hit.category,
+                    "boxes": list(hit_boxes),
+                    "approx": engine.is_approximate_ocr_match(read) if read else False,
+                }
+                seen[key] = item
+                grouped.append(item)
+            else:
+                item["boxes"].extend(hit_boxes)
+    return grouped, ocr_text, ocr_dict
 
 
 def _halve_box(box: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
