@@ -310,19 +310,96 @@ def prompt_dialog(
     return result["value"]
 
 
-def show_toast(parent: tk.Misc, text: str, undo_cmd, *, delay_ms: int = 10 * 60 * 1000) -> tk.Frame:
+def _mount_toast(
+    toast: tk.Frame,
+    *,
+    delay_ms: int,
+    y_offset: int,
+    on_close=None,
+):
+    timer_job: list[str | None] = [None]
+    closed = [False]
+
+    def cancel_timer() -> None:
+        job = timer_job[0]
+        if job is not None:
+            timer_job[0] = None
+            toast._toast_timer = None  # type: ignore[attr-defined]
+            try:
+                toast.after_cancel(job)
+            except tk.TclError:
+                pass
+
+    def notify_close() -> None:
+        if closed[0]:
+            return
+        closed[0] = True
+        if callable(on_close):
+            try:
+                on_close()
+            except tk.TclError:
+                pass
+
+    def hide() -> None:
+        cancel_timer()
+        try:
+            if toast.winfo_exists():
+                toast.destroy()
+        except tk.TclError:
+            pass
+        notify_close()
+
+    def _on_timer() -> None:
+        timer_job[0] = None
+        toast._toast_timer = None  # type: ignore[attr-defined]
+        hide()
+
+    def on_destroy(event=None) -> None:
+        if event is not None and event.widget is not toast:
+            return
+        cancel_timer()
+        notify_close()
+
+    toast.place(relx=1, rely=1, x=-16, y=y_offset, anchor="se")
+    toast.bind("<Destroy>", on_destroy, add="+")
+    toast._toast_timer = None  # type: ignore[attr-defined]
+    if delay_ms is not None and delay_ms >= 0:
+        job = toast.after(delay_ms, _on_timer)
+        timer_job[0] = job
+        toast._toast_timer = job  # type: ignore[attr-defined]
+    return hide
+
+
+def show_toast(
+    parent: tk.Misc,
+    text: str,
+    undo_cmd,
+    *,
+    delay_ms: int = 10 * 60 * 1000,
+    y_offset: int = -64,
+    on_close=None,
+) -> tk.Frame:
     toast = tk.Frame(parent, bg=INK, padx=12, pady=8)
     tk.Label(toast, text=text, bg=INK, fg="#ffffff", wraplength=360, justify="left").pack(side="left")
     ttk.Button(toast, text="撤销", command=undo_cmd).pack(side="left", padx=(12, 0))
-    toast.place(relx=1, rely=1, x=-16, y=-64, anchor="se")
+    _mount_toast(toast, delay_ms=delay_ms, y_offset=y_offset, on_close=on_close)
+    return toast
 
-    def hide() -> None:
-        try:
-            toast.destroy()
-        except tk.TclError:
-            pass
 
-    toast.after(delay_ms, hide)
+def show_notice_toast(
+    parent: tk.Misc,
+    text: str,
+    *,
+    delay_ms: int = 6000,
+    y_offset: int = -64,
+    on_close=None,
+) -> tk.Frame:
+    toast = tk.Frame(parent, bg=INK, padx=12, pady=8)
+    tk.Label(toast, text=text, bg=INK, fg="#ffffff", wraplength=380, justify="left").pack(side="left")
+    btn = ttk.Button(toast, text="知道了")
+    btn.pack(side="left", padx=(12, 0))
+    hide = _mount_toast(toast, delay_ms=delay_ms, y_offset=y_offset, on_close=on_close)
+    btn.configure(command=hide)
     return toast
 
 
