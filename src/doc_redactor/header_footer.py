@@ -953,7 +953,52 @@ def _partial_line_block(page, line_bbox: Box, key: str, entries, full_raw_cache:
     return _line_block_from_chars(chars, entries) if chars is not None else None
 
 
-def pdf_line_blocks(page, plan: Plan | None, lines: list[str]) -> dict[int, tuple[str, str]]:
+def _blocks_fast_raw(page, textpage, entries) -> list[tuple[str, tuple[str, str] | None]] | None:
+    """Fast block-level attribution from an existing ``textpage``.
+
+    Only partially overlapping or multi-source blocks trigger a clipped
+    ``rawdict`` read. Falls back to ``None`` if clipping alters line content
+    relative to the block's own lines so callers keep exact line pairing.
+    """
+    raw: list[tuple[str, tuple[str, str] | None]] = []
+    for blk in textpage.extractBLOCKS():
+        if blk[6] != 0:
+            continue
+        bb = (blk[0], blk[1], blk[2], blk[3])
+        overlapping = [entry for entry in entries if _boxes_touch(bb, entry[0])]
+        blk_lines = blk[4].splitlines()
+        if not overlapping:
+            for ln in blk_lines:
+                raw.append((_SPACES.sub("", ln), None))
+            continue
+        first_rs = overlapping[0][1]
+        if (
+            first_rs[0]
+            and all(rs == first_rs for _box, rs in overlapping[1:])
+            and any(_covers(box, bb) for box, _rs in overlapping)
+        ):
+            for ln in blk_lines:
+                raw.append((_SPACES.sub("", ln), first_rs))
+            continue
+        expected = [k for ln in blk_lines if (k := _SPACES.sub("", ln))]
+        sub = page.get_text("rawdict", clip=pymupdf.Rect(bb), flags=_TEXT_RAWDICT_FLAGS)
+        parsed: list[tuple[str, tuple[str, str] | None]] = []
+        for sblk in sub["blocks"]:
+            for rline in sblk.get("lines", ()):
+                chars = [ch for span in rline["spans"] for ch in span["chars"]]
+                key = _SPACES.sub("", "".join(ch["c"] for ch in chars))
+                if not key:
+                    continue
+                parsed.append((key, _line_block_from_chars(chars, entries)))
+        if [item[0] for item in parsed] != expected:
+            return None
+        raw.extend(parsed)
+    return raw
+
+
+def pdf_line_blocks(
+    page, plan: Plan | None, lines: list[str], *, textpage=None
+) -> dict[int, tuple[str, str]]:
     """Plain-text line index -> (role, source), for drawing the preview blocks.
 
     Lines of ``page.get_text("text")`` come in the same order as rawdict
@@ -965,29 +1010,36 @@ def pdf_line_blocks(page, plan: Plan | None, lines: list[str]) -> dict[int, tupl
     entries = _plan_page_index(plan).get(page.number)
     if not entries:
         return {}
-    raw = []
-    full_raw_cache: list[dict] = []
-    for block in page.get_text("dict", flags=_TEXT_DICT_FLAGS)["blocks"]:
-        for line in block.get("lines", ()):
-            text = "".join(span["text"] for span in line["spans"])
-            key = _SPACES.sub("", text)
-            if not key:
-                raw.append((key, None))
-                continue
-            lb = tuple(line["bbox"])
-            overlapping = [entry for entry in entries if _boxes_touch(lb, entry[0])]
-            if not overlapping:
-                raw.append((key, None))
-                continue
-            first_rs = overlapping[0][1]
-            if (
-                first_rs[0]
-                and all(rs == first_rs for _box, rs in overlapping[1:])
-                and any(_covers(box, lb) for box, _rs in overlapping)
-            ):
-                raw.append((key, first_rs))
-                continue
-            raw.append((key, _partial_line_block(page, lb, key, entries, full_raw_cache)))
+    raw = _blocks_fast_raw(page, textpage, entries) if textpage is not None else None
+    if raw is None:
+        raw = []
+        full_raw_cache: list[dict] = []
+        page_dict = (
+            page.get_text("dict", textpage=textpage)
+            if textpage is not None
+            else page.get_text("dict", flags=_TEXT_DICT_FLAGS)
+        )
+        for block in page_dict["blocks"]:
+            for line in block.get("lines", ()):
+                text = "".join(span["text"] for span in line["spans"])
+                key = _SPACES.sub("", text)
+                if not key:
+                    raw.append((key, None))
+                    continue
+                lb = tuple(line["bbox"])
+                overlapping = [entry for entry in entries if _boxes_touch(lb, entry[0])]
+                if not overlapping:
+                    raw.append((key, None))
+                    continue
+                first_rs = overlapping[0][1]
+                if (
+                    first_rs[0]
+                    and all(rs == first_rs for _box, rs in overlapping[1:])
+                    and any(_covers(box, lb) for box, _rs in overlapping)
+                ):
+                    raw.append((key, first_rs))
+                    continue
+                raw.append((key, _partial_line_block(page, lb, key, entries, full_raw_cache)))
     out: dict[int, tuple[str, str]] = {}
     j = 0
     for index, line in enumerate(lines):
@@ -1003,8 +1055,13 @@ def pdf_line_blocks(page, plan: Plan | None, lines: list[str]) -> dict[int, tupl
     return out
 
 
-def pdf_line_roles(page, plan: Plan | None, lines: list[str]) -> dict[int, str]:
-    return {i: role for i, (role, _source) in pdf_line_blocks(page, plan, lines).items()}
+def pdf_line_roles(
+    page, plan: Plan | None, lines: list[str], *, textpage=None
+) -> dict[int, str]:
+    return {
+        i: role
+        for i, (role, _source) in pdf_line_blocks(page, plan, lines, textpage=textpage).items()
+    }
 
 
 def union(boxes) -> Box | None:

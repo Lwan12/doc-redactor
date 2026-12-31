@@ -1134,7 +1134,9 @@ def _scan_pdf(
             lines = text.splitlines()
             pages.append(lines)
             if plan is not None and plan.candidates:
-                for line_index, (role, source) in hf.pdf_line_blocks(page, plan, lines).items():
+                for line_index, (role, source) in hf.pdf_line_blocks(
+                    page, plan, lines, textpage=textpage
+                ).items():
                     scan.hf_lines[(page_index, line_index)] = role
                     scan.hf_line_sources[(page_index, line_index)] = source
             found = find_page_hits(engine, text)
