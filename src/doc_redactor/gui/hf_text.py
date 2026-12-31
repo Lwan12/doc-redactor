@@ -26,15 +26,15 @@ PENDING_ROW_AUTO = "⚠ 待确认，不删（页眉页脚）"
 PENDING_ROW_EXTRA = "⚠ 待确认，不删（每页重复的一行）"
 CONFIRMED_ROW = "✓ 已确认删除（重复认出的部分）"
 BAR_PENDING_AUTO = (
-    "这个 PDF 没有页眉页脚标记，虚线框里的页眉、页脚是按每页重复认出的，"
+    "这个 PDF 没有页眉页脚标记，下方浅橙色标出的页眉、页脚是按每页重复认出的，"
     "可能混进续表标题、表头或脚注，现在不删。"
 )
 BAR_PENDING_EXTRA = (
     "页眉、页脚按文件标记删除，签署信息按固定文字删除，都不用确认。"
-    "虚线框里那一行没有标记，是按每页重复认出的，现在不删。"
+    "下方浅橙色标出的那一行没有标记，是按每页重复认出的，现在不删。"
 )
-BAR_CONFIRMED_AUTO = "虚线框里按每页重复认出的页眉、页脚，写出时会删除。"
-BAR_CONFIRMED_EXTRA = "虚线框里那一行写出时会删除。页眉、页脚按文件标记删除，签署信息按固定文字删除。"
+BAR_CONFIRMED_AUTO = "下方标出的按每页重复认出的页眉、页脚，写出时会删除。"
+BAR_CONFIRMED_EXTRA = "下方标出的那一行写出时会删除。页眉、页脚按文件标记删除，签署信息按固定文字删除。"
 BAR_SIGN_TAIL = "签署信息按固定文字识别，照常删除。"
 # #28 r3 m7: rows past the outer two taken because they are the same on
 # every page. Only a hint; recognition and the default (不删) are unchanged.
@@ -42,10 +42,10 @@ BAR_SIGN_TAIL = "签署信息按固定文字识别，照常删除。"
 # lines at 960×640 (#28 r2 M3). In the 「按每页重复认出」 text the hint goes
 # next to 「续表标题或脚注」 (#48 n1: that warning stays); elsewhere it is appended.
 BAR_PENDING_AUTO_FIXED = (
-    "这个 PDF 没有页眉页脚标记，虚线框里的页眉、页脚是按每页重复认出的，"
+    "这个 PDF 没有页眉页脚标记，下方浅橙色标出的页眉、页脚是按每页重复认出的，"
     "含 {n} 行固定文字，可能是表头、声明、续表标题或脚注，现在不删。"
 )
-BAR_FIXED = "虚线框含 {n} 行固定文字。"
+BAR_FIXED = "标出区域含 {n} 行固定文字。"
 # Right-pane value for a file that is blocked and so not written (merge-r5b S3).
 BLOCKED_VALUE = "— 未写出，不删"
 

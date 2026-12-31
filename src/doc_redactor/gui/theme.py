@@ -6,6 +6,8 @@ import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import ttk
 
+from doc_redactor.persist import MSG_OPEN_DIR, MSG_SAVE_FAIL
+
 BG_PAGE = "#fafafb"
 BG_SURFACE = "#ffffff"
 BG_INSET = "#f7f8f9"
@@ -277,3 +279,38 @@ def fit_label(parent, text: str, *, bg: str, fg: str, font, justify: str = "left
     frame.bind("<Configure>", sync)
     frame.after_idle(sync)
     return frame
+
+
+def save_failed_banner(parent, app) -> tk.Frame | None:
+    """Amber warning strip shown when saving settings failed."""
+    if not getattr(app, "save_failed", False):
+        return None
+    fonts = getattr(app, "fonts", None) or {}
+    small_font = fonts.get("small")
+    fail = tk.Frame(parent, bg=WARN_BG)
+    fail.pack(fill="x")
+    row = tk.Frame(fail, bg=WARN_BG)
+    row.pack(fill="x", padx=12, pady=6)
+    tk.Label(
+        row,
+        text="⚠ " + MSG_SAVE_FAIL,
+        bg=WARN_BG,
+        fg=WARN,
+        font=small_font,
+        anchor="w",
+        wraplength=560,
+        justify="left",
+    ).pack(side="left", fill="x", expand=True)
+    export_cmd = getattr(app, "export_rules_dialog", None)
+    ttk.Button(
+        row,
+        text="导出…",
+        command=export_cmd if callable(export_cmd) else None,
+    ).pack(side="right")
+    open_cmd = getattr(app, "open_settings_location", None)
+    ttk.Button(
+        row,
+        text=MSG_OPEN_DIR,
+        command=open_cmd if callable(open_cmd) else None,
+    ).pack(side="right", padx=6)
+    return fail
