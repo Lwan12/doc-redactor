@@ -10,7 +10,7 @@ STEP_FILES = 0
 STEP_RULES = 1
 STEP_SCAN = 2
 STEP_RESULT = 3
-STEP_NAMES = ("选文件", "选规则", "开始扫描", "查看结果")
+STEP_NAMES = ("选文件", "选规则", "扫描文件", "查看结果")
 
 MSG_BACK_TITLE = "返回修改？"
 MSG_BACK_BODY = "返回后，这次的扫描结果会清除，要重新扫描。"
@@ -20,6 +20,8 @@ MSG_BACK_STAY = "留在这里"
 MSG_BACK_FILES = "返回不会丢失已添加的文件。"
 MSG_STEP_TIP_LOSE = "回到这一步。这次的扫描结果会清除，要重新扫描。"
 MSG_STEP_TIP_KEEP = "回到这一步，不会丢失已添加的文件。"
+MSG_STEP_TIP_RESCAN_LOSE = "将清除当前扫描结果，并立即重新扫描。"
+MSG_STEP_TIP_RESCAN_WRITTEN = "已写出的文件会保留，将立即重新扫描。"
 MSG_WRITTEN_TOP = "已写出 {n} 个文件。想改规则，点「返回修改」，改完再出一份新的，这一份会保留。"
 MSG_STALE = "规则改过了，请重新扫描"
 MSG_STALE_DROP = "规则改过了，请重新扫描。原来取消勾选的位置会清除"
@@ -186,7 +188,9 @@ def step_clickable(*, target: int, current: int, reached: int, running: bool) ->
     return True
 
 
-def step_tip(*, on_result: bool, written: bool) -> str:
+def step_tip(*, on_result: bool, written: bool, target: int | None = None) -> str:
+    if on_result and target == STEP_SCAN:
+        return MSG_STEP_TIP_RESCAN_WRITTEN if written else MSG_STEP_TIP_RESCAN_LOSE
     if on_result and not written:
         return MSG_STEP_TIP_LOSE
     return MSG_STEP_TIP_KEEP

@@ -436,13 +436,32 @@ def size_label(path: Path) -> str:
     return f"{mb:.1f} MB"
 
 
+def _cancelled(cancel: Event | None) -> bool:
+    return cancel is not None and cancel.is_set()
+
+
+def _mark_cancelled(scan: FileScan) -> FileScan:
+    scan.status = "cancelled"
+    scan.error = None
+    scan.hits.clear()
+    scan.skipped_images.clear()
+    return scan
+
+
 def scan_path(
-    path: Path, engine: RedactionEngine, ids: IdGen | None = None, *, remove_hf: bool = False
+    path: Path,
+    engine: RedactionEngine,
+    ids: IdGen | None = None,
+    *,
+    remove_hf: bool = False,
+    cancel: Event | None = None,
 ) -> FileScan:
     ids = ids or IdGen()
     target = Path(path)
     kind = file_kind(target)
     base = FileScan(path=target, kind=kind or "", size_label=size_label(target) if target.exists() else "")
+    if _cancelled(cancel):
+        return _mark_cancelled(base)
     if not target.is_file():
         base.status = "fail"
         base.error = MSG_MISSING
@@ -453,9 +472,9 @@ def scan_path(
         return base
     try:
         if kind == KIND_WORD:
-            return _scan_docx(target, engine, ids, base, remove_hf)
+            return _scan_docx(target, engine, ids, base, remove_hf, cancel=cancel)
         if kind == KIND_PDF:
-            return _scan_pdf(target, engine, ids, base, remove_hf)
+            return _scan_pdf(target, engine, ids, base, remove_hf, cancel=cancel)
         if kind == KIND_SHEET:
             from doc_redactor.sheet import SheetRefused, fill_scan
 
@@ -504,7 +523,7 @@ def scan_paths(
             continue
         if progress is not None:
             progress(index, Path(path), "running")
-        results.append(scan_path(Path(path), engine, ids, remove_hf=remove_hf))
+        results.append(scan_path(Path(path), engine, ids, remove_hf=remove_hf, cancel=cancel))
         if progress is not None:
             progress(index, Path(path), results[-1].status)
     return results
@@ -530,6 +549,8 @@ def write_scans(
     add_watermark: bool = False,
     prefix: str | None = None,
     classify: bool = False,
+    cancel: Event | None = None,
+    progress=None,
 ) -> list[WriteResult]:
     destination = Path(outdir)
     cleaned_prefix, _ = sanitize_output_prefix(prefix)
@@ -539,33 +560,42 @@ def write_scans(
         return blocked_write_results(scans, str(exc))
     mapping = replacements or {}
     written: list[WriteResult] = []
-    for scan in scans:
+    for index, scan in enumerate(scans):
+        if _cancelled(cancel):
+            break
         if scan.status == "fail":
-            written.append(WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, error=scan.error))
+            result = WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, error=scan.error)
+            written.append(result)
+            if progress is not None:
+                progress(index, scan.path, "fail" if result.error else "done")
             continue
         if scan.blocked_reason:
-            written.append(
-                WriteResult(
-                    path=scan.path, dest=None, report=None, counts={}, skipped=True, error=scan.blocked_reason
-                )
+            result = WriteResult(
+                path=scan.path, dest=None, report=None, counts={}, skipped=True, error=scan.blocked_reason
             )
+            written.append(result)
+            if progress is not None:
+                progress(index, scan.path, "fail")
             continue
         if scan.unlocated_count > 0:
-            written.append(
-                WriteResult(
-                    path=scan.path,
-                    dest=None,
-                    report=None,
-                    counts={},
-                    skipped=True,
-                    error=MSG_UNLOCATED.format(n=scan.unlocated_count),
-                )
+            result = WriteResult(
+                path=scan.path,
+                dest=None,
+                report=None,
+                counts={},
+                skipped=True,
+                error=MSG_UNLOCATED.format(n=scan.unlocated_count),
             )
+            written.append(result)
+            if progress is not None:
+                progress(index, scan.path, "fail")
             continue
         if not scan.can_export(classify=classify):
             # No hit at all: say so, so the original is not taken for a redacted copy.
             note = MSG_NO_HITS if not scan.hits else None
             written.append(WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, note=note))
+            if progress is not None:
+                progress(index, scan.path, "done")
             continue
         file_prefix = cleaned_prefix
         if classify and scan.screened_sensitive is not None:
@@ -591,7 +621,11 @@ def write_scans(
                         note=MSG_ALREADY_WRITTEN,
                     )
                 )
+                if progress is not None:
+                    progress(index, scan.path, "done")
                 continue
+        if progress is not None:
+            progress(index, scan.path, "writing")
         try:
             counts = write_scan(scan, dest, replacements=mapping, engine=engine, add_watermark=add_watermark)
         except Exception as exc:
@@ -602,6 +636,8 @@ def write_scans(
             except OSError:
                 pass
             written.append(WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, error=str(exc)))
+            if progress is not None:
+                progress(index, scan.path, "fail")
             continue
         # Unlocated files were skipped above, so a leftover here is never one
         # of those hits counted twice. Any error inside the check blocks only
@@ -617,6 +653,8 @@ def write_scans(
             written.append(
                 WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, error=problem[1])
             )
+            if progress is not None:
+                progress(index, scan.path, "fail")
             continue
         if engine is not None and scan.kind in (KIND_WORD, KIND_PDF):
             labels = set(mapping.values()) | {engine.label(hit.category) for hit in scan.hits}
@@ -631,6 +669,8 @@ def write_scans(
                 )
             except LeakedText as exc:
                 written.append(WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, error=str(exc)))
+                if progress is not None:
+                    progress(index, scan.path, "fail")
                 continue
         if dest == standard:
             report_path = report_for(
@@ -650,6 +690,8 @@ def write_scans(
                 path=scan.path, dest=None, report=None, counts={}, skipped=True,
                 error=write_os_error_message(exc),
             ))
+            if progress is not None:
+                progress(index, scan.path, "fail")
             continue
         written.append(
             WriteResult(
@@ -663,6 +705,8 @@ def write_scans(
                 skipped_images=list(scan.skipped_images),
             )
         )
+        if progress is not None:
+            progress(index, scan.path, "done")
     return written
 
 
@@ -756,7 +800,15 @@ def _finish(scan: FileScan) -> FileScan:
     return scan
 
 
-def _scan_docx(path: Path, engine: RedactionEngine, ids: IdGen, scan: FileScan, remove_hf: bool = False) -> FileScan:
+def _scan_docx(
+    path: Path,
+    engine: RedactionEngine,
+    ids: IdGen,
+    scan: FileScan,
+    remove_hf: bool = False,
+    *,
+    cancel: Event | None = None,
+) -> FileScan:
     document = Document(str(path))
     roles: dict[str, str] = {}
     if remove_hf:
@@ -773,6 +825,8 @@ def _scan_docx(path: Path, engine: RedactionEngine, ids: IdGen, scan: FileScan, 
     # corner (footnotes, alt text, link targets...) counts on its own.
     numbers: dict[str, int] = {}
     for index, paragraph in enumerate(iter_document_paragraphs(document)):
+        if _cancelled(cancel):
+            return _mark_cancelled(scan)
         text = paragraph.text or ""
         paragraphs.append(text)
         # A tracked deletion comes just before its paragraph and is reported
@@ -806,7 +860,9 @@ def _scan_docx(path: Path, engine: RedactionEngine, ids: IdGen, scan: FileScan, 
     scan.comment_count = count_docx_comments(document)
     scan.blocked_reason = docx_media_block_reason(path)
     if not scan.blocked_reason:
-        _scan_docx_media(path, engine, ids, scan)
+        _scan_docx_media(path, engine, ids, scan, cancel=cancel)
+        if _cancelled(cancel):
+            return _mark_cancelled(scan)
     return _finish(scan)
 
 
@@ -832,7 +888,14 @@ def _docx_unit_roles(document, parts: set[str]) -> dict[str, str]:
     return roles
 
 
-def _scan_docx_media(path: Path, engine: RedactionEngine, ids: IdGen, scan: FileScan) -> None:
+def _scan_docx_media(
+    path: Path,
+    engine: RedactionEngine,
+    ids: IdGen,
+    scan: FileScan,
+    *,
+    cancel: Event | None = None,
+) -> None:
     try:
         with zipfile.ZipFile(path, "r") as archive:
             names = [info.filename for info in archive.infolist() if _is_media(info.filename)]
@@ -844,6 +907,9 @@ def _scan_docx_media(path: Path, engine: RedactionEngine, ids: IdGen, scan: File
     # docx_media_block_reason already refused files with pictures that do not
     # decode, or no Tesseract. Anything failing here still blocks the write.
     for media_index, (name, payload) in enumerate(payloads.items(), start=1):
+        if _cancelled(cancel):
+            _mark_cancelled(scan)
+            return
         try:
             with Image.open(io.BytesIO(payload)) as opened:
                 opened.load()
@@ -873,11 +939,21 @@ def _scan_docx_media(path: Path, engine: RedactionEngine, ids: IdGen, scan: File
             )
 
 
-def _scan_pdf(path: Path, engine: RedactionEngine, ids: IdGen, scan: FileScan, remove_hf: bool = False) -> FileScan:
+def _scan_pdf(
+    path: Path,
+    engine: RedactionEngine,
+    ids: IdGen,
+    scan: FileScan,
+    remove_hf: bool = False,
+    *,
+    cancel: Event | None = None,
+) -> FileScan:
     document = pymupdf.open(path)
     try:
         if document.is_encrypted:
             raise ValueError(MSG_ENCRYPTED_PDF)
+        if _cancelled(cancel):
+            return _mark_cancelled(scan)
         plan = None
         if remove_hf:
             # Before prepare_pdf: it drops the /Pagination artifact tags.
@@ -887,6 +963,8 @@ def _scan_pdf(path: Path, engine: RedactionEngine, ids: IdGen, scan: FileScan, r
         prepare_pdf(document)
         pages: list[list[str]] = []
         for page_index, page in enumerate(document):
+            if _cancelled(cancel):
+                return _mark_cancelled(scan)
             textpage = page_textpage(page)
             text = page.get_text("text", textpage=textpage)
             lines = text.splitlines()
@@ -923,15 +1001,19 @@ def _scan_pdf(path: Path, engine: RedactionEngine, ids: IdGen, scan: FileScan, r
         scan.blocked_reason = pdf_image_block_reason(document)
         if not scan.blocked_reason:
             try:
-                _scan_pdf_images(document, engine, ids, scan)
+                _scan_pdf_images(document, engine, ids, scan, cancel=cancel)
             except Exception as exc:
                 scan.blocked_reason = _blocked_message(exc)
                 scan.hits = [hit for hit in scan.hits if not hit.unit.startswith(("pdfimg:", "pdfinline:", "pdfpage:"))]
             else:
+                if _cancelled(cancel):
+                    return _mark_cancelled(scan)
                 try:
-                    _scan_pdf_visual_pages(document, engine, ids, scan)
+                    _scan_pdf_visual_pages(document, engine, ids, scan, cancel=cancel)
                 except Exception:
                     scan.blocked_reason = "页面图片检查未完成，请重试或人工检查。"
+                if _cancelled(cancel):
+                    return _mark_cancelled(scan)
     finally:
         document.close()
     return _finish(scan)
@@ -948,14 +1030,27 @@ def _union(rects):
     )
 
 
-def _scan_pdf_images(document, engine: RedactionEngine, ids: IdGen, scan: FileScan) -> None:
+def _scan_pdf_images(
+    document,
+    engine: RedactionEngine,
+    ids: IdGen,
+    scan: FileScan,
+    *,
+    cancel: Event | None = None,
+) -> None:
     seen: set[int] = set()
     skipped_xrefs: dict[int, int] = {}
     image_index = 0
     for page in document:
+        if _cancelled(cancel):
+            _mark_cancelled(scan)
+            return
         images = page.get_images(full=True) or []
         masks = {item[1] for item in images if len(item) > 1 and item[1]}
         for item in images:
+            if _cancelled(cancel):
+                _mark_cancelled(scan)
+                return
             xref = item[0]
             if xref in skipped_xrefs:
                 location = skipped_pdf_image(page.number + 1, skipped_xrefs[xref], f"pdfimg:{xref}")
@@ -990,12 +1085,18 @@ def _scan_pdf_images(document, engine: RedactionEngine, ids: IdGen, scan: FileSc
                     )
                 )
     for page in document:
+        if _cancelled(cancel):
+            _mark_cancelled(scan)
+            return
         try:
             found = inline_images(page)
         except WriteBlocked as exc:
             index = image_index + getattr(exc, "inline_position", 0) + 1
             raise WriteBlocked(MSG_BAD_IMAGE_AT.format(page=page.number + 1, index=index)) from exc
         for inline_index, (info, image) in enumerate(found):
+            if _cancelled(cancel):
+                _mark_cancelled(scan)
+                return
             image_index += 1
             try:
                 entities = _ocr_entities(image, engine, page.number + 1, image_index)
@@ -1021,7 +1122,14 @@ def _scan_pdf_images(document, engine: RedactionEngine, ids: IdGen, scan: FileSc
                 )
 
 
-def _scan_pdf_visual_pages(document, engine: RedactionEngine, ids: IdGen, scan: FileScan) -> None:
+def _scan_pdf_visual_pages(
+    document,
+    engine: RedactionEngine,
+    ids: IdGen,
+    scan: FileScan,
+    *,
+    cancel: Event | None = None,
+) -> None:
     """Find QR codes, ID photos, and page-OCR ID numbers on upright page pixmaps."""
     from PIL import Image as _Image
 
@@ -1035,6 +1143,9 @@ def _scan_pdf_visual_pages(document, engine: RedactionEngine, ids: IdGen, scan: 
     want_visual = QR_NAME in detectors or PHOTO_NAME in detectors
     want_id = engine.category_enabled(ID18_NAME)
     for page in document:
+        if _cancelled(cancel):
+            _mark_cancelled(scan)
+            return
         page_index = page.number
         text = ""
         if page_index < len(scan.pages):

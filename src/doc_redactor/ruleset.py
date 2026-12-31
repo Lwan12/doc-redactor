@@ -179,6 +179,7 @@ class UndoRecord:
     label: str
     snapshot: list[Rule]
     created_at: float
+    meta: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -729,13 +730,17 @@ class RuleSet:
             return None
         return self._undo.label
 
-    def undo(self) -> bool:
+    def undo_with_meta(self) -> tuple[bool, dict | None]:
         if self.undo_label() is None:
-            return False
+            return False, None
         assert self._undo is not None
-        self.rules = self._undo.snapshot
+        record = self._undo
+        self.rules = record.snapshot
         self._undo = None
-        return True
+        return True, copy.deepcopy(record.meta)
+
+    def undo(self) -> bool:
+        return self.undo_with_meta()[0]
 
     def add(self, rule: Rule, *, overwrite: bool = False) -> None:
         existing = self.find_index(rule.name)
@@ -824,8 +829,8 @@ class RuleSet:
             return
         self.rules = default_rules()
 
-    def restore_defaults(self, *, label: str, desktop: bool = False) -> None:
-        self._push(label)
+    def restore_defaults(self, *, label: str, desktop: bool = False, meta: dict | None = None) -> None:
+        self._push(label, meta=meta)
         self.rules = RuleSet.desktop(default_rules()).rules if desktop else default_rules()
 
     def to_engine(self) -> RedactionEngine:
@@ -949,11 +954,12 @@ class RuleSet:
             count += 1
         return count
 
-    def _push(self, label: str) -> None:
+    def _push(self, label: str, *, meta: dict | None = None) -> None:
         self._undo = UndoRecord(
             label=label,
             snapshot=copy.deepcopy(self.rules),
             created_at=self._clock(),
+            meta=copy.deepcopy(meta) if meta is not None else None,
         )
 
 
@@ -1200,6 +1206,7 @@ __all__ = [
     "RuleCapability",
     "RuleReadiness",
     "ReadinessIssue",
+    "UndoRecord",
     "RuleSet",
     "LibraryItem",
     "ImportPreview",

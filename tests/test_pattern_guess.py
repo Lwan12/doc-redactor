@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from doc_redactor.idcard import checksum_char
@@ -10,8 +12,11 @@ from doc_redactor.pattern_guess import (
     MSG_EMPTY,
     MSG_GUESSED,
     MSG_NO_HIT,
+    MSG_TIMEOUT,
     MSG_TOO_MANY,
     MSG_UNSURE,
+    REGEX_PREVIEW_TIMEOUT,
+    REGEX_SCAN_TIMEOUT,
     TEMPLATES,
     TEST_HIT_WARN,
     TestHit,
@@ -374,3 +379,41 @@ def test_find_rule_test_hits_matches_production():
 
     # Detector has no text hits.
     assert find_rule_test_hits(Rule(name=QR_NAME, kind=KIND_DETECTOR), "anything") == []
+
+
+def test_redos_timeout_in_preview_and_rule_test_hits():
+    assert REGEX_PREVIEW_TIMEOUT == 0.05
+    assert REGEX_SCAN_TIMEOUT == 0.5
+    assert "正则" not in MSG_TIMEOUT
+    assert "regex" not in MSG_TIMEOUT.lower()
+    assert "pattern" not in MSG_TIMEOUT.lower()
+
+    evil = r"(a|aa)+$"
+    text = "a" * 35 + "!"
+
+    start = time.monotonic()
+    with pytest.raises(TimeoutError):
+        find_test_hits(evil, text, case_sensitive=False, timeout=REGEX_PREVIEW_TIMEOUT)
+    assert time.monotonic() - start < 0.2
+
+    start = time.monotonic()
+    ev = evaluate_rule_form(
+        name="慢规则",
+        examples_text="",
+        placeholder="",
+        test_text=text,
+        existing_names=[],
+        advanced=evil,
+        input_mode=MODE_ADVANCED,
+    )
+    elapsed = time.monotonic() - start
+    assert elapsed < 0.2
+    assert ev.status == "invalid"
+    assert ev.invalid is True
+    assert ev.can_save is False
+    assert ev.message == MSG_TIMEOUT
+
+    slow_rule = Rule(name="慢规则", kind=KIND_PATTERN, pattern=evil)
+    start = time.monotonic()
+    assert find_rule_test_hits(slow_rule, text, timeout=REGEX_PREVIEW_TIMEOUT) == []
+    assert time.monotonic() - start < 0.2
