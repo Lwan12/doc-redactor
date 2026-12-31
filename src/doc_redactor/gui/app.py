@@ -174,6 +174,18 @@ def _desktop_client_area(root: tk.Tk):
 
 
 class App:
+    writing: bool = False
+    write_progress: tuple[int, int, str] = (0, 0, "")
+    file_add_notice: tuple[str, str] | None = None
+    write_generation: int = 0
+    _scan_queue: queue.Queue | None = None
+    _write_queue: queue.Queue | None = None
+    _write_cancel: Event | None = None
+    _scan_poll_job = None
+    _write_poll_job = None
+    _output_check_job = None
+    shoot: bool = False
+
     def __init__(self, root: tk.Tk, dnd_type=None, *, shoot: bool = False) -> None:
         self.root = root
         self.dnd_type = dnd_type
