@@ -115,6 +115,7 @@ def gui(tmp_path: Path, monkeypatch):
     out_dir.mkdir(parents=True, exist_ok=True)
     app = App(root, dnd, shoot=True)
     app.output_var.set(str(out_dir))
+    root.maxsize(1600, 1000)
     root.geometry("1440x900+0+0")
     root.deiconify()
     _settle(app)
