@@ -20,7 +20,7 @@ SENSITIVE = "已处理-敏感"
 NO_MATCH = "已处理-非敏感"
 REVIEW = "需复核"
 EXAMPLE_PREFIX = f"【{NO_MATCH}】"
-MSG_PREFIX_HINT = f"留空则保持现在的文件名主体，自动加分类，如{EXAMPLE_PREFIX}"
+MSG_PREFIX_HINT = f"留空则保持现在的文件名主体；填写自定义前缀时仍会自动加分类，如 {EXAMPLE_PREFIX}自定义前缀"
 MSG_PREFIX_CLEANED = "已去掉不能用于文件名的字符"
 
 # Temporary / sidecar names derived from the main destination:
@@ -181,3 +181,22 @@ def warnings_for(path: Path, outdir: Path, *, partial: bool = True, prefix: str 
     """Sidecar warnings name; same prefix budget as the main destination."""
     dest = destination_for(path, outdir, partial=partial, prefix=prefix)
     return dest.with_suffix(_WARNINGS_SUFFIX)
+
+
+def preview_output_name(
+    prefix: str,
+    *,
+    sample_name: str = "示例文件.docx",
+    label: str = NO_MATCH,
+) -> tuple[str, bool]:
+    """Preview the classified export filename and whether the prefix was clipped."""
+    sample = Path(sample_name)
+    stem = sample.stem
+    suffix = sample.suffix
+    cleaned, _ = sanitize_output_prefix(prefix)
+    full_prefix = classified_prefix(label, cleaned) if cleaned else f"【{label}】"
+    clipped = clip_prefix_for_export(stem, suffix, full_prefix)
+    was_clipped = bool(full_prefix) and len(clipped) < len(full_prefix)
+    peer = longest_export_reserved_len(stem, suffix, partial=False)
+    name = compose_output_name(stem, f".redacted{suffix}", full_prefix, peer_reserved_len=peer)
+    return name, was_clipped

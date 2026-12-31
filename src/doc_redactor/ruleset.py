@@ -491,22 +491,19 @@ def add_words(
     added: list[str] = []
     skipped: list[str] = []
     current = list(existing)
-
-    def seen(word: str) -> bool:
-        if case_sensitive:
-            return word in current or word in added
-        lowered = word.lower()
-        return any(item.lower() == lowered for item in current) or any(
-            item.lower() == lowered for item in added
-        )
+    seen_keys: set[str] = {
+        item if case_sensitive else item.lower() for item in current
+    }
 
     for raw in incoming:
         word = raw.strip()
         if not word:
             continue
-        if seen(word):
+        key = word if case_sensitive else word.lower()
+        if key in seen_keys:
             skipped.append(word)
         else:
+            seen_keys.add(key)
             added.append(word)
     current.extend(added)
     return current, added, skipped
