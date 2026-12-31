@@ -71,6 +71,7 @@ class _TessApiHandle:
     def __init__(self, lib, api_ptr) -> None:
         self._lib = lib
         self._api = api_ptr
+        self.whitelist: str = ""
 
     @property
     def ptr(self):
@@ -161,6 +162,10 @@ def _load_libtesseract(command: str):
                 loaded.TessDeleteText.restype = None
                 loaded.TessBaseAPIClear.argtypes = [ctypes.c_void_p]
                 loaded.TessBaseAPIClear.restype = None
+                clear_ac = getattr(loaded, "TessBaseAPIClearAdaptiveClassifier", None)
+                if clear_ac is not None:
+                    clear_ac.argtypes = [ctypes.c_void_p]
+                    clear_ac.restype = None
                 lib = loaded
                 break
             except Exception:
@@ -169,7 +174,7 @@ def _load_libtesseract(command: str):
         return lib
 
 
-def _resolve_tessdata_dir(command: str) -> Path | None:
+def _resolve_tessdata_dir(command: str, lang: str = "") -> Path | None:
     env_prefix = os.environ.get("TESSDATA_PREFIX", "").strip()
     if env_prefix:
         path = Path(env_prefix)
@@ -181,12 +186,25 @@ def _resolve_tessdata_dir(command: str) -> Path | None:
         Path("/opt/homebrew/share/tessdata"),
         Path("/usr/local/share/tessdata"),
         Path("/usr/share/tesseract-ocr/5/tessdata"),
+        Path("/usr/share/tesseract-ocr/4.00/tessdata"),
         Path("/usr/share/tessdata"),
     )
-    for candidate in candidates:
-        if candidate.is_dir():
+    existing = [candidate for candidate in candidates if candidate.is_dir()]
+    if not existing:
+        return None
+    requested = [part.strip() for part in str(lang or "").split("+") if part.strip()]
+    if not requested:
+        return existing[0]
+    best_dir = existing[0]
+    best_count = -1
+    for candidate in existing:
+        count = sum(1 for part in requested if (candidate / f"{part}.traineddata").is_file())
+        if count == len(requested):
             return candidate
-    return None
+        if count > best_count:
+            best_count = count
+            best_dir = candidate
+    return best_dir
 
 
 def _resolve_languages(tessdata_dir: Path, lang: str) -> str | None:
@@ -262,6 +280,7 @@ def _get_thread_api(lib, tessdata_dir: Path, resolved_lang: str) -> _TessApiHand
     if set_var is not None:
         try:
             set_var(api_ptr, b"debug_file", os.devnull.encode())
+            set_var(api_ptr, b"tessedit_create_tsv", b"1")
         except Exception:
             pass
     handle = _TessApiHandle(lib, api_ptr)
@@ -269,7 +288,7 @@ def _get_thread_api(lib, tessdata_dir: Path, resolved_lang: str) -> _TessApiHand
     return handle
 
 
-def _prepare_image_bytes(image) -> tuple[bytes, int, int, int, int] | None:
+def _prepare_image_bytes(image) -> tuple[bytes, int, int, int, int | None] | None:
     from PIL import Image
 
     if not isinstance(image, Image.Image):
@@ -282,7 +301,7 @@ def _prepare_image_bytes(image) -> tuple[bytes, int, int, int, int] | None:
                 return None
         except Exception:
             return None
-    dpi_val = _DEFAULT_DPI
+    dpi_val: int | None = None
     dpi_info = image.info.get("dpi")
     if isinstance(dpi_info, (tuple, list)) and dpi_info:
         try:
@@ -324,7 +343,7 @@ def ocr_image_to_data(image, *, lang: str, config: str = "") -> dict:
     command = find_tesseract()
     if not command or not Path(command).is_file():
         return _fallback()
-    tessdata_dir = _resolve_tessdata_dir(command)
+    tessdata_dir = _resolve_tessdata_dir(command, lang)
     if tessdata_dir is None:
         return _fallback()
     if sys.platform == "win32" and not str(tessdata_dir).isascii():
@@ -348,9 +367,12 @@ def ocr_image_to_data(image, *, lang: str, config: str = "") -> dict:
         api = handle.ptr
         try:
             lib.TessBaseAPISetPageSegMode(api, psm)
-            lib.TessBaseAPISetVariable(api, b"tessedit_char_whitelist", whitelist.encode("utf-8"))
+            if whitelist != handle.whitelist:
+                lib.TessBaseAPISetVariable(api, b"tessedit_char_whitelist", whitelist.encode("utf-8"))
+                handle.whitelist = whitelist
             lib.TessBaseAPISetImage(api, raw_bytes, width, height, bpp, width * bpp)
-            lib.TessBaseAPISetSourceResolution(api, dpi_val)
+            if dpi_val is not None:
+                lib.TessBaseAPISetSourceResolution(api, dpi_val)
             ptr = lib.TessBaseAPIGetTsvText(api, 0)
             if not ptr:
                 return _fallback()
@@ -360,10 +382,16 @@ def ocr_image_to_data(image, *, lang: str, config: str = "") -> dict:
                 lib.TessDeleteText(ptr)
             if raw_tsv is None:
                 return _fallback()
-            tsv = _TSV_HEADER + raw_tsv.decode("utf-8")
+            tsv = _TSV_HEADER + raw_tsv.decode("utf-8").replace("\r\n", "\n")
             return pytesseract.pytesseract.file_to_dict(tsv, "\t", -1)
         finally:
             lib.TessBaseAPIClear(api)
+            clear_ac = getattr(lib, "TessBaseAPIClearAdaptiveClassifier", None)
+            if clear_ac is not None:
+                try:
+                    clear_ac(api)
+                except Exception:
+                    pass
     except Exception:
         return _fallback()
 

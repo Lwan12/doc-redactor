@@ -73,3 +73,37 @@ def test_configure_sets_sibling_tessdata(monkeypatch, tmp_path: Path):
         assert kwargs["env"]["TESSDATA_PREFIX"] == "tessdata"
     else:
         assert os.environ["TESSDATA_PREFIX"] == str(folder / "tessdata")
+
+
+def test_resolve_tessdata_dir_prefers_complete_languages(monkeypatch, tmp_path: Path):
+    from doc_redactor.tesseract_cmd import _resolve_tessdata_dir
+
+    monkeypatch.delenv("TESSDATA_PREFIX", raising=False)
+    # Earlier sibling has only eng; later share/tessdata has both chi_sim and eng.
+    bin_dir = tmp_path / "usr" / "bin"
+    bin_dir.mkdir(parents=True)
+    binary = bin_dir / "tesseract"
+    binary.write_text("x", encoding="utf-8")
+    partial = bin_dir / "tessdata"
+    partial.mkdir()
+    (partial / "eng.traineddata").write_bytes(b"e")
+    complete = tmp_path / "usr" / "share" / "tessdata"
+    complete.mkdir(parents=True)
+    (complete / "eng.traineddata").write_bytes(b"e")
+    (complete / "chi_sim.traineddata").write_bytes(b"c")
+
+    assert _resolve_tessdata_dir(str(binary), "chi_sim+eng") == complete
+    assert _resolve_tessdata_dir(str(binary), "eng") == partial
+
+
+def test_prepare_image_bytes_dpi_handling():
+    from PIL import Image
+
+    from doc_redactor.tesseract_cmd import _prepare_image_bytes
+
+    plain = Image.new("RGB", (40, 20), "white")
+    assert _prepare_image_bytes(plain)[4] is None
+
+    with_dpi = Image.new("RGB", (40, 20), "white")
+    with_dpi.info["dpi"] = (300, 300)
+    assert _prepare_image_bytes(with_dpi)[4] == 300
