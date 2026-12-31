@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import tkinter as tk
 from tkinter import ttk
 
@@ -36,6 +37,7 @@ from doc_redactor.pattern_guess import (
     MODE_EXAMPLES,
     MODE_PLACEHOLDER,
     MODE_TEMPLATE,
+    MSG_DUP,
     TEMPLATE_DATE,
     TEMPLATE_DIGITS,
     TEMPLATES,
@@ -81,6 +83,70 @@ def _keep_var(view, var: tk.Variable):
         view._vars = []
     view._vars.append(var)
     return var
+
+
+_LIVE_DEBOUNCE_MS = 150
+
+
+def _schedule_editor_eval(view, callback, delay_ms: int = _LIVE_DEBOUNCE_MS) -> None:
+    if hasattr(view, "schedule_eval"):
+        view.schedule_eval(callback, delay_ms)
+    else:
+        callback()
+
+
+def _cancel_editor_eval(view) -> None:
+    if hasattr(view, "_cancel_eval_job"):
+        view._cancel_eval_job()
+
+
+def _draft_restored_banner(parent, app, form: dict, *, padx: int = 12, pady: tuple[int, int] = (8, 0)):
+    """Compact info strip shown when an unsaved editor draft was restored (REL-08)."""
+    if not form.get("_draft_restored"):
+        return None
+    fonts = app.fonts
+    banner = tk.Frame(parent, bg=BADGE_BUILTIN_BG, highlightthickness=1, highlightbackground=LINE2)
+    banner.pack(fill="x", padx=padx, pady=pady)
+    inner = tk.Frame(banner, bg=BADGE_BUILTIN_BG)
+    inner.pack(fill="x", padx=10, pady=5)
+    ttk.Button(
+        inner,
+        text="放弃草稿",
+        command=lambda: app.discard_editor_draft(),
+    ).pack(side="right", padx=(8, 0))
+    fit_label(
+        inner,
+        "ⓘ 已恢复上次未保存草稿",
+        bg=BADGE_BUILTIN_BG,
+        fg=BADGE_BUILTIN_FG,
+        font=fonts["small"],
+    ).pack(side="left", fill="x", expand=True)
+    return banner
+
+
+def _apply_name_to_eval(base_ev, *, name: str, existing_names: list[str], editing_name: str | None, overwrite: bool):
+    """Derive a FormEval when only rule name / overwrite changed without re-running regex matching."""
+    if base_ev.status in ("guessing", "invalid", "empty", "unsure"):
+        return base_ev
+    trimmed = name.strip()
+    duplicate = bool(trimmed) and any(item == trimmed and item != editing_name for item in existing_names)
+    if duplicate and not overwrite:
+        return replace(
+            base_ev,
+            status="dup",
+            message=MSG_DUP.format(name=trimmed),
+            icon="✕",
+            tone="err",
+            hits=[],
+            can_save=False,
+            duplicate=True,
+        )
+    can_save = bool(trimmed) and bool(base_ev.pattern) and (base_ev.guess.ok or base_ev.status != "empty")
+    return replace(
+        base_ev,
+        can_save=can_save,
+        duplicate=duplicate,
+    )
 
 
 def _bind_text_sync(view, widget: tk.Text, sync_fn, *, initial: str):
@@ -444,7 +510,11 @@ def build_builtin_page(view) -> None:
         actions,
         text="确定",
         style="Primary.TButton",
-        command=lambda: (view.flush_pending_edits() if hasattr(view, "flush_pending_edits") else None, app.save_builtin_rule()),
+        command=lambda: (
+            view.flush_pending_edits() if hasattr(view, "flush_pending_edits") else None,
+            view.flush_eval() if hasattr(view, "flush_eval") else None,
+            app.save_builtin_rule(),
+        ),
     ).pack(side="right", fill="y")
     ttk.Button(actions, text="取消", command=app.cancel_rule_edit).pack(side="right", padx=(0, 8))
     if modified:
@@ -617,6 +687,12 @@ def build_builtin_page(view) -> None:
         anchor="w",
     ).pack(fill="x", anchor="w", pady=(4, 0))
 
+    cache = {
+        "test_key": None,
+        "hits": [],
+        "after_key": None,
+    }
+
     def update_live(*_args) -> None:
         if not test_text.winfo_exists():
             return
@@ -630,11 +706,18 @@ def build_builtin_page(view) -> None:
 
         _set_fit_label(effect_lbl, text=f"{sample_ex}  →  {effective_repl}")
 
-        hits = find_rule_test_hits(rule, raw_test)
-        paint_hits(test_text, hits)
-        _render_after_preview(after_text, raw_test, hits, effective_repl)
+        if cache["test_key"] != raw_test:
+            cache["hits"] = find_rule_test_hits(rule, raw_test)
+            cache["test_key"] = raw_test
+            paint_hits(test_text, cache["hits"])
+            cache["after_key"] = None
+        hits = cache["hits"]
 
         if pmode == "after":
+            after_key = (raw_test, effective_repl, id(hits))
+            if cache["after_key"] != after_key:
+                _render_after_preview(after_text, raw_test, hits, effective_repl)
+                cache["after_key"] = after_key
             if test_text.winfo_manager():
                 test_text.pack_forget()
             if not after_text.winfo_manager():
@@ -657,9 +740,22 @@ def build_builtin_page(view) -> None:
                 fg=WARN,
             )
 
-    repl_var.trace_add("write", update_live)
-    mode_var.trace_add("write", update_live)
-    _bind_text_sync(view, test_text, update_live, initial=form.get("test", ""))
+    def on_repl_typed(*_args) -> None:
+        form["replacement"] = repl_var.get()
+        _schedule_editor_eval(view, update_live)
+
+    def on_test_typed() -> None:
+        if test_text.winfo_exists():
+            form["test"] = test_text.get("1.0", "end-1c")
+        _schedule_editor_eval(view, update_live)
+
+    def on_mode_clicked(*_args) -> None:
+        _cancel_editor_eval(view)
+        update_live()
+
+    repl_var.trace_add("write", on_repl_typed)
+    mode_var.trace_add("write", on_mode_clicked)
+    _bind_text_sync(view, test_text, on_test_typed, initial=form.get("test", ""))
     update_live()
 
 
@@ -690,7 +786,11 @@ def build_custom_edit_page(view) -> None:
         actions,
         text="确定",
         style="Primary.TButton",
-        command=lambda: (view.flush_pending_edits() if hasattr(view, "flush_pending_edits") else None, app.save_rule()),
+        command=lambda: (
+            view.flush_pending_edits() if hasattr(view, "flush_pending_edits") else None,
+            view.flush_eval() if hasattr(view, "flush_eval") else None,
+            app.save_rule(),
+        ),
         state=("normal" if ev.can_save else "disabled"),
     )
     save_btn.pack(side="right", fill="y")
@@ -716,6 +816,8 @@ def build_custom_edit_page(view) -> None:
         font=fonts["small"],
     )
     status_msg.pack(fill="x", padx=10, pady=6)
+
+    _draft_restored_banner(body, app, form, padx=12, pady=(8, 0))
 
     cols = tk.Frame(body, bg=BG_PAGE)
     cols.pack(fill="both", expand=True, padx=12, pady=(8, 4))
@@ -755,12 +857,26 @@ def build_custom_edit_page(view) -> None:
     mode_row_cell._radio_var = radio_var
     is_adv_active = active_mode == MODE_ADVANCED
 
-    def switch_basic_mode(chosen: str) -> None:
+    def switch_basic_mode(chosen: str, *, save_adv: bool = False) -> None:
+        prev_adv = form.get("advanced")
+        if save_adv and prev_adv is not None and str(prev_adv).strip():
+            form["_saved_advanced"] = str(prev_adv)
         form["input_mode"] = chosen
         form["_base_mode"] = chosen
         form["_mode_explicit"] = True
         form["template"] = chosen == MODE_TEMPLATE
         form["advanced"] = None
+        form["guessing"] = False
+        view.refresh()
+
+    def restore_saved_advanced() -> None:
+        saved = form.pop("_saved_advanced", None)
+        if saved is None:
+            return
+        form["advanced"] = saved
+        form["input_mode"] = MODE_ADVANCED
+        form["_mode_explicit"] = True
+        form["adv_open"] = True
         form["guessing"] = False
         view.refresh()
 
@@ -791,7 +907,7 @@ def build_custom_edit_page(view) -> None:
     ttk.Button(
         adv_banner_in,
         text="切回基础方式",
-        command=lambda: switch_basic_mode(_base_mode_for_form(form)),
+        command=lambda: switch_basic_mode(_base_mode_for_form(form), save_adv=True),
     ).pack(side="right", padx=(8, 0))
     fit_label(
         adv_banner_in,
@@ -929,18 +1045,46 @@ def build_custom_edit_page(view) -> None:
     )
     ov_chk.pack(side="left", padx=8)
 
-    # Advanced drawer
-    adv_open = bool(form.get("adv_open", False) or is_adv_active)
+    # Advanced drawer (UX-13: decoupled from MODE_ADVANCED so collapse works cleanly)
+    adv_open = bool(form.get("adv_open", False))
 
     def toggle_adv() -> None:
         form["adv_open"] = not adv_open
         view.refresh()
 
+    adv_toggle_row = tk.Frame(left, bg=BG_PAGE)
+    adv_toggle_row.pack(fill="x", pady=(8, 3))
+    has_saved_adv = bool(form.get("_saved_advanced")) and not is_adv_active
+    show_collapsed_badge = (not adv_open) and is_adv_active
+    compact_toggle = show_collapsed_badge or has_saved_adv
+    toggle_label = (
+        ("▼" if adv_open else "▶") + " 高级设置"
+        if compact_toggle
+        else ("▼" if adv_open else "▶") + " 高级设置（会写匹配写法的同事才需要）"
+    )
     ttk.Button(
-        left,
-        text=("▼" if adv_open else "▶") + " 高级设置（会写匹配写法的同事才需要）",
+        adv_toggle_row,
+        text=toggle_label,
         command=toggle_adv,
-    ).pack(anchor="w", pady=(8, 3))
+    ).pack(side="left")
+
+    if show_collapsed_badge:
+        tk.Label(
+            adv_toggle_row,
+            text="ⓘ 当前仍按高级匹配写法生效",
+            bg=WARN_BG,
+            fg=WARN,
+            font=fonts["small"],
+            padx=6,
+            pady=2,
+        ).pack(side="left", padx=(8, 0))
+    elif has_saved_adv:
+        ttk.Button(
+            adv_toggle_row,
+            text="恢复高级写法",
+            style="Link.TButton",
+            command=restore_saved_advanced,
+        ).pack(side="left", padx=(8, 0))
 
     adv_var: tk.StringVar | None = None
     if adv_open:
@@ -1022,33 +1166,116 @@ def build_custom_edit_page(view) -> None:
         anchor="w",
     ).pack(fill="x", anchor="w", pady=(4, 0))
 
+    editing_name = None
+    if idx is not None and 0 <= idx < len(app.ruleset.rules):
+        editing_name = app.ruleset.rules[idx].name
+
+    def _current_match_sig(cur_mode: str) -> tuple:
+        return (
+            cur_mode,
+            form.get("examples", "") if cur_mode == MODE_EXAMPLES else "",
+            form.get("placeholder", "") if cur_mode == MODE_PLACEHOLDER else "",
+            form.get("template_kind", TEMPLATES[0]) if cur_mode == MODE_TEMPLATE else "",
+            _int(str(form.get("letters", 3)), 3) if cur_mode == MODE_TEMPLATE else 0,
+            form.get("sep", "-") if cur_mode == MODE_TEMPLATE else "",
+            _int(str(form.get("digits", 4)), 4) if cur_mode == MODE_TEMPLATE else 0,
+            _int(str(form.get("digits2", 0)), 0) if cur_mode == MODE_TEMPLATE else 0,
+            form.get("advanced") if cur_mode == MODE_ADVANCED else None,
+            bool(form.get("case_sensitive")),
+            form.get("test", ""),
+            bool(form.get("guessing")),
+        )
+
+    cache = {
+        "match_sig": _current_match_sig(active_mode),
+        "last_ev": ev,
+        "base_ev": ev if ev.status != "dup" else None,
+        "last_name_key": (form.get("name", ""), bool(form.get("overwrite"))),
+        "painted_sig": None,
+        "after_key": None,
+    }
     syncing = {"busy": False}
+    pending_sources: set[str] = set()
+
+    def _sync_input_field(source: str) -> None:
+        if source == "name":
+            form["name"] = name_var.get()
+            if not user_edited_repl["flag"]:
+                prev = syncing["busy"]
+                syncing["busy"] = True
+                try:
+                    repl_var.set(redaction_label(form.get("name", "").strip() or "规则名"))
+                finally:
+                    syncing["busy"] = prev
+        elif source == "repl":
+            user_edited_repl["flag"] = True
+            form["replacement"] = repl_var.get()
+        elif source == "examples" and ex_widget is not None:
+            if ex_widget.winfo_exists():
+                form["examples"] = ex_widget.get("1.0", "end-1c")
+            form["advanced"] = None
+            form["guessing"] = False
+        elif source == "placeholder" and ph_var is not None:
+            form["placeholder"] = ph_var.get()
+            form["advanced"] = None
+            form["guessing"] = False
+        elif source == "template":
+            if letters_var is not None:
+                form["letters"] = _int(letters_var.get(), 3)
+            if sep_var is not None:
+                form["sep"] = sep_var.get()
+            if digits_var is not None:
+                form["digits"] = _int(digits_var.get(), 4)
+            if digits2_var is not None:
+                form["digits2"] = _int(digits2_var.get(), 0)
+            form["advanced"] = None
+            form["guessing"] = False
+        elif source == "advanced" and adv_var is not None:
+            form["advanced"] = adv_var.get()
+            form["input_mode"] = MODE_ADVANCED
+            form["_mode_explicit"] = True
+            form["guessing"] = False
+            form.pop("_saved_advanced", None)
+        elif source == "test":
+            if test_widget.winfo_exists():
+                form["test"] = test_widget.get("1.0", "end-1c")
+        elif source == "cs":
+            form["case_sensitive"] = bool(cs_var.get())
+        elif source == "ov":
+            form["overwrite"] = bool(ov_var.get())
+        elif source == "pmode":
+            form["preview_mode"] = pmode_var.get()
 
     def update_live(*_args, source: str = "") -> None:
         if syncing["busy"] or not test_widget.winfo_exists():
             return
         syncing["busy"] = True
         try:
+            sources = set(pending_sources)
+            pending_sources.clear()
+            if source:
+                sources.add(source)
+
             form["name"] = name_var.get()
             form["case_sensitive"] = bool(cs_var.get())
             form["overwrite"] = bool(ov_var.get())
             form["test"] = test_widget.get("1.0", "end-1c")
             form["preview_mode"] = pmode_var.get()
 
-            if source == "repl":
+            if "repl" in sources:
                 user_edited_repl["flag"] = True
                 form["replacement"] = repl_var.get()
-            elif source == "name" and not user_edited_repl["flag"]:
+            elif "name" in sources and not user_edited_repl["flag"]:
                 repl_var.set(redaction_label(form.get("name", "").strip() or "规则名"))
-            elif source == "examples" and ex_widget is not None:
+            if "examples" in sources and ex_widget is not None:
                 form["examples"] = ex_widget.get("1.0", "end-1c")
                 form["advanced"] = None
                 form["guessing"] = False
-            elif source == "placeholder" and ph_var is not None:
+            if "placeholder" in sources and ph_var is not None:
                 form["placeholder"] = ph_var.get()
                 form["advanced"] = None
                 form["guessing"] = False
-            elif source == "template":
+            if "template" in sources:
                 if letters_var is not None:
                     form["letters"] = _int(letters_var.get(), 3)
                 if sep_var is not None:
@@ -1059,7 +1286,7 @@ def build_custom_edit_page(view) -> None:
                     form["digits2"] = _int(digits2_var.get(), 0)
                 form["advanced"] = None
                 form["guessing"] = False
-            elif source == "advanced" and adv_var is not None:
+            if "advanced" in sources and adv_var is not None:
                 form["advanced"] = adv_var.get()
                 form["input_mode"] = MODE_ADVANCED
                 form["_mode_explicit"] = True
@@ -1084,9 +1311,37 @@ def build_custom_edit_page(view) -> None:
                 for rb in mode_radios:
                     rb.configure(state="normal")
 
-            cur_ev = evaluate_edit_form(app, mode=cur_mode)
+            sig = _current_match_sig(cur_mode)
+            name_key = (form.get("name", ""), bool(form.get("overwrite")))
+            if sig != cache["match_sig"]:
+                cur_ev = evaluate_edit_form(app, mode=cur_mode)
+                cache["match_sig"] = sig
+                cache["last_ev"] = cur_ev
+                cache["base_ev"] = cur_ev if cur_ev.status != "dup" else None
+                cache["last_name_key"] = name_key
+                cache["after_key"] = None
+            elif name_key == cache["last_name_key"]:
+                cur_ev = cache["last_ev"]
+            elif cache["base_ev"] is not None:
+                cur_ev = _apply_name_to_eval(
+                    cache["base_ev"],
+                    name=form.get("name", ""),
+                    existing_names=app.ruleset.names(),
+                    editing_name=editing_name,
+                    overwrite=bool(form.get("overwrite")),
+                )
+                cache["last_ev"] = cur_ev
+                cache["last_name_key"] = name_key
+                cache["after_key"] = None
+            else:
+                cur_ev = evaluate_edit_form(app, mode=cur_mode)
+                cache["last_ev"] = cur_ev
+                if cur_ev.status != "dup":
+                    cache["base_ev"] = cur_ev
+                cache["last_name_key"] = name_key
+                cache["after_key"] = None
 
-            if adv_var is not None and source != "advanced" and form.get("advanced") is None:
+            if adv_var is not None and "advanced" not in sources and form.get("advanced") is None:
                 expected_adv = cur_ev.guess.inner_pattern or ""
                 if adv_var.get() != expected_adv:
                     adv_var.set(expected_adv)
@@ -1110,10 +1365,16 @@ def build_custom_edit_page(view) -> None:
                 form.get("name") or "规则名"
             )
             raw_test = form.get("test", "")
-            paint_hits(test_widget, cur_ev.hits)
-            _render_after_preview(after_widget, raw_test, cur_ev.hits, effective_repl)
+            paint_key = (sig, id(cur_ev.hits), len(cur_ev.hits))
+            if cache["painted_sig"] != paint_key:
+                paint_hits(test_widget, cur_ev.hits)
+                cache["painted_sig"] = paint_key
 
             if pmode_var.get() == "after":
+                after_key = (raw_test, effective_repl, id(cur_ev.hits), len(cur_ev.hits))
+                if cache["after_key"] != after_key:
+                    _render_after_preview(after_widget, raw_test, cur_ev.hits, effective_repl)
+                    cache["after_key"] = after_key
                 if test_widget.winfo_manager():
                     test_widget.pack_forget()
                 if not after_widget.winfo_manager():
@@ -1160,22 +1421,36 @@ def build_custom_edit_page(view) -> None:
         finally:
             syncing["busy"] = False
 
-    name_var.trace_add("write", lambda *_: update_live(source="name"))
-    cs_var.trace_add("write", lambda *_: update_live(source="cs"))
-    ov_var.trace_add("write", lambda *_: update_live(source="ov"))
-    repl_var.trace_add("write", lambda *_: update_live(source="repl"))
-    pmode_var.trace_add("write", lambda *_: update_live(source="pmode"))
-    _bind_text_sync(view, test_widget, lambda: update_live(source="test"), initial=form.get("test", ""))
+    def schedule_live(source: str) -> None:
+        if syncing["busy"]:
+            return
+        _sync_input_field(source)
+        pending_sources.add(source)
+        _schedule_editor_eval(view, update_live)
+
+    def run_sync(source: str) -> None:
+        if syncing["busy"]:
+            return
+        _cancel_editor_eval(view)
+        _sync_input_field(source)
+        update_live(source=source)
+
+    name_var.trace_add("write", lambda *_: schedule_live("name"))
+    cs_var.trace_add("write", lambda *_: run_sync("cs"))
+    ov_var.trace_add("write", lambda *_: run_sync("ov"))
+    repl_var.trace_add("write", lambda *_: schedule_live("repl"))
+    pmode_var.trace_add("write", lambda *_: run_sync("pmode"))
+    _bind_text_sync(view, test_widget, lambda: schedule_live("test"), initial=form.get("test", ""))
 
     if ex_widget is not None:
-        _bind_text_sync(view, ex_widget, lambda: update_live(source="examples"), initial=form.get("examples", ""))
+        _bind_text_sync(view, ex_widget, lambda: schedule_live("examples"), initial=form.get("examples", ""))
     if ph_var is not None:
-        ph_var.trace_add("write", lambda *_: update_live(source="placeholder"))
+        ph_var.trace_add("write", lambda *_: schedule_live("placeholder"))
     for v in (letters_var, sep_var, digits_var, digits2_var):
         if v is not None:
-            v.trace_add("write", lambda *_: update_live(source="template"))
+            v.trace_add("write", lambda *_: schedule_live("template"))
     if adv_var is not None:
-        adv_var.trace_add("write", lambda *_: update_live(source="advanced"))
+        adv_var.trace_add("write", lambda *_: schedule_live("advanced"))
 
     update_live()
     body.pack(fill="both", expand=True)
@@ -1214,7 +1489,11 @@ def build_words_page(view) -> None:
         actions,
         text="确定",
         style="Primary.TButton",
-        command=lambda: (view.flush_pending_edits() if hasattr(view, "flush_pending_edits") else None, app.save_words()),
+        command=lambda: (
+            view.flush_pending_edits() if hasattr(view, "flush_pending_edits") else None,
+            view.flush_eval() if hasattr(view, "flush_eval") else None,
+            app.save_words(),
+        ),
     )
     save_btn.pack(side="right", fill="y")
     ttk.Button(actions, text="取消", command=app.cancel_rule_edit).pack(side="right", padx=(0, 8))
@@ -1227,6 +1506,8 @@ def build_words_page(view) -> None:
 
     outer = tk.Frame(view.frame, bg=BG_PAGE)
     outer.pack(fill="both", expand=True, padx=12, pady=8)
+
+    _draft_restored_banner(outer, app, form, padx=0, pady=(0, 8))
 
     # Readiness banner at top of body when empty or sample-only
     if readiness.state == READY_EMPTY:
@@ -1415,7 +1696,7 @@ def build_words_page(view) -> None:
     hit_status = fit_label(left, "", bg=BG_PAGE, fg=INK2, font=fonts["small"])
     hit_status.pack(fill="x", anchor="w")
 
-    # Right pane: Wordlist table
+    # Right pane: Wordlist table + search box (UX-11)
     sel = set(form.get("sel") or [])
     rh = tk.Frame(right, bg=BG_INSET)
     rh.pack(fill="x")
@@ -1426,12 +1707,39 @@ def build_words_page(view) -> None:
         state=("normal" if sel else "disabled"),
     )
     del_btn.pack(side="right", padx=8, pady=4)
-    tk.Label(rh, text=f"词表 共 {len(words)} 个词", bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(
-        side="left", padx=10, pady=5
-    )
+    count_lbl = tk.Label(rh, text=f"词表 共 {len(words)} 个词", bg=BG_INSET, fg=INK2, font=fonts["small"])
+    count_lbl.pack(side="left", padx=10, pady=5)
     if words:
+        search_bar = tk.Frame(right, bg=BG_INSET)
+        search_bar.pack(fill="x", padx=8, pady=(0, 6))
+        tk.Label(search_bar, text="搜词…", bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(
+            side="left", padx=(2, 6)
+        )
+        word_query_var = _keep_var(view, tk.StringVar(value=form.get("_word_query", "")))
+        word_search_entry = ttk.Entry(search_bar, textvariable=word_query_var)
+        word_search_entry.pack(side="left", fill="x", expand=True)
+        view._words_search_var = word_query_var
+        view._words_search_entry = word_search_entry
+        tk.Frame(right, bg=LINE, height=1).pack(fill="x")
+
         tree_wrap = tk.Frame(right, bg=BG_SURFACE)
         tree_wrap.pack(fill="both", expand=True)
+        empty_search = tk.Frame(right, bg=BG_SURFACE)
+        empty_search_in = tk.Frame(empty_search, bg=BG_SURFACE)
+        empty_search_in.place(relx=0.5, rely=0.5, anchor="center")
+        tk.Label(
+            empty_search_in,
+            text="没有包含该文字的词",
+            bg=BG_SURFACE,
+            fg=INK,
+            font=fonts["bold"],
+        ).pack(pady=(0, 8))
+        ttk.Button(
+            empty_search_in,
+            text="清空搜索",
+            command=lambda: word_query_var.set(""),
+        ).pack()
+
         tree = ttk.Treeview(tree_wrap, columns=("ck", "w"), show="headings", selectmode="extended")
         view._words_tree = tree
         if hasattr(view, "_tree_context"):
@@ -1440,12 +1748,39 @@ def build_words_page(view) -> None:
         tree.heading("w", text="词")
         tree.column("ck", width=36, stretch=False, anchor="center")
         tree.column("w", width=200, stretch=True)
-        for i, word in enumerate(words):
-            tree.insert("", "end", iid=str(i), values=("☑" if i in sel else "☐", word))
         vsb = ttk.Scrollbar(tree_wrap, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=vsb.set)
         vsb.pack(side="right", fill="y")
         tree.pack(side="left", fill="both", expand=True)
+
+        def populate_words_tree(*_args) -> None:
+            if not tree.winfo_exists():
+                return
+            raw_q = word_query_var.get()
+            form["_word_query"] = raw_q
+            q = raw_q.strip().casefold()
+            current_sel = set(form.get("sel") or [])
+            matched = [(i, word) for i, word in enumerate(words) if not q or q in word.casefold()]
+            tree.delete(*tree.get_children())
+            if not matched:
+                if tree_wrap.winfo_manager():
+                    tree_wrap.pack_forget()
+                if not empty_search.winfo_manager():
+                    empty_search.pack(fill="both", expand=True)
+            else:
+                if empty_search.winfo_manager():
+                    empty_search.pack_forget()
+                if not tree_wrap.winfo_manager():
+                    tree_wrap.pack(fill="both", expand=True)
+                for i, word in matched:
+                    tree.insert("", "end", iid=str(i), values=("☑" if i in current_sel else "☐", word))
+            if q:
+                count_lbl.configure(text=f"词表 匹配 {len(matched)} / {len(words)} 个词")
+            else:
+                count_lbl.configure(text=f"词表 共 {len(words)} 个词")
+
+        word_query_var.trace_add("write", populate_words_tree)
+        populate_words_tree()
         if hasattr(view, "_restore_scroll"):
             view._restore_scroll("words", tree, context_id=id(form))
 
@@ -1470,6 +1805,8 @@ def build_words_page(view) -> None:
         tree.bind("<Button-1>", toggle_sel)
     else:
         view._words_tree = None
+        view._words_search_var = None
+        view._words_search_entry = None
         wrap = tk.Frame(right, bg=BG_SURFACE)
         wrap.pack(fill="both", expand=True)
         inner_empty = tk.Frame(wrap, bg=BG_SURFACE)
@@ -1491,20 +1828,53 @@ def build_words_page(view) -> None:
             justify="center",
         ).pack(fill="x")
 
+    cache = {
+        "match_key": None,
+        "hits": [],
+        "after_key": None,
+    }
     syncing = {"busy": False}
+    pending_sources: set[str] = set()
+
+    def _sync_word_field(source: str) -> None:
+        if source == "name":
+            typed_name = name_var.get()
+            form["name"] = typed_name
+            if not user_edited_repl["flag"]:
+                prev = syncing["busy"]
+                syncing["busy"] = True
+                try:
+                    repl_var.set(redaction_label(typed_name.strip() or "规则名"))
+                finally:
+                    syncing["busy"] = prev
+        elif source == "repl":
+            user_edited_repl["flag"] = True
+            form["replacement"] = repl_var.get()
+        elif source == "test":
+            if test_widget.winfo_exists():
+                form["test"] = test_widget.get("1.0", "end-1c")
+        elif source == "cs":
+            form["case_sensitive"] = bool(cs_var.get())
+        elif source == "pmode":
+            form["preview_mode"] = pmode_var.get()
 
     def update_live(*_args, source: str = "") -> None:
         if syncing["busy"] or not test_widget.winfo_exists():
             return
         syncing["busy"] = True
         try:
+            sources = set(pending_sources)
+            pending_sources.clear()
+            if source:
+                sources.add(source)
+
             typed_name = name_var.get()
             form["name"] = typed_name
             trimmed = typed_name.strip()
-            if source == "repl":
+            if "repl" in sources:
                 user_edited_repl["flag"] = True
                 form["replacement"] = repl_var.get()
-            elif source == "name" and not user_edited_repl["flag"]:
+            elif "name" in sources and not user_edited_repl["flag"]:
                 repl_var.set(redaction_label(trimmed or "规则名"))
             form["test"] = test_widget.get("1.0", "end-1c")
             form["preview_mode"] = pmode_var.get()
@@ -1529,15 +1899,23 @@ def build_words_page(view) -> None:
                     cs_lock_lbl.pack_forget()
 
             raw_test = form["test"]
-            raw_hits = find_word_hits(words, raw_test, case_sensitive=bool(form["case_sensitive"]))
-            hits = [TestHit(start=s, end=e, text=t) for s, e, t in raw_hits]
+            match_key = (raw_test, bool(form["case_sensitive"]))
+            if cache["match_key"] != match_key:
+                raw_hits = find_word_hits(words, raw_test, case_sensitive=bool(form["case_sensitive"]))
+                cache["hits"] = [TestHit(start=s, end=e, text=t) for s, e, t in raw_hits]
+                cache["match_key"] = match_key
+                paint_hits(test_widget, cache["hits"])
+                cache["after_key"] = None
+            hits = cache["hits"]
+
             effective_repl = (form.get("replacement") or repl_var.get() or "").strip() or redaction_label(
                 trimmed or "规则名"
             )
-            paint_hits(test_widget, hits)
-            _render_after_preview(after_widget, raw_test, hits, effective_repl)
-
             if pmode_var.get() == "after":
+                after_key = (raw_test, effective_repl, id(hits), len(hits))
+                if cache["after_key"] != after_key:
+                    _render_after_preview(after_widget, raw_test, hits, effective_repl)
+                    cache["after_key"] = after_key
                 if test_widget.winfo_manager():
                     test_widget.pack_forget()
                 if not after_widget.winfo_manager():
@@ -1576,9 +1954,23 @@ def build_words_page(view) -> None:
         finally:
             syncing["busy"] = False
 
-    name_var.trace_add("write", lambda *_: update_live(source="name"))
-    cs_var.trace_add("write", lambda *_: update_live(source="cs"))
-    repl_var.trace_add("write", lambda *_: update_live(source="repl"))
-    pmode_var.trace_add("write", lambda *_: update_live(source="pmode"))
-    _bind_text_sync(view, test_widget, lambda: update_live(source="test"), initial=form.get("test", ""))
+    def schedule_live(source: str) -> None:
+        if syncing["busy"]:
+            return
+        _sync_word_field(source)
+        pending_sources.add(source)
+        _schedule_editor_eval(view, update_live)
+
+    def run_sync(source: str) -> None:
+        if syncing["busy"]:
+            return
+        _cancel_editor_eval(view)
+        _sync_word_field(source)
+        update_live(source=source)
+
+    name_var.trace_add("write", lambda *_: schedule_live("name"))
+    cs_var.trace_add("write", lambda *_: run_sync("cs"))
+    repl_var.trace_add("write", lambda *_: schedule_live("repl"))
+    pmode_var.trace_add("write", lambda *_: run_sync("pmode"))
+    _bind_text_sync(view, test_widget, lambda: schedule_live("test"), initial=form.get("test", ""))
     update_live()
