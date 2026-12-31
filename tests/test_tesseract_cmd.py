@@ -96,14 +96,57 @@ def test_resolve_tessdata_dir_prefers_complete_languages(monkeypatch, tmp_path: 
     assert _resolve_tessdata_dir(str(binary), "eng") == partial
 
 
-def test_prepare_image_bytes_dpi_handling():
+def test_ocr_ignores_embedded_image_dpi(monkeypatch, tmp_path: Path):
+    import pytesseract
     from PIL import Image
 
-    from doc_redactor.tesseract_cmd import _prepare_image_bytes
+    from doc_redactor import tesseract_cmd as tc
 
     plain = Image.new("RGB", (40, 20), "white")
-    assert _prepare_image_bytes(plain)[4] is None
-
     with_dpi = Image.new("RGB", (40, 20), "white")
-    with_dpi.info["dpi"] = (300, 300)
-    assert _prepare_image_bytes(with_dpi)[4] == 300
+    with_dpi.info["dpi"] = (96.012, 96.012)
+    assert tc._prepare_image_bytes(plain) == tc._prepare_image_bytes(with_dpi)
+    assert len(tc._prepare_image_bytes(with_dpi)) == 4
+
+    td = tmp_path / "tessdata"
+    td.mkdir()
+    (td / "eng.traineddata").write_bytes(b"e")
+    fake_bin = tmp_path / "tesseract"
+    fake_bin.write_text("x", encoding="utf-8")
+
+    calls: list[str] = []
+
+    class _FakeLib:
+        def TessBaseAPISetPageSegMode(self, *_a):
+            calls.append("psm")
+
+        def TessBaseAPISetVariable(self, *_a):
+            calls.append("var")
+
+        def TessBaseAPISetImage(self, *_a):
+            calls.append("set_image")
+
+        def TessBaseAPISetSourceResolution(self, *_a):
+            calls.append("set_res")
+
+        def TessBaseAPIGetTsvText(self, *_a):
+            calls.append("tsv")
+            return 0
+
+        def TessBaseAPIClear(self, *_a):
+            calls.append("clear")
+
+    class _FakeHandle:
+        ptr = 1
+        whitelist = ""
+
+    monkeypatch.setattr(tc, "_is_pytesseract_monkeypatched", lambda _m: False)
+    monkeypatch.setattr(tc, "find_tesseract", lambda: str(fake_bin))
+    monkeypatch.setattr(tc, "_resolve_tessdata_dir", lambda _c, _l="": td)
+    monkeypatch.setattr(tc, "_load_libtesseract", lambda _c: _FakeLib())
+    monkeypatch.setattr(tc, "_get_thread_api", lambda *_a: _FakeHandle())
+    monkeypatch.setattr(pytesseract, "image_to_data", lambda *_a, **_kw: {"text": []})
+
+    assert tc.ocr_image_to_data(with_dpi, lang="eng") == {"text": []}
+    assert "set_image" in calls
+    assert "set_res" not in calls

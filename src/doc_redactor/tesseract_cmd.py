@@ -26,7 +26,6 @@ _TSV_HEADER = (
 _LIB_LOCK = threading.Lock()
 _LIB_CACHE: dict[str, object | None] = {}
 _TESS_LOCAL = threading.local()
-_DEFAULT_DPI = 70
 _DEFAULT_PSM = 3
 
 def find_tesseract() -> str | None:
@@ -288,7 +287,13 @@ def _get_thread_api(lib, tessdata_dir: Path, resolved_lang: str) -> _TessApiHand
     return handle
 
 
-def _prepare_image_bytes(image) -> tuple[bytes, int, int, int, int | None] | None:
+def _prepare_image_bytes(image) -> tuple[bytes, int, int, int] | None:
+    """Encode a PIL image or ndarray as raw L/RGB bytes for libtesseract.
+
+    Do not forward ``image.info["dpi"]``: PyMuPDF attaches a default 96 DPI
+    that disables Tesseract's resolution estimator (``pytesseract.save`` strips
+    DPI metadata too), which degrades CJK recognition.
+    """
     from PIL import Image
 
     if not isinstance(image, Image.Image):
@@ -301,15 +306,6 @@ def _prepare_image_bytes(image) -> tuple[bytes, int, int, int, int | None] | Non
                 return None
         except Exception:
             return None
-    dpi_val: int | None = None
-    dpi_info = image.info.get("dpi")
-    if isinstance(dpi_info, (tuple, list)) and dpi_info:
-        try:
-            cand = int(round(float(dpi_info[0])))
-            if cand >= 70:
-                dpi_val = cand
-        except (TypeError, ValueError):
-            pass
     if "A" in image.getbands():
         background = Image.new("RGB", image.size, (255, 255, 255))
         background.paste(image, (0, 0), image.getchannel("A"))
@@ -322,7 +318,7 @@ def _prepare_image_bytes(image) -> tuple[bytes, int, int, int, int | None] | Non
     if width <= 0 or height <= 0:
         return None
     bpp = 1 if work.mode == "L" else 3
-    return work.tobytes(), width, height, bpp, dpi_val
+    return work.tobytes(), width, height, bpp
 
 
 def ocr_image_to_data(image, *, lang: str, config: str = "") -> dict:
@@ -359,7 +355,7 @@ def ocr_image_to_data(image, *, lang: str, config: str = "") -> dict:
         return _fallback()
 
     psm, whitelist = parsed
-    raw_bytes, width, height, bpp, dpi_val = prepared
+    raw_bytes, width, height, bpp = prepared
     try:
         handle = _get_thread_api(lib, tessdata_dir, resolved_lang)
         if handle is None:
@@ -371,8 +367,6 @@ def ocr_image_to_data(image, *, lang: str, config: str = "") -> dict:
                 lib.TessBaseAPISetVariable(api, b"tessedit_char_whitelist", whitelist.encode("utf-8"))
                 handle.whitelist = whitelist
             lib.TessBaseAPISetImage(api, raw_bytes, width, height, bpp, width * bpp)
-            if dpi_val is not None:
-                lib.TessBaseAPISetSourceResolution(api, dpi_val)
             ptr = lib.TessBaseAPIGetTsvText(api, 0)
             if not ptr:
                 return _fallback()
