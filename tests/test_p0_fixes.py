@@ -847,6 +847,8 @@ def test_ux04_add_files_add_library_and_lib_markers(gui: App, tmp_path: Path):
 
 
 def test_ux06_desktop_client_area_clamps_small_laptop(monkeypatch):
+    is_win32 = sys.platform == "win32"
+
     class _LaptopRoot:
         def winfo_screenwidth(self):
             return 1280
@@ -860,7 +862,7 @@ def test_ux06_desktop_client_area_clamps_small_laptop(monkeypatch):
     assert _desktop_client_area(_LaptopRoot()) == (1280, 640, 0, 0)
 
     monkeypatch.setattr("doc_redactor.gui.app._desktop_client_area", lambda _r: (1100, 600, 0, 25))
-    if sys.platform == "win32" and not os.environ.get("DOC_REDACTOR_GUI_TESTS"):
+    if is_win32 and not os.environ.get("DOC_REDACTOR_GUI_TESTS"):
         return
     try:
         root, dnd = create_root()

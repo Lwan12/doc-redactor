@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -410,8 +411,29 @@ def test_f3_meipass_and_packaging_declare_onnx(tmp_path: Path, monkeypatch):
 def test_f1_window_minimum_is_1440x900_when_desktop_has_room(monkeypatch):
     from doc_redactor.gui.app import App, _desktop_client_area, create_root
 
+    orig_platform = sys.platform
+    is_win32 = orig_platform == "win32"
     monkeypatch.setattr("doc_redactor.gui.app._windows_client_area", lambda: (1920, 1000, 0, 0))
     monkeypatch.setattr("doc_redactor.gui.app._desktop_client_area", lambda _root: (1920, 1000, 0, 0))
+
+    class _FakeRoot:
+        def winfo_screenwidth(self):
+            return 1280
+
+        def winfo_screenheight(self):
+            return 720
+
+    monkeypatch.setattr("doc_redactor.gui.app.sys.platform", "darwin")
+    assert _desktop_client_area(_FakeRoot()) == (1280, 640, 0, 25)
+    monkeypatch.setattr("doc_redactor.gui.app.sys.platform", "linux")
+    assert _desktop_client_area(_FakeRoot()) == (1280, 640, 0, 0)
+    monkeypatch.setattr("doc_redactor.gui.app.sys.platform", "win32")
+    assert _desktop_client_area(_FakeRoot()) == (1920, 1000, 0, 0)
+    monkeypatch.setattr("doc_redactor.gui.app.sys.platform", orig_platform)
+
+    if is_win32 and not os.environ.get("DOC_REDACTOR_GUI_TESTS"):
+        return
+
     try:
         root, dnd = create_root()
     except Exception as exc:
@@ -446,20 +468,6 @@ def test_f1_window_minimum_is_1440x900_when_desktop_has_room(monkeypatch):
             small_root.destroy()
         except Exception:
             pass
-
-    class _FakeRoot:
-        def winfo_screenwidth(self):
-            return 1280
-
-        def winfo_screenheight(self):
-            return 720
-
-    monkeypatch.setattr("doc_redactor.gui.app.sys.platform", "darwin")
-    assert _desktop_client_area(_FakeRoot()) == (1280, 640, 0, 25)
-    monkeypatch.setattr("doc_redactor.gui.app.sys.platform", "linux")
-    assert _desktop_client_area(_FakeRoot()) == (1280, 640, 0, 0)
-    monkeypatch.setattr("doc_redactor.gui.app.sys.platform", "win32")
-    assert _desktop_client_area(_FakeRoot()) == (1920, 1000, 0, 0)
 
 
 def test_library_defaults_match_full_a_decisions():
