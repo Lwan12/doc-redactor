@@ -692,8 +692,14 @@ def test_more_menu_open_then_close_restores_table_top(gui, how):
     _settle(app)
     base = _table_top(app)
     rv = _open_menu(app)
-    assert _table_top(app) > base
+    assert _table_top(app) == base
+    assert not rv._menu_gap.winfo_manager()
     menu = rv._more_menu
+    mw, mh = menu.winfo_width(), menu.winfo_height()
+    assert mw > 20 and mh > 8
+    box = (menu.winfo_rootx(), menu.winfo_rooty(), menu.winfo_rootx() + mw, menu.winfo_rooty() + mh)
+    for rect in rv.heading_rects() + rv.first_row_rects() + rv.action_rects():
+        assert not rects_overlap(box, rect), f"popup {box} overlaps {rect}"
     if how == "unpost":
         menu.unpost()
         menu.event_generate("<Unmap>")
@@ -708,12 +714,15 @@ def test_more_menu_open_then_close_restores_table_top(gui, how):
         menu.event_generate("<Unmap>")
     else:
         rv._close_menu_gap()
+        menu.unpost()
     app.root.update()
     assert _table_top(app) == base
     assert not rv._menu_gap.winfo_manager()
-    # and it can open again after closing
+    # and it can open again after closing without shifting the table
     _open_menu(app)
-    assert _table_top(app) > base
+    assert _table_top(app) == base
+    assert not rv._menu_gap.winfo_manager()
+    menu.unpost()
     rv._close_menu_gap()
     assert _table_top(app) == base
 

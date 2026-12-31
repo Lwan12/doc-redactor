@@ -549,17 +549,15 @@ def test_geometry_locks_across_audit_states(gui, size):
 
             if state == "rules-list":
                 rv = app.rules_view
-                rv._open_menu_gap(180)
+                base_top = rv._rules_tree.winfo_rooty()
+                rv.post_more_menu()
                 _settle(app)
-                btn = rv._more_btn
-                mw, mh = 160, 176
-                x, y = place_more_menu(
-                    button=(btn.winfo_rootx(), btn.winfo_rooty(), btn.winfo_width(), btn.winfo_height()),
-                    menu_size=(mw, mh),
-                    window=(ox, oy, rw, rh),
-                    headings=rv.heading_rects(),
-                    avoid=rv.action_rects() + rv.first_row_rects(),
-                )
+                open_top = rv._rules_tree.winfo_rooty()
+                if open_top != base_top:
+                    issues.append((state, "MENU_JUMP_OPEN", base_top, open_top))
+                menu = rv._more_menu
+                mw, mh = menu.winfo_width(), menu.winfo_height()
+                x, y = menu.winfo_rootx(), menu.winfo_rooty()
                 box = (x, y, x + mw, y + mh)
                 for h in rv.heading_rects():
                     if rects_overlap(box, h):
@@ -570,8 +568,11 @@ def test_geometry_locks_across_audit_states(gui, size):
                 for a in rv.action_rects():
                     if rects_overlap(box, a):
                         issues.append((state, "MENU_OVERLAP_ACTION", box, a))
-                rv._close_menu_gap()
+                menu.unpost()
                 _settle(app)
+                close_top = rv._rules_tree.winfo_rooty()
+                if close_top != base_top:
+                    issues.append((state, "MENU_JUMP_CLOSE", base_top, close_top))
     finally:
         root.minsize(*old_min)
         root.geometry("1440x900+0+0")
