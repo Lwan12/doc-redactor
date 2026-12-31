@@ -7,13 +7,34 @@ import tkinter as tk
 from doc_redactor.backpath import STEP_NAMES, step_clickable, step_tip
 from doc_redactor.gui.theme import BG_SURFACE, INK, INK2, PLACE
 
+HOVER_INTENT_MS = 240
+
 
 class StepBar:
     def __init__(self, parent, app) -> None:
         self.app = app
         self.frame = tk.Frame(parent, bg=BG_SURFACE)
         self._labels: list[tk.Label] = []
+        self._tip_job: str | None = None
+        self._tip_owner: tk.Misc | None = None
+        self.frame.bind("<Destroy>", lambda _event: self._cancel_tip_job(), add="+")
         self.build()
+
+    def _cancel_tip_job(self) -> None:
+        job = self._tip_job
+        owner = self._tip_owner
+        self._tip_job = None
+        self._tip_owner = None
+        if job is None:
+            return
+        for target in (owner, self.frame, getattr(self.app, "root", None)):
+            if target is None:
+                continue
+            try:
+                target.after_cancel(job)
+                return
+            except tk.TclError:
+                continue
 
     def build(self) -> None:
         self.hide_tip(force=True)
@@ -65,8 +86,33 @@ class StepBar:
             self.show_tip(self._labels[pinned], self._tips[pinned], pinned=True)
 
     def show_tip(self, widget, text: str, *, pinned: bool = False) -> None:
+        self._cancel_tip_job()
+        if not getattr(self.app, "shoot", False) and not pinned:
+            try:
+                if not widget.winfo_exists():
+                    return
+                self._tip_owner = widget
+                self._tip_job = widget.after(
+                    HOVER_INTENT_MS,
+                    lambda w=widget, t=text: self._open_tip(w, t, pinned=False),
+                )
+            except tk.TclError:
+                self._tip_job = None
+                self._tip_owner = None
+            return
+        self._open_tip(widget, text, pinned=pinned)
+
+    def _open_tip(self, widget, text: str, *, pinned: bool = False) -> None:
+        self._tip_job = None
+        self._tip_owner = None
         self.hide_tip(force=True)
-        tip = tk.Toplevel(widget)
+        try:
+            if not widget.winfo_exists():
+                return
+            tip = tk.Toplevel(widget)
+            tip.withdraw()
+        except tk.TclError:
+            return
         tip.overrideredirect(True)
         try:
             tip.attributes("-topmost", True)
@@ -81,12 +127,24 @@ class StepBar:
             padx=8,
             pady=4,
         ).pack()
+
         def place() -> None:
             try:
+                if not tip.winfo_exists() or not widget.winfo_exists():
+                    return
                 tip.update_idletasks()
+                tip_w = tip.winfo_reqwidth()
+                tip_h = tip.winfo_reqheight()
+                screen_w = max(1, widget.winfo_screenwidth())
+                screen_h = max(1, widget.winfo_screenheight())
                 x = widget.winfo_rootx()
                 y = widget.winfo_rooty() + widget.winfo_height() + 2
+                if y + tip_h > screen_h - 4:
+                    y = widget.winfo_rooty() - tip_h - 2
+                x = max(4, min(x, max(4, screen_w - tip_w - 4)))
+                y = max(4, min(y, max(4, screen_h - tip_h - 4)))
                 tip.geometry(f"+{x}+{y}")
+                tip.deiconify()
             except tk.TclError:
                 return
 
@@ -96,6 +154,7 @@ class StepBar:
         self.app._step_tip_pinned = pinned
 
     def hide_tip(self, *, force: bool = False) -> None:
+        self._cancel_tip_job()
         if (
             not force
             and getattr(self.app, "_step_tip_pinned", False)
