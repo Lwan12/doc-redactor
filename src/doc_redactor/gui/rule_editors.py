@@ -306,6 +306,119 @@ def _set_fit_label(
         msg.configure(**kw)
 
 
+def _build_name_field(
+    parent_cell,
+    *,
+    form: dict,
+    name_var: tk.StringVar,
+    fonts: dict,
+    is_new: bool,
+    is_preset: bool,
+    lock_reason: str = "",
+    on_rename_commit=None,
+) -> ttk.Entry | None:
+    """Render rule/wordlist name by mode: new entry, locked preset label, or progressive rename."""
+    if is_new:
+        name_entry = ttk.Entry(parent_cell, textvariable=name_var)
+        name_entry.pack(fill="x")
+        return name_entry
+
+    if is_preset:
+        box = tk.Frame(parent_cell, bg=BG_PAGE)
+        box.pack(fill="x")
+        tk.Label(
+            box,
+            text=name_var.get().strip(),
+            bg=BG_PAGE,
+            fg=INK,
+            font=fonts["bold"],
+            anchor="w",
+        ).pack(side="left")
+        tk.Label(
+            box,
+            text=lock_reason or "预置名称，无需修改",
+            bg=BG_LOCKED,
+            fg=LOCKED_FG,
+            font=fonts["small"],
+            padx=6,
+            pady=1,
+        ).pack(side="left", padx=(8, 0))
+        return None
+
+    display_box = tk.Frame(parent_cell, bg=BG_PAGE)
+    edit_box = tk.Frame(parent_cell, bg=BG_PAGE)
+    before = [name_var.get()]
+
+    def _show_edit() -> None:
+        display_box.pack_forget()
+        done_btn.pack(side="right", padx=(6, 0))
+        name_entry.pack(side="left", fill="x", expand=True)
+        edit_box.pack(fill="x")
+
+    def _show_display() -> None:
+        name_entry.pack_forget()
+        done_btn.pack_forget()
+        edit_box.pack_forget()
+        display_box.pack(fill="x")
+
+    def _enter_rename() -> None:
+        before[0] = name_var.get()
+        form["_renaming_name"] = True
+        _show_edit()
+        name_entry.focus_set()
+        name_entry.selection_range(0, "end")
+        name_entry.icursor("end")
+
+    def _finish_rename(_event=None) -> str:
+        trimmed = name_var.get().strip()
+        if not trimmed:
+            name_entry.focus_set()
+            return "break"
+        if name_var.get() != trimmed:
+            name_var.set(trimmed)
+        name_lbl.configure(text=trimmed)
+        form["_renaming_name"] = False
+        _show_display()
+        if callable(on_rename_commit):
+            on_rename_commit(trimmed)
+        return "break"
+
+    def _cancel_rename(_event=None) -> str:
+        name_var.set(before[0])
+        name_lbl.configure(text=before[0].strip())
+        form["_renaming_name"] = False
+        _show_display()
+        return "break"
+
+    name_lbl = tk.Label(
+        display_box,
+        text=name_var.get().strip(),
+        bg=BG_PAGE,
+        fg=INK,
+        font=fonts["bold"],
+        anchor="w",
+    )
+    name_lbl.pack(side="left")
+    ttk.Button(
+        display_box,
+        text="重命名",
+        style="Link.TButton",
+        width=0,
+        command=_enter_rename,
+    ).pack(side="left", padx=(8, 0))
+
+    done_btn = ttk.Button(edit_box, text="完成", width=0, command=_finish_rename)
+    name_entry = ttk.Entry(edit_box, textvariable=name_var)
+    name_entry.bind("<Return>", _finish_rename)
+    name_entry.bind("<Escape>", _cancel_rename)
+
+    if form.get("_renaming_name") or not name_var.get().strip():
+        _show_edit()
+        return name_entry
+    display_box.pack(fill="x")
+    return None
+
+
 def resolve_edit_mode(form: dict) -> str:
     """Resolve active input mode cleanly while staying backward-compatible with legacy shoot forms."""
     mode = form.get("input_mode")
@@ -845,10 +958,32 @@ def build_custom_edit_page(view) -> None:
         cell.pack(side="left", fill="x", expand=True, padx=8)
         return cell
 
+    existing_rule = (
+        app.ruleset.rules[idx]
+        if isinstance(idx, int) and 0 <= idx < len(app.ruleset.rules)
+        else None
+    )
+    existing_cap = rule_capability(existing_rule) if existing_rule is not None else None
+    is_new = existing_rule is None
+    is_preset = existing_cap is not None and not existing_cap.can_edit_name
+    if is_preset:
+        form["name"] = existing_rule.name
+
     # Rule name
-    name_var = _keep_var(view, tk.StringVar(value=form.get("name", "")))
-    name_entry = ttk.Entry(row(left, "规则名"), textvariable=name_var)
-    name_entry.pack(fill="x")
+    name_var = _keep_var(
+        view,
+        tk.StringVar(value=existing_rule.name if is_preset else form.get("name", "")),
+    )
+    name_focus = _build_name_field(
+        row(left, "规则名"),
+        form=form,
+        name_var=name_var,
+        fonts=fonts,
+        is_new=is_new,
+        is_preset=is_preset,
+        lock_reason=existing_cap.name_lock_reason if existing_cap else "",
+        on_rename_commit=lambda _n: run_sync("name"),
+    )
 
     # Explicit 3-way mode selector
     mode_row_cell = row(left, "识别方式")
@@ -1028,12 +1163,15 @@ def build_custom_edit_page(view) -> None:
         "flush_ex": None,
         "flush_test": None,
         "ph_var": None,
+        "ph_entry": None,
         "tpl_kind_var": None,
+        "tpl_box": None,
         "letters_var": None,
         "sep_var": None,
         "digits_var": None,
         "digits2_var": None,
         "adv_var": None,
+        "adv_entry": None,
         "basic_traces": [],
         "adv_traces": [],
         "toggle_sig": None,
@@ -1095,7 +1233,9 @@ def build_custom_edit_page(view) -> None:
         refs["ex_widget"] = None
         refs["flush_ex"] = None
         refs["ph_var"] = None
+        refs["ph_entry"] = None
         refs["tpl_kind_var"] = None
+        refs["tpl_box"] = None
         refs["letters_var"] = None
         refs["sep_var"] = None
         refs["digits_var"] = None
@@ -1114,6 +1254,7 @@ def build_custom_edit_page(view) -> None:
             tpl_box = ttk.Combobox(tpl_cell, values=list(TEMPLATES), textvariable=tpl_kind_var, state="readonly")
             tpl_box.pack(side="left")
             tpl_box.bind("<<ComboboxSelected>>", on_tpl_kind)
+            refs["tpl_box"] = tpl_box
             cur_tpl = tpl_kind_var.get()
             if cur_tpl == TEMPLATE_DIGITS:
                 c4 = row(basic_inputs_slot, "数字几位")
@@ -1166,7 +1307,9 @@ def build_custom_edit_page(view) -> None:
             ph_var = tk.StringVar(value=form.get("placeholder", ""))
             refs["ph_var"] = ph_var
             _track_basic_var(ph_var, lambda *_: schedule_live("placeholder"))
-            ttk.Entry(ph_cell, textvariable=ph_var, font=fonts["mono_font"]).pack(fill="x")
+            ph_entry = ttk.Entry(ph_cell, textvariable=ph_var, font=fonts["mono_font"])
+            ph_entry.pack(fill="x")
+            refs["ph_entry"] = ph_entry
             fit_label(
                 ph_cell,
                 "照样写格式，如 PROJ-####（# 代表一位数字，@ 代表一位字母，其他字符按原样匹配）。",
@@ -1237,6 +1380,7 @@ def build_custom_edit_page(view) -> None:
     def _rebuild_adv_drawer_slot() -> None:
         _clear_traces("adv_traces")
         refs["adv_var"] = None
+        refs["adv_entry"] = None
         _clear_slot(adv_drawer_slot)
         if not bool(form.get("adv_open", False)):
             if adv_drawer_slot.winfo_manager():
@@ -1255,7 +1399,9 @@ def build_custom_edit_page(view) -> None:
         refs["adv_var"] = adv_var
         tid = adv_var.trace_add("write", lambda *_: schedule_live("advanced"))
         refs["adv_traces"].append((adv_var, tid))
-        ttk.Entry(adv_drawer_slot, textvariable=adv_var, font=fonts["mono_font"]).pack(fill="x", pady=3)
+        adv_entry = ttk.Entry(adv_drawer_slot, textvariable=adv_var, font=fonts["mono_font"])
+        adv_entry.pack(fill="x", pady=3)
+        refs["adv_entry"] = adv_entry
         if not adv_drawer_slot.winfo_manager():
             adv_drawer_slot.pack(fill="x", after=adv_toggle_slot)
 
@@ -1347,6 +1493,9 @@ def build_custom_edit_page(view) -> None:
         digits2_var = refs.get("digits2_var")
         adv_var = refs.get("adv_var")
         if source == "name":
+            if is_preset:
+                form["name"] = existing_rule.name
+                return
             form["name"] = name_var.get()
             if not form.get("_user_edited_repl"):
                 prev = syncing["busy"]
@@ -1412,7 +1561,7 @@ def build_custom_edit_page(view) -> None:
             digits2_var = refs.get("digits2_var")
             adv_var = refs.get("adv_var")
 
-            form["name"] = name_var.get()
+            form["name"] = existing_rule.name if is_preset else name_var.get()
             form["case_sensitive"] = bool(cs_var.get())
             form["overwrite"] = bool(ov_var.get())
             form["test"] = test_widget.get("1.0", "end-1c")
@@ -1610,14 +1759,43 @@ def build_custom_edit_page(view) -> None:
     _rebuild_mode_slots()
     body.pack(fill="both", expand=True)
 
+    focus_target = None
+    if name_focus is not None:
+        focus_target = name_focus
+    elif resolve_edit_mode(form) == MODE_ADVANCED and refs.get("adv_entry") is not None:
+        focus_target = refs["adv_entry"]
+    elif refs.get("ex_widget") is not None:
+        focus_target = refs["ex_widget"]
+    elif refs.get("ph_entry") is not None:
+        focus_target = refs["ph_entry"]
+    elif refs.get("tpl_box") is not None:
+        focus_target = refs["tpl_box"]
+    else:
+        focus_target = repl_entry
+    try:
+        focus_target.focus_set()
+    except tk.TclError:
+        pass
+
 
 def build_words_page(view) -> None:
     """Wordlist editor with readiness banner, locked case-sensitivity for 方案号清单, and live updates."""
     app = view.app
     form = app.word_form
     idx = form.get("index")
+    existing_rule = (
+        app.ruleset.rules[idx]
+        if isinstance(idx, int) and 0 <= idx < len(app.ruleset.rules)
+        else None
+    )
+    existing_cap = rule_capability(existing_rule) if existing_rule is not None else None
+    is_new = existing_rule is None
+    is_preset = existing_cap is not None and not existing_cap.can_edit_name
+    if is_preset:
+        form["name"] = existing_rule.name
+
     words = list(form.get("words") or [])
-    cur_name = (form.get("name") or "").strip()
+    cur_name = existing_rule.name if is_preset else (form.get("name") or "").strip()
     is_plan = cur_name == PROTOCOL_LIST_NAME or form.get("kind") == "plan"
     fonts = app.fonts
 
@@ -1722,8 +1900,27 @@ def build_words_page(view) -> None:
         cell.pack(side="left", fill="x", expand=True, padx=8)
         return cell
 
-    name_var = _keep_var(view, tk.StringVar(value=form.get("name", "")))
-    ttk.Entry(labeled("词表名"), textvariable=name_var).pack(fill="x")
+    name_var = _keep_var(
+        view,
+        tk.StringVar(value=existing_rule.name if is_preset else form.get("name", "")),
+    )
+
+    def _on_word_rename_commit(new_name: str) -> None:
+        title_lbl = getattr(view, "_title_lbl", None)
+        if title_lbl is not None and title_lbl.winfo_exists():
+            title_lbl.configure(text=f"修改词表：{new_name}")
+        run_sync("name")
+
+    name_focus = _build_name_field(
+        labeled("词表名"),
+        form=form,
+        name_var=name_var,
+        fonts=fonts,
+        is_new=is_new,
+        is_preset=is_preset,
+        lock_reason=existing_cap.name_lock_reason if existing_cap else "",
+        on_rename_commit=_on_word_rename_commit,
+    )
 
     cs_locked = not cap.can_edit_case_sensitive or cur_name == PROTOCOL_LIST_NAME
     if cs_locked:
@@ -1998,6 +2195,9 @@ def build_words_page(view) -> None:
 
     def _sync_word_field(source: str) -> None:
         if source == "name":
+            if is_preset:
+                form["name"] = existing_rule.name
+                return
             typed_name = name_var.get()
             form["name"] = typed_name
             if not form.get("_user_edited_repl"):
@@ -2028,7 +2228,7 @@ def build_words_page(view) -> None:
             if source:
                 sources.add(source)
 
-            typed_name = name_var.get()
+            typed_name = existing_rule.name if is_preset else name_var.get()
             form["name"] = typed_name
             trimmed = typed_name.strip()
             if "repl" in sources:
@@ -2100,7 +2300,11 @@ def build_words_page(view) -> None:
                 _set_fit_label(hit_status, text="", fg=INK2)
 
             plan_now = trimmed == PROTOCOL_LIST_NAME or form.get("kind") == "plan"
-            dup = idx is None and bool(trimmed) and trimmed in app.ruleset.names()
+            editing_name = existing_rule.name if existing_rule is not None else None
+            dup = bool(trimmed) and any(
+                existing_name == trimmed and existing_name != editing_name
+                for existing_name in app.ruleset.names()
+            )
             if dup:
                 why = f"已经有一条叫「{trimmed}」的规则了。请换个名字。"
             elif not trimmed:
@@ -2134,3 +2338,7 @@ def build_words_page(view) -> None:
     pmode_var.trace_add("write", lambda *_: run_sync("pmode"))
     _bind_text_sync(view, test_widget, lambda: schedule_live("test"), initial=form.get("test", ""))
     update_live()
+    try:
+        (name_focus or add_box).focus_set()
+    except tk.TclError:
+        pass

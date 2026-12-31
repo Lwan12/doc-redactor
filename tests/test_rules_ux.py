@@ -671,3 +671,319 @@ def test_mode_radios_survive_gc_without_alternate_state(gui, state, expected_lab
     mode_radios = [w for w in radios if str(w.cget("text")) in {"贴几个例子", "照样写格式", "选模板"}]
     selected = [str(w.cget("text")) for w in mode_radios if w.instate(["selected"])]
     assert selected == [expected_label], (state, selected)
+
+
+def _find_label_texts(root) -> list[str]:
+    import tkinter as tk
+
+    return [str(w.cget("text")) for w in _walk(root) if isinstance(w, tk.Label)]
+
+
+def _find_btn(root, text: str):
+    from tkinter import ttk
+
+    for w in _walk(root):
+        if isinstance(w, ttk.Button) and str(w.cget("text")) == text:
+            return w
+    return None
+
+
+def _inside_parent(child, parent) -> bool:
+    cx1, cy1 = child.winfo_rootx(), child.winfo_rooty()
+    cx2, cy2 = cx1 + child.winfo_width(), cy1 + child.winfo_height()
+    px1, py1 = parent.winfo_rootx(), parent.winfo_rooty()
+    px2, py2 = px1 + parent.winfo_width(), py1 + parent.winfo_height()
+    return cx1 >= px1 - 1 and cy1 >= py1 - 1 and cx2 <= px2 + 1 and cy2 <= py2 + 1
+
+
+def test_rule_capability_can_edit_name_contract():
+    from doc_redactor.ruleset import (
+        ID18_NAME,
+        KIND_DETECTOR,
+        KIND_PATTERN,
+        KIND_WORDLIST,
+        PROTOCOL_LIST_NAME,
+        QR_NAME,
+        Rule,
+        common_library,
+        library_item_to_rule,
+        rule_capability,
+    )
+
+    by_name = {item.name: library_item_to_rule(item, enabled=True) for item in common_library()}
+    for preset in (PROTOCOL_LIST_NAME, "申办方", "药名", "项目号", "NCT 试验登记号", ID18_NAME, QR_NAME):
+        cap = rule_capability(by_name[preset])
+        assert cap.can_edit_name is False, preset
+        assert cap.name_lock_reason == "预置名称，无需修改", preset
+
+    custom_words = Rule(name="研究中心清单", kind=KIND_WORDLIST, terms=["华山医院"])
+    custom_pat = Rule(name="内部编号", kind=KIND_PATTERN, pattern=r"ZX-\d{3}", examples=["ZX-001"])
+    custom_det = Rule(name="自定义图片检测", kind=KIND_DETECTOR)
+    assert rule_capability(custom_words).can_edit_name is True
+    assert rule_capability(custom_words).name_lock_reason == ""
+    assert rule_capability(custom_pat).can_edit_name is True
+    assert rule_capability(custom_pat).name_lock_reason == ""
+    assert rule_capability(custom_det).can_edit_name is False
+
+
+def test_preset_wordlist_and_pattern_name_locked_and_focus_on_content(gui):
+    import tkinter as tk
+    from tkinter import ttk
+
+    from doc_redactor.ruleset import PROTOCOL_LIST_NAME
+
+    app = gui
+    app.apply_shoot_state("rules-list")
+    _settle(app)
+
+    # Preset wordlists: 方案号清单 (empty) and 申办方 (with terms)
+    for preset_name in (PROTOCOL_LIST_NAME, "申办方"):
+        idx = _ensure_rule(app, preset_name)
+        app.edit_rule(idx)
+        app.show("rules")
+        _settle(app)
+
+        texts = _find_label_texts(app.rules_view.frame)
+        assert preset_name in texts
+        assert "预置名称，无需修改" in texts
+        assert _find_btn(app.rules_view.frame, "重命名") is None
+        mapped_entries = [
+            w for w in _walk(app.rules_view.frame)
+            if isinstance(w, ttk.Entry) and w.winfo_manager()
+        ]
+        assert all(w.get() != preset_name for w in mapped_entries), (preset_name, [w.get() for w in mapped_entries])
+        focused = app.root.focus_get()
+        assert isinstance(focused, tk.Text), (preset_name, focused)
+
+        if not app.word_form["words"]:
+            app.word_form["words"] = ["AAA0000"]
+        app.word_form["name"] = "被改名"
+        app.save_words()
+        _settle(app)
+        assert app.ruleset.rules[idx].name == preset_name
+
+    # Preset custom pattern: 项目号
+    proj_idx = _ensure_rule(app, "项目号")
+    app.edit_rule(proj_idx)
+    app.show("rules")
+    _settle(app)
+    texts = _find_label_texts(app.rules_view.frame)
+    assert "项目号" in texts
+    assert "预置名称，无需修改" in texts
+    assert _find_btn(app.rules_view.frame, "重命名") is None
+    mapped_entries = [
+        w for w in _walk(app.rules_view.frame)
+        if isinstance(w, ttk.Entry) and w.winfo_manager()
+    ]
+    assert all(w.get() != "项目号" for w in mapped_entries)
+    focused = app.root.focus_get()
+    assert isinstance(focused, (tk.Text, ttk.Entry)), focused
+    if isinstance(focused, ttk.Entry):
+        assert focused.get() != "项目号"
+
+    app.rule_form["name"] = "被改名"
+    app.save_rule()
+    _settle(app)
+    assert app.ruleset.rules[proj_idx].name == "项目号"
+
+
+def test_custom_wordlist_and_pattern_progressive_rename_flow(gui):
+    import tkinter as tk
+    from tkinter import ttk
+
+    from doc_redactor.pattern_guess import guess_from_examples, wrap_pattern
+    from doc_redactor.ruleset import KIND_PATTERN, KIND_WORDLIST, Rule
+
+    app = gui
+    app.apply_shoot_state("rules-list")
+    app.ruleset.add(Rule(name="研究中心清单", kind=KIND_WORDLIST, terms=["合成中心甲"], enabled=True))
+    app.ruleset.add(
+        Rule(
+            name="内部编号",
+            kind=KIND_PATTERN,
+            examples=["ZX-001", "ZX-002"],
+            pattern=wrap_pattern(guess_from_examples(["ZX-001", "ZX-002"]).inner_pattern),
+            enabled=True,
+        )
+    )
+    _settle(app)
+
+    # 1) Custom wordlist progressive rename flow
+    w_idx = app.ruleset.find_index("研究中心清单")
+    assert w_idx is not None
+    app.edit_rule(w_idx)
+    app.show("rules")
+    _settle(app)
+
+    assert "研究中心清单" in _find_label_texts(app.rules_view.frame)
+    assert "预置名称，无需修改" not in _find_label_texts(app.rules_view.frame)
+    rename_btn = _find_btn(app.rules_view.frame, "重命名")
+    assert rename_btn is not None and rename_btn.winfo_manager()
+    assert all(w.get() != "研究中心清单" for w in _walk(app.rules_view.frame) if isinstance(w, ttk.Entry) and w.winfo_manager())
+    assert isinstance(app.root.focus_get(), tk.Text)
+
+    # Click 重命名 -> Entry + 完成 appear and Entry takes focus
+    rename_btn.invoke()
+    _settle(app)
+    done_btn = _find_btn(app.rules_view.frame, "完成")
+    assert done_btn is not None and done_btn.winfo_manager()
+    name_entry = app.root.focus_get()
+    assert isinstance(name_entry, ttk.Entry)
+    assert name_entry.get() == "研究中心清单"
+
+    # Escape cancels back to original name and collapses
+    name_entry.delete(0, "end")
+    name_entry.insert(0, "临时名字")
+    name_entry.event_generate("<Escape>")
+    _settle(app)
+    assert not name_entry.winfo_manager()
+    assert app.word_form["name"] == "研究中心清单"
+    assert "研究中心清单" in _find_label_texts(app.rules_view.frame)
+
+    # Colliding name disables 确定 and save_words rejects it
+    rename_btn = _find_btn(app.rules_view.frame, "重命名")
+    rename_btn.invoke()
+    _settle(app)
+    name_entry = app.root.focus_get()
+    name_entry.delete(0, "end")
+    name_entry.insert(0, "申办方")
+    _find_btn(app.rules_view.frame, "完成").invoke()
+    _settle(app)
+    confirm_btn = _find_btn(app.rules_view.frame, "确定")
+    assert confirm_btn is not None and confirm_btn.instate(["disabled"])
+    app.save_words()
+    _settle(app)
+    assert app.ruleset.rules[w_idx].name == "研究中心清单"
+    assert app.word_form["message"] and app.word_form["message"][0] == "err"
+
+    # Valid rename updates title label and persists on save_words
+    _find_btn(app.rules_view.frame, "重命名").invoke()
+    _settle(app)
+    name_entry = app.root.focus_get()
+    name_entry.delete(0, "end")
+    name_entry.insert(0, "合作中心清单")
+    _find_btn(app.rules_view.frame, "完成").invoke()
+    _settle(app)
+    assert app.rules_view._title_lbl.cget("text") == "修改词表：合作中心清单"
+    assert "合作中心清单" in _find_label_texts(app.rules_view.frame)
+    app.save_words()
+    _settle(app)
+    assert app.ruleset.rules[w_idx].name == "合作中心清单"
+
+    # 2) Custom pattern progressive rename flow
+    p_idx = app.ruleset.find_index("内部编号")
+    assert p_idx is not None
+    app.edit_rule(p_idx)
+    app.show("rules")
+    _settle(app)
+
+    assert "内部编号" in _find_label_texts(app.rules_view.frame)
+    rename_btn = _find_btn(app.rules_view.frame, "重命名")
+    assert rename_btn is not None and rename_btn.winfo_manager()
+    assert all(w.get() != "内部编号" for w in _walk(app.rules_view.frame) if isinstance(w, ttk.Entry) and w.winfo_manager())
+    assert isinstance(app.root.focus_get(), tk.Text)
+
+    rename_btn.invoke()
+    _settle(app)
+    name_entry = app.root.focus_get()
+    assert isinstance(name_entry, ttk.Entry)
+    name_entry.delete(0, "end")
+    name_entry.insert(0, "临时编号")
+    name_entry.event_generate("<Escape>")
+    _settle(app)
+    assert app.rule_form["name"] == "内部编号"
+
+    _find_btn(app.rules_view.frame, "重命名").invoke()
+    _settle(app)
+    name_entry = app.root.focus_get()
+    name_entry.delete(0, "end")
+    name_entry.insert(0, "项目号")
+    _find_btn(app.rules_view.frame, "完成").invoke()
+    _settle(app)
+    confirm_btn = _find_btn(app.rules_view.frame, "确定")
+    assert confirm_btn is not None and confirm_btn.instate(["disabled"])
+    app.save_rule()
+    _settle(app)
+    assert app.ruleset.rules[p_idx].name == "内部编号"
+
+    _find_btn(app.rules_view.frame, "重命名").invoke()
+    _settle(app)
+    name_entry = app.root.focus_get()
+    name_entry.delete(0, "end")
+    name_entry.insert(0, "院内编号")
+    _find_btn(app.rules_view.frame, "完成").invoke()
+    _settle(app)
+    assert "院内编号" in _find_label_texts(app.rules_view.frame)
+    app.save_rule()
+    _settle(app)
+    assert app.ruleset.rules[p_idx].name == "院内编号"
+
+
+def test_new_wordlist_and_rule_show_name_entry_with_focus(gui):
+    from tkinter import ttk
+
+    app = gui
+    app.apply_shoot_state("rules-list")
+    app.new_words()
+    app.show("rules")
+    _settle(app)
+    assert _find_btn(app.rules_view.frame, "重命名") is None
+    assert "预置名称，无需修改" not in _find_label_texts(app.rules_view.frame)
+    focused = app.root.focus_get()
+    assert isinstance(focused, ttk.Entry)
+    assert str(focused.get()) == ""
+
+    app.new_rule()
+    app.show("rules")
+    _settle(app)
+    assert _find_btn(app.rules_view.frame, "重命名") is None
+    assert "预置名称，无需修改" not in _find_label_texts(app.rules_view.frame)
+    focused = app.root.focus_get()
+    assert isinstance(focused, ttk.Entry)
+    assert str(focused.get()) == ""
+
+
+def test_name_field_fits_at_960x640(gui):
+    import tkinter as tk
+    from tkinter import ttk
+
+    from doc_redactor.ruleset import KIND_WORDLIST, PROTOCOL_LIST_NAME, Rule
+
+    app = gui
+    orig_geom = app.root.geometry()
+    try:
+        app.root.geometry("960x640+0+0")
+        app.apply_shoot_state("rules-list")
+        app.ruleset.add(Rule(name="长名称自定义业务词表", kind=KIND_WORDLIST, terms=["示例词"], enabled=True))
+        _settle(app)
+
+        # Preset name + badge
+        p_idx = _ensure_rule(app, PROTOCOL_LIST_NAME)
+        app.edit_rule(p_idx)
+        app.show("rules")
+        _settle(app)
+        badge = next(
+            w for w in _walk(app.rules_view.frame)
+            if isinstance(w, tk.Label) and str(w.cget("text")) == "预置名称，无需修改"
+        )
+        assert _inside_parent(badge, badge.master)
+        assert _inside_parent(badge, app.root)
+
+        # Custom name + 重命名 / 完成
+        c_idx = app.ruleset.find_index("长名称自定义业务词表")
+        app.edit_rule(c_idx)
+        app.show("rules")
+        _settle(app)
+        rename_btn = _find_btn(app.rules_view.frame, "重命名")
+        assert rename_btn is not None
+        assert _inside_parent(rename_btn, rename_btn.master)
+        assert _inside_parent(rename_btn, app.root)
+        rename_btn.invoke()
+        _settle(app)
+        done_btn = _find_btn(app.rules_view.frame, "完成")
+        assert done_btn is not None
+        assert _inside_parent(done_btn, done_btn.master)
+        assert _inside_parent(done_btn, app.root)
+    finally:
+        app.root.geometry(orig_geom)
+        _settle(app)

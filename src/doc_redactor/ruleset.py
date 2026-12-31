@@ -157,6 +157,8 @@ class RuleCapability:
     edit_scope_hint: str
     case_lock_reason: str = ""
     delete_lock_reason: str = ""
+    can_edit_name: bool = True
+    name_lock_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -540,6 +542,8 @@ def rule_capability(rule: Rule) -> RuleCapability:
             action_primary="查看",
             summary_desc=summary,
             edit_scope_hint="图片检测由系统自动识别，采用白色遮盖且无占位词；可在此停用或删除。",
+            can_edit_name=False,
+            name_lock_reason="预置名称，无需修改",
         )
     if rule.kind == KIND_PATTERN and rule.name in BUILTIN_LOCKED_PATTERN_NAMES:
         descriptions = {
@@ -568,10 +572,13 @@ def rule_capability(rule: Rule) -> RuleCapability:
             summary_desc=descriptions[rule.name],
             edit_scope_hint="系统内置匹配逻辑已锁定，避免误改导致漏遮；你可以安全修改替换词。",
             delete_lock_reason=delete_lock,
+            can_edit_name=False,
+            name_lock_reason="预置名称，无需修改",
         )
     if rule.kind == KIND_WORDLIST:
         terms = [term.strip() for term in rule.terms if term and term.strip()]
         is_protocol = rule.name == PROTOCOL_LIST_NAME
+        is_preset = rule.name in library_names
         summary = (
             "按词表精确遮盖，目前还没有词"
             if not terms
@@ -579,7 +586,7 @@ def rule_capability(rule: Rule) -> RuleCapability:
         )
         return RuleCapability(
             tier=CAP_WORDLIST,
-            is_builtin=(rule.name in library_names),
+            is_builtin=is_preset,
             can_edit_matching=False,
             can_edit_terms=True,
             can_edit_replacement=True,
@@ -594,12 +601,15 @@ def rule_capability(rule: Rule) -> RuleCapability:
                 if is_protocol
                 else ""
             ),
+            can_edit_name=(not is_preset),
+            name_lock_reason=("预置名称，无需修改" if is_preset else ""),
         )
+    is_preset = rule.name in library_names
     example = rule.display_example()
     summary = f"按格式识别，示例：{example}" if example else "按自定义格式识别文本"
     return RuleCapability(
         tier=CAP_CUSTOM_PATTERN,
-        is_builtin=(rule.name in library_names),
+        is_builtin=is_preset,
         can_edit_matching=True,
         can_edit_terms=False,
         can_edit_replacement=True,
@@ -609,6 +619,8 @@ def rule_capability(rule: Rule) -> RuleCapability:
         action_primary="修改",
         summary_desc=summary,
         edit_scope_hint="可修改匹配方式、示例、大小写设置和替换词，并在右侧试一段文字。",
+        can_edit_name=(not is_preset),
+        name_lock_reason=("预置名称，无需修改" if is_preset else ""),
     )
 
 

@@ -1666,8 +1666,11 @@ class App:
             if not (0 <= index < len(self.ruleset.rules)):
                 return
             existing = self.ruleset.rules[index]
-            if not rule_capability(existing).can_edit_matching:
+            existing_cap = rule_capability(existing)
+            if not existing_cap.can_edit_matching:
                 return
+            if not existing_cap.can_edit_name:
+                form["name"] = existing.name
         name = form.get("name", "").strip()
         if index is None and form.get("overwrite") and name:
             target_idx = self.ruleset.find_index(name)
@@ -1874,10 +1877,25 @@ class App:
 
     def save_words(self) -> None:
         form = self.word_form
+        index = form.get("index")
+        existing = (
+            self.ruleset.rules[index]
+            if isinstance(index, int) and 0 <= index < len(self.ruleset.rules)
+            else None
+        )
+        if existing is not None and not rule_capability(existing).can_edit_name:
+            form["name"] = existing.name
         name = (form.get("name") or "").strip()
         words = form.get("words") or []
         if not name:
             form["message"] = ("err", "请先填写词表名。")
+            self.refresh()
+            return
+        if any(
+            (index is None or i != index) and existing_rule.name == name
+            for i, existing_rule in enumerate(self.ruleset.rules)
+        ):
+            form["message"] = ("err", f"已经有一条叫「{name}」的规则了。请换个名字。")
             self.refresh()
             return
         if not words:
@@ -1894,7 +1912,6 @@ class App:
             case_sensitive=bool(form.get("case_sensitive")),
             replacement=form.get("replacement") or "",
         )
-        index = form.get("index")
         if index is None:
             self.ruleset.add(rule)
         else:

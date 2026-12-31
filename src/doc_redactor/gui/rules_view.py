@@ -368,6 +368,7 @@ class RulesView:
         self._words_tree = None
         self._import_tree = None
         self._list_summary_lbl = None
+        self._title_lbl = None
         self._list_filter: str = "all"
         self._list_query: str = ""
         self._list_search_var = None
@@ -517,6 +518,7 @@ class RulesView:
         self._words_tree = None
         self._import_tree = None
         self._list_summary_lbl = None
+        self._title_lbl = None
         self._list_search_var = None
         self._list_search_entry = None
         self._words_search_var = None
@@ -552,7 +554,9 @@ class RulesView:
         head.pack(fill="x")
         inner = tk.Frame(head, bg=BG_SURFACE)
         inner.pack(fill="x", padx=12, pady=8)
-        tk.Label(inner, text=title, bg=BG_SURFACE, fg=INK, font=fonts["title"]).pack(side="left", padx=12)
+        title_lbl = tk.Label(inner, text=title, bg=BG_SURFACE, fg=INK, font=fonts["title"])
+        title_lbl.pack(side="left", padx=12)
+        self._title_lbl = title_lbl
         save_failed_banner(self.frame, self.app)
         label = self.app.ruleset.undo_label()
         if label and self.app.rules_page == "list":
