@@ -2538,6 +2538,8 @@ class App:
     def _on_configure(self, event) -> None:
         if event.widget is not self.root:
             return
+        if event.width <= 1:
+            return
         narrow = event.width < RESULT_THREE_COLUMN_WIDTH
         if narrow != self.narrow:
             self.narrow = narrow
