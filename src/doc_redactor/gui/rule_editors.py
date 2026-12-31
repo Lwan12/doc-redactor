@@ -83,6 +83,82 @@ def _keep_var(view, var: tk.Variable):
     return var
 
 
+def _bind_text_sync(view, widget: tk.Text, sync_fn, *, initial: str):
+    """Sync tk.Text on key, focus-out, paste, cut, modified, and pre-refresh flush."""
+    state = {"last": initial, "busy": False}
+
+    def _sync_if_changed(_event=None) -> None:
+        if state["busy"]:
+            return
+        try:
+            if not widget.winfo_exists():
+                return
+            current = widget.get("1.0", "end-1c")
+        except tk.TclError:
+            return
+        if current == state["last"]:
+            return
+        state["busy"] = True
+        try:
+            state["last"] = current
+            sync_fn()
+        finally:
+            state["busy"] = False
+
+    def _sync_now(_event=None) -> None:
+        if state["busy"]:
+            return
+        try:
+            if not widget.winfo_exists():
+                return
+            current = widget.get("1.0", "end-1c")
+        except tk.TclError:
+            return
+        state["busy"] = True
+        try:
+            state["last"] = current
+            sync_fn()
+        finally:
+            state["busy"] = False
+
+    def _on_modified(_event=None) -> None:
+        try:
+            if not widget.winfo_exists():
+                return
+            if not widget.edit_modified():
+                return
+            widget.edit_modified(False)
+        except tk.TclError:
+            return
+        _sync_if_changed()
+
+    def _on_clipboard(_event=None) -> None:
+        try:
+            if widget.winfo_exists():
+                widget.after_idle(_sync_if_changed)
+        except tk.TclError:
+            pass
+
+    try:
+        widget.edit_modified(False)
+    except tk.TclError:
+        pass
+
+    widget.bind("<KeyRelease>", _sync_now)
+    widget.bind("<FocusOut>", _sync_if_changed)
+    widget.bind("<<Paste>>", _on_clipboard)
+    widget.bind("<<Cut>>", _on_clipboard)
+    widget.bind("<<Modified>>", _on_modified)
+
+    if hasattr(view, "register_flush"):
+        view.register_flush(_sync_if_changed)
+
+    def _mark_synced(value: str) -> None:
+        state["last"] = value
+
+    return _mark_synced
+
+
 _EDIT_TEXT_STYLE = {
     "bg": BG_SURFACE,
     "fg": INK,
@@ -368,7 +444,7 @@ def build_builtin_page(view) -> None:
         actions,
         text="确定",
         style="Primary.TButton",
-        command=app.save_builtin_rule,
+        command=lambda: (view.flush_pending_edits() if hasattr(view, "flush_pending_edits") else None, app.save_builtin_rule()),
     ).pack(side="right", fill="y")
     ttk.Button(actions, text="取消", command=app.cancel_rule_edit).pack(side="right", padx=(0, 8))
     if modified:
@@ -583,7 +659,7 @@ def build_builtin_page(view) -> None:
 
     repl_var.trace_add("write", update_live)
     mode_var.trace_add("write", update_live)
-    test_text.bind("<KeyRelease>", update_live)
+    _bind_text_sync(view, test_text, update_live, initial=form.get("test", ""))
     update_live()
 
 
@@ -614,7 +690,7 @@ def build_custom_edit_page(view) -> None:
         actions,
         text="确定",
         style="Primary.TButton",
-        command=app.save_rule,
+        command=lambda: (view.flush_pending_edits() if hasattr(view, "flush_pending_edits") else None, app.save_rule()),
         state=("normal" if ev.can_save else "disabled"),
     )
     save_btn.pack(side="right", fill="y")
@@ -1089,10 +1165,10 @@ def build_custom_edit_page(view) -> None:
     ov_var.trace_add("write", lambda *_: update_live(source="ov"))
     repl_var.trace_add("write", lambda *_: update_live(source="repl"))
     pmode_var.trace_add("write", lambda *_: update_live(source="pmode"))
-    test_widget.bind("<KeyRelease>", lambda _e: update_live(source="test"))
+    _bind_text_sync(view, test_widget, lambda: update_live(source="test"), initial=form.get("test", ""))
 
     if ex_widget is not None:
-        ex_widget.bind("<KeyRelease>", lambda _e: update_live(source="examples"))
+        _bind_text_sync(view, ex_widget, lambda: update_live(source="examples"), initial=form.get("examples", ""))
     if ph_var is not None:
         ph_var.trace_add("write", lambda *_: update_live(source="placeholder"))
     for v in (letters_var, sep_var, digits_var, digits2_var):
@@ -1138,7 +1214,7 @@ def build_words_page(view) -> None:
         actions,
         text="确定",
         style="Primary.TButton",
-        command=app.save_words,
+        command=lambda: (view.flush_pending_edits() if hasattr(view, "flush_pending_edits") else None, app.save_words()),
     )
     save_btn.pack(side="right", fill="y")
     ttk.Button(actions, text="取消", command=app.cancel_rule_edit).pack(side="right", padx=(0, 8))
@@ -1246,9 +1322,15 @@ def build_words_page(view) -> None:
 
     add_cell = labeled("加词")
     add_box = tk.Text(add_cell, width=20, height=3, font=fonts["ui"], **_EDIT_TEXT_STYLE)
-    add_box.insert("1.0", form.get("incoming", ""))
+    initial_incoming = form.get("incoming", "")
+    add_box.insert("1.0", initial_incoming)
     add_box.pack(fill="x")
-    add_box.bind("<KeyRelease>", lambda _e: form.__setitem__("incoming", add_box.get("1.0", "end-1c")))
+    mark_add_synced = _bind_text_sync(
+        view,
+        add_box,
+        lambda: form.__setitem__("incoming", add_box.get("1.0", "end-1c")),
+        initial=initial_incoming,
+    )
     fit_label(
         add_cell,
         "每行写一个方案号，比如 AAA0000。可以一次粘贴一整列。"
@@ -1260,11 +1342,17 @@ def build_words_page(view) -> None:
     ).pack(fill="x", anchor="w", pady=(2, 0))
     btns = tk.Frame(add_cell, bg=BG_PAGE)
     btns.pack(fill="x", pady=3)
+
+    def _on_add_words() -> None:
+        raw = add_box.get("1.0", "end-1c")
+        mark_add_synced(raw)
+        app.add_word_lines(raw)
+
     ttk.Button(
         btns,
         text="添加",
         style="Primary.TButton",
-        command=lambda: app.add_word_lines(add_box.get("1.0", "end-1c")),
+        command=_on_add_words,
     ).pack(side="left")
     ttk.Button(btns, text="从文本文件导入…", command=app.import_word_file).pack(side="left", padx=8)
 
@@ -1331,12 +1419,13 @@ def build_words_page(view) -> None:
     sel = set(form.get("sel") or [])
     rh = tk.Frame(right, bg=BG_INSET)
     rh.pack(fill="x")
-    ttk.Button(
+    del_btn = ttk.Button(
         rh,
         text=f"删除所选（{len(sel)}）" if sel else "删除所选",
         command=app.delete_selected_words,
         state=("normal" if sel else "disabled"),
-    ).pack(side="right", padx=8, pady=4)
+    )
+    del_btn.pack(side="right", padx=8, pady=4)
     tk.Label(rh, text=f"词表 共 {len(words)} 个词", bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(
         side="left", padx=10, pady=5
     )
@@ -1344,6 +1433,9 @@ def build_words_page(view) -> None:
         tree_wrap = tk.Frame(right, bg=BG_SURFACE)
         tree_wrap.pack(fill="both", expand=True)
         tree = ttk.Treeview(tree_wrap, columns=("ck", "w"), show="headings", selectmode="extended")
+        view._words_tree = tree
+        if hasattr(view, "_tree_context"):
+            view._tree_context["words"] = id(form)
         tree.heading("ck", text="选")
         tree.heading("w", text="词")
         tree.column("ck", width=36, stretch=False, anchor="center")
@@ -1354,6 +1446,8 @@ def build_words_page(view) -> None:
         tree.configure(yscrollcommand=vsb.set)
         vsb.pack(side="right", fill="y")
         tree.pack(side="left", fill="both", expand=True)
+        if hasattr(view, "_restore_scroll"):
+            view._restore_scroll("words", tree, context_id=id(form))
 
         def toggle_sel(event):
             row_id = tree.identify_row(event.y)
@@ -1365,11 +1459,17 @@ def build_words_page(view) -> None:
                 current.remove(i)
             else:
                 current.add(i)
-            form["sel"] = list(current)
-            view.refresh()
+            form["sel"] = sorted(current)
+            tree.set(row_id, "ck", "☑" if i in current else "☐")
+            n_sel = len(current)
+            del_btn.configure(
+                text=f"删除所选（{n_sel}）" if n_sel else "删除所选",
+                state=("normal" if n_sel else "disabled"),
+            )
 
         tree.bind("<Button-1>", toggle_sel)
     else:
+        view._words_tree = None
         wrap = tk.Frame(right, bg=BG_SURFACE)
         wrap.pack(fill="both", expand=True)
         inner_empty = tk.Frame(wrap, bg=BG_SURFACE)
@@ -1480,5 +1580,5 @@ def build_words_page(view) -> None:
     cs_var.trace_add("write", lambda *_: update_live(source="cs"))
     repl_var.trace_add("write", lambda *_: update_live(source="repl"))
     pmode_var.trace_add("write", lambda *_: update_live(source="pmode"))
-    test_widget.bind("<KeyRelease>", lambda _e: update_live(source="test"))
+    _bind_text_sync(view, test_widget, lambda: update_live(source="test"), initial=form.get("test", ""))
     update_live()
