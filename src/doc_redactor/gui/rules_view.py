@@ -154,8 +154,8 @@ def _ensure_root_dismiss_bindings(root: tk.Misc) -> None:
     root._more_menu_dismiss_bound = True
 
 
-class _MoreMenuPopup(tk.Toplevel):
-    """Borderless dropdown popup replacing tk.Menu to avoid layout jumps and macOS Aqua modal hangs."""
+class _MoreMenuPopup(tk.Frame):
+    """In-window dropdown popup replacing tk.Menu to avoid layout jumps, Aqua hangs, and NSWindow leaks."""
 
     def __init__(
         self,
@@ -166,23 +166,24 @@ class _MoreMenuPopup(tk.Toplevel):
         trigger: tk.Widget | None = None,
         on_unpost=None,
     ) -> None:
-        super().__init__(master)
-        self.withdraw()
-        self.overrideredirect(True)
-        self.configure(bg=BD)
         self._root_win = master.winfo_toplevel()
+        super().__init__(
+            self._root_win,
+            bg=BG_SURFACE,
+            highlightthickness=1,
+            highlightbackground=BD,
+            bd=0,
+            relief="flat",
+        )
         self._trigger = trigger
         self._on_unpost = on_unpost
         self._is_open = False
         self._had_focus = False
         self._item_labels: list[tk.Label] = []
 
-        body = tk.Frame(self, bg=BG_SURFACE, highlightthickness=1, highlightbackground=BD)
-        body.pack(fill="both", expand=True)
-
         for label, command in items:
             lbl = tk.Label(
-                body,
+                self,
                 text=label,
                 bg=BG_SURFACE,
                 fg=INK,
@@ -275,11 +276,12 @@ class _MoreMenuPopup(tk.Toplevel):
         self.update_idletasks()
         w = max(width if width is not None else self.winfo_reqwidth(), 1)
         h = max(height if height is not None else self.winfo_reqheight(), 1)
-        self.geometry(f"{w}x{h}+{int(x)}+{int(y)}")
+        rel_x = int(x) - self._root_win.winfo_rootx()
+        rel_y = int(y) - self._root_win.winfo_rooty()
         self._is_open = True
         self._had_focus = False
         self._root_win._active_more_popup = self
-        self.deiconify()
+        self.place(x=rel_x, y=rel_y, width=w, height=h)
         self.lift()
         self.update_idletasks()
 
@@ -297,7 +299,7 @@ class _MoreMenuPopup(tk.Toplevel):
                 pass
         try:
             if self.winfo_exists():
-                self.withdraw()
+                self.place_forget()
         except tk.TclError:
             pass
         if was_open and callable(self._on_unpost):
