@@ -5,7 +5,7 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import ttk
 
-from doc_redactor.gui.theme import BAD, BD, BG_INSET, BG_SURFACE, INK, INK2, LINE2, WARN, WARN_BG
+from doc_redactor.gui.theme import BAD, BD, BG_INSET, BG_SURFACE, INK, INK2, LINE2, OK, WARN, WARN_BG
 
 
 def confirm_dialog(
@@ -26,10 +26,24 @@ def confirm_dialog(
 
     def finish(value: str | None) -> None:
         result["value"] = value
+        try:
+            dialog.grab_release()
+        except tk.TclError:
+            pass
         dialog.destroy()
+
+    default_value: str | None = None
+    for _label, value, primary in buttons:
+        if primary:
+            default_value = value
+            break
+    if default_value is None and buttons:
+        default_value = buttons[0][1]
 
     dialog.protocol("WM_DELETE_WINDOW", lambda: finish(None))
     dialog.bind("<Escape>", lambda _e: finish(None))
+    if default_value is not None:
+        dialog.bind("<Return>", lambda _e, v=default_value: finish(v))
 
     head = tk.Frame(dialog, bg=BG_INSET)
     head.pack(fill="x")
@@ -57,7 +71,11 @@ def confirm_dialog(
     x = parent.winfo_rootx() + max(0, (pw - dw) // 2)
     y = parent.winfo_rooty() + max(0, (ph - dh) // 2)
     dialog.geometry(f"+{x}+{y}")
-    dialog.grab_set()
+    try:
+        dialog.wait_visibility()
+        dialog.grab_set()
+    except tk.TclError:
+        pass
     parent.wait_window(dialog)
     return result["value"]
 
@@ -87,6 +105,10 @@ def radio_dialog(
 
     def finish(value: str | None) -> None:
         result["value"] = value
+        try:
+            dialog.grab_release()
+        except tk.TclError:
+            pass
         dialog.destroy()
 
     def accept() -> None:
@@ -97,6 +119,7 @@ def radio_dialog(
 
     dialog.protocol("WM_DELETE_WINDOW", lambda: finish(None))
     dialog.bind("<Escape>", lambda _e: finish(None))
+    dialog.bind("<Return>", lambda _e: accept())
 
     head = tk.Frame(dialog, bg=BG_INSET)
     head.pack(fill="x")
@@ -123,7 +146,11 @@ def radio_dialog(
     x = parent.winfo_rootx() + max(0, (pw - dw) // 2)
     y = parent.winfo_rooty() + max(0, (ph - dh) // 2)
     dialog.geometry(f"+{x}+{y}")
-    dialog.grab_set()
+    try:
+        dialog.wait_visibility()
+        dialog.grab_set()
+    except tk.TclError:
+        pass
     parent.wait_window(dialog)
     return result["value"]
 
@@ -140,6 +167,7 @@ def prompt_dialog(
     focus: str | None = None,
     stay_values: tuple[str, ...] = (),
     on_stay=None,
+    status_var: tk.StringVar | None = None,
 ) -> str | None:
     """buttons: (label, value, kind) where kind is primary / danger / default / normal.
 
@@ -154,6 +182,10 @@ def prompt_dialog(
 
     def finish(value: str | None) -> None:
         result["value"] = value
+        try:
+            dialog.grab_release()
+        except tk.TclError:
+            pass
         dialog.destroy()
 
     def on_click(value: str) -> None:
@@ -163,8 +195,23 @@ def prompt_dialog(
             return
         finish(value)
 
+    button_values = {value for _label, value, _kind in buttons}
+    default_value: str | None = focus if (focus is not None and focus in button_values) else None
+    if default_value is None:
+        for target_kind in ("primary", "default"):
+            for _label, value, kind in buttons:
+                if kind == target_kind:
+                    default_value = value
+                    break
+            if default_value is not None:
+                break
+    if default_value is None and buttons:
+        default_value = buttons[0][1]
+
     dialog.protocol("WM_DELETE_WINDOW", lambda: finish(None))
     dialog.bind("<Escape>", lambda _e: finish(None))
+    if default_value is not None:
+        dialog.bind("<Return>", lambda _e, v=default_value: on_click(v))
 
     head = tk.Frame(dialog, bg=BG_INSET)
     head.pack(fill="x")
@@ -185,6 +232,17 @@ def prompt_dialog(
             anchor="w",
             font=extra_font,
         ).pack(fill="x", pady=(8, 0))
+    if status_var is not None:
+        tk.Label(
+            wrap,
+            textvariable=status_var,
+            bg=BG_SURFACE,
+            fg=OK,
+            font=(fonts or {}).get("small"),
+            anchor="w",
+            justify="left",
+            wraplength=620,
+        ).pack(fill="x", pady=(6, 0))
 
     foot = tk.Frame(dialog, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
     foot.pack(fill="x")
@@ -243,7 +301,11 @@ def prompt_dialog(
         if focus is not None and value == focus:
             btn.focus_set()
             break
-    dialog.grab_set()
+    try:
+        dialog.wait_visibility()
+        dialog.grab_set()
+    except tk.TclError:
+        pass
     parent.wait_window(dialog)
     return result["value"]
 
