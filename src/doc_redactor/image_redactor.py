@@ -91,7 +91,8 @@ def analyze_image_entities(
                 and min(prepared.size) >= 800 and len(re.findall("[一-鿿]", ocr_text)) < 10):
             entities.extend(_sideways_fields(prepared, engine))
     if visual:
-        entities.extend(visual_entities(prepared, engine))
+        orientations = (0,) if _is_upright_ocr(ocr_dict) else (0, 90, 180, 270)
+        entities.extend(visual_entities(prepared, engine, orientations=orientations))
     return entities
 
 
@@ -458,7 +459,18 @@ def _number_strips(image: Image.Image):
     return strips
 
 
-_ID_LABEL_CHARS = frozenset("身份证号IDid")
+_CJK_ID_LABEL_CHARS = frozenset("身份证号")
+_ID_LABEL_TOKENS = frozenset(("ID", "ID:", "ID：", "NO", "NO.", "NO:"))
+_ID_WORD_RE = re.compile(r"(?<![A-Za-z])ID(?![A-Za-z])", re.IGNORECASE)
+_DIGIT_X_RUN_RE = re.compile(r"[0-9Xx\uff10-\uff19\uff38\uff58]{5,}")
+
+
+def _is_id_label_token(token: str) -> bool:
+    if any(ch in _CJK_ID_LABEL_CHARS for ch in token):
+        return True
+    if token.upper() in _ID_LABEL_TOKENS:
+        return True
+    return _ID_WORD_RE.search(token) is not None
 
 
 def _is_upright_ocr(ocr_dict: dict | None) -> bool:
@@ -512,8 +524,9 @@ def _prune_non_digit_strips(strips, ocr_dict: dict | None):
             conf = float(confs[index])
         except (IndexError, TypeError, ValueError):
             conf = -1.0
-        has_digit_or_id = any(ch.isdigit() or ch in _ID_LABEL_CHARS for ch in token)
-        tokens.append((bx, by, bx + bw, by + bh, conf, has_digit_or_id))
+        digit_count = sum(1 for ch in token if ch.isdigit())
+        is_risky_token = _is_id_label_token(token) or _DIGIT_X_RUN_RE.search(token) is not None
+        tokens.append((bx, by, bx + bw, by + bh, conf, digit_count, is_risky_token))
     if not tokens:
         return strips
 
@@ -524,16 +537,21 @@ def _prune_non_digit_strips(strips, ocr_dict: dict | None):
         sh = max(1, sy1 - sy0)
         strip_area = sw * sh
         has_risky = False
+        strip_digits = 0
         cov_area = 0
         x_spans: list[tuple[int, int]] = []
-        for tx0, ty0, tx1, ty1, conf, has_digit_or_id in tokens:
+        for tx0, ty0, tx1, ty1, conf, digit_count, is_risky_token in tokens:
             ix0 = max(sx0, tx0)
             iy0 = max(sy0, ty0)
             ix1 = min(sx1, tx1)
             iy1 = min(sy1, ty1)
             if ix1 <= ix0 or iy1 <= iy0:
                 continue
-            if has_digit_or_id:
+            if is_risky_token:
+                has_risky = True
+                break
+            strip_digits += digit_count
+            if strip_digits >= 6:
                 has_risky = True
                 break
             if conf >= 65:
@@ -760,11 +778,22 @@ def _filter_id_entities(entities: list[dict]) -> list[dict]:
     return kept
 
 
-def visual_entities(image: Image.Image, engine: RedactionEngine, *, page: int = 1) -> list[dict]:
+def visual_entities(
+    image: Image.Image,
+    engine: RedactionEngine,
+    *,
+    page: int = 1,
+    orientations: tuple[int, ...] = (0, 90, 180, 270),
+) -> list[dict]:
     from doc_redactor.detectors import PHOTO_NAME, QR_NAME, detect_visual_boxes, photo_location_text, qr_location_text
 
     detectors = getattr(engine, "detectors", set()) or set()
-    found = detect_visual_boxes(image, find_qr=QR_NAME in detectors, find_photo=PHOTO_NAME in detectors)
+    found = detect_visual_boxes(
+        image,
+        find_qr=QR_NAME in detectors,
+        find_photo=PHOTO_NAME in detectors,
+        orientations=orientations,
+    )
     entities = []
     qr_i = 0
     photo_i = 0

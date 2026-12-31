@@ -258,6 +258,12 @@ def _get_thread_api(lib, tessdata_dir: Path, resolved_lang: str) -> _TessApiHand
     if rc != 0:
         lib.TessBaseAPIDelete(api_ptr)
         return None
+    set_var = getattr(lib, "TessBaseAPISetVariable", None)
+    if set_var is not None:
+        try:
+            set_var(api_ptr, b"debug_file", os.devnull.encode())
+        except Exception:
+            pass
     handle = _TessApiHandle(lib, api_ptr)
     apis[key] = handle
     return handle
