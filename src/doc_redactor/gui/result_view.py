@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
+import os
 import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import ttk
@@ -86,6 +88,32 @@ CANVAS_LEGEND = (
     "实线框 + ① = 自动命中　　虚线框 +「手」= 手动遮盖　　黄框 = 当前选中　　浅灰框 = 已取消，写出时不涂"
 )
 MSG_DRAW_MODE_HINT = "正在手动补框：在页面上拖出方框即可遮盖，按 Esc 结束"
+PDF_PAGE_CACHE_MAX = 12
+SCALED_PHOTO_CACHE_MAX = 8
+CANVAS_RESIZE_DEBOUNCE_MS = 80
+
+
+@dataclass(frozen=True)
+class _PdfPageGeom:
+    """Cached page rect and derotation matrix so manual box release avoids reopening the PDF."""
+
+    rect: object
+    derotation_matrix: object
+    page_count: int
+
+
+def _write_progress_text(done: int, total: int, cur_name: str) -> str:
+    if cur_name:
+        return f"正在写出 {done} / {total} 个…（{cur_name}）"
+    return f"正在写出 {done} / {total} 个…"
+
+
+def _wheel_units(delta: int) -> int:
+    if delta == 0:
+        return 0
+    if abs(delta) >= 120:
+        return -int(delta / 120)
+    return -1 if delta > 0 else 1
 
 
 def _can_show_canvas(scan: FileScan) -> bool:
@@ -195,32 +223,152 @@ class ResultView:
         self.frame = ttk.Frame(app.container)
         self._photo = None
         self._hit_ranges: dict[str, int] = {}
+        self._building = False
+        self._saved_scroll: dict[str, float] = {}
+        self._last_view_key: tuple | None = None
+        self._pdf_page_cache: OrderedDict[tuple, tuple] = OrderedDict()
+        self._scaled_photo_cache: OrderedDict[tuple, tuple] = OrderedDict()
+        self._canvas_resize_job: str | None = None
+        self._prefetch_job: str | None = None
+        self._clear_widget_refs()
+
+    def _clear_widget_refs(self) -> None:
         self._pdf_pager = None
         self._preview_text = None
         self._preview_scroll = None
+        self._preview_text_revealed = False
+        self.loc_tree = None
+        self._sheet_book = None
+        self._sheet_canvas = None
+        self._sheet_mode = False
+        self._file_tree = None
+        self._file_tree_ids: list[str] = []
+        self._cat_tree = None
+        self._cat_list: list[str] = []
+        self._cat_row_ids: list[str] = []
+        self._cat_total_id: str | None = None
+        self._summary_inner = None
+        self._summary_enabled_label = None
+        self._summary_cancelled_label = None
+        self._summary_after_cancelled = None
+        self._hf_only_flags: list[bool] = []
+        self._right_pane_frame = None
+        self._right_fit_cb = None
+        self._loc_head_label = None
+        self._loc_unwritten_ids: set[int] = set()
+        self._restore_banner = None
+        self._restore_btn = None
+        self._write_btn = None
+        self._export_btn = None
+        self._write_progress_bar = None
+        self._write_status_label = None
+        self._locate_hint_label = None
+        self._del_manual_btn = None
+        self._canvas_widget = None
+        self._canvas_redraw_overlay = None
+        self._text_scan = None
+        self._text_replacements = None
+        self._text_cats = None
+        self._matrix_labels: dict[tuple[int, int], tk.Label] = {}
+        self._matrix_ok_scans: list = []
+        self._matrix_cats: list[str] = []
+        self._matrix_counted: list[bool] = []
+
+    def _cancel_pending_jobs(self) -> None:
+        for attr in ("_canvas_resize_job", "_prefetch_job"):
+            job = getattr(self, attr, None)
+            if job is not None:
+                try:
+                    self.app.root.after_cancel(job)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
+
+    def _capture_scroll(self) -> None:
+        saved = dict(self._saved_scroll)
+        if self._file_tree is not None:
+            try:
+                if self._file_tree.winfo_exists():
+                    saved["file_tree"] = float(self._file_tree.yview()[0])
+            except tk.TclError:
+                pass
+        if self.loc_tree is not None:
+            try:
+                if self.loc_tree.winfo_exists():
+                    saved["loc_tree"] = float(self.loc_tree.yview()[0])
+            except tk.TclError:
+                pass
+        if self._preview_text is not None:
+            try:
+                if self._preview_text.winfo_exists():
+                    y = float(self._preview_text.yview()[0])
+                    if self._preview_text_revealed or y > 0.0:
+                        saved["preview_text"] = y
+            except tk.TclError:
+                pass
+        if self._canvas_widget is not None:
+            try:
+                if self._canvas_widget.winfo_exists():
+                    saved["canvas_x"] = float(self._canvas_widget.xview()[0])
+                    saved["canvas_y"] = float(self._canvas_widget.yview()[0])
+            except tk.TclError:
+                pass
+        if self._sheet_canvas is not None:
+            try:
+                if self._sheet_canvas.winfo_exists():
+                    saved["sheet_x"] = float(self._sheet_canvas.xview()[0])
+                    saved["sheet_y"] = float(self._sheet_canvas.yview()[0])
+            except tk.TclError:
+                pass
+        self._saved_scroll = saved
+
+    def _sync_scroll_state(self, scans) -> None:
+        app = self.app
+        scans_sig = tuple(str(s.path) for s in scans)
+        new_key = (scans_sig, app.selected, app.pdf_page, app.sheet_tab, app.selected_cat, app.pdf_view)
+        prev = self._last_view_key
+        if prev is not None:
+            prev_scans_sig, prev_sel, prev_page, prev_tab, prev_cat, prev_pdf_view = prev
+            if prev_scans_sig != scans_sig:
+                self._saved_scroll.clear()
+            else:
+                if prev_sel != app.selected:
+                    for key in ("loc_tree", "preview_text", "canvas_x", "canvas_y", "sheet_x", "sheet_y"):
+                        self._saved_scroll.pop(key, None)
+                else:
+                    if prev_page != app.pdf_page or prev_pdf_view != app.pdf_view:
+                        for key in ("preview_text", "canvas_x", "canvas_y"):
+                            self._saved_scroll.pop(key, None)
+                    if prev_tab != app.sheet_tab:
+                        for key in ("sheet_x", "sheet_y", "loc_tree"):
+                            self._saved_scroll.pop(key, None)
+                    if prev_cat != app.selected_cat:
+                        self._saved_scroll.pop("loc_tree", None)
+        self._last_view_key = new_key
 
     def present(self) -> None:
         self.frame.pack(fill="both", expand=True)
         self.refresh()
 
     def hide(self) -> None:
+        self._cancel_pending_jobs()
         self._hide_loc_tip()
+        self._saved_scroll.clear()
+        self._last_view_key = None
         self.frame.pack_forget()
 
     def refresh(self) -> None:
-        self._building = True
-        self._pdf_pager = None
-        self._preview_text = None
-        self._preview_scroll = None
-        self.loc_tree = None
-        self._sheet_book = None
-        self._sheet_canvas = None
+        self._cancel_pending_jobs()
+        self._capture_scroll()
         app = self.app
+        scans = app.scans
+        self._sync_scroll_state(scans)
+        self._clear_widget_refs()
         app.drop_step_tip()
         for child in self.frame.winfo_children():
             child.destroy()
         fonts = app.fonts
-        scans = app.scans
+        writing = bool(getattr(app, "writing", False))
         partial_scans = [s for s in scans if _has_skipped_images(s)]
         all_fail = bool(scans) and all(s.status == "fail" for s in scans)
         nohit_all = bool(scans) and all(s.status != "fail" and not _has_findings(s) for s in scans) and not any(
@@ -238,9 +386,12 @@ class ResultView:
         head.pack(fill="x")
         row = tk.Frame(head, bg=BG_SURFACE)
         row.pack(fill="x", padx=12, pady=4)
-        title = "已写出" if app.written else "结果预览，写出前可以逐处取消"
-        if partial_scans:
-            title = ("已写出 · " if app.written else "") + MSG_PARTIAL_IMAGES
+        if writing:
+            title = "正在写出脱敏文件…"
+        else:
+            title = "已写出" if app.written else "结果预览，写出前可以逐处取消"
+            if partial_scans:
+                title = ("已写出 · " if app.written else "") + MSG_PARTIAL_IMAGES
         tk.Label(row, text=title, bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(side="right")
         StepBar(row, app).frame.pack(side="left", fill="x", expand=True)
 
@@ -371,7 +522,6 @@ class ResultView:
         # preview panes want more than the 640px window.
         self._foot(scans, fonts, all_fail, nohit_all)
         body.pack(fill="both", expand=True, padx=12, pady=(4, 4))
-        self.app.root.after_idle(lambda: setattr(self, "_building", False))
 
     def _set_hide(self, value: bool) -> None:
         self.app.hide_text = value
@@ -419,21 +569,29 @@ class ResultView:
         n_hit = buckets.count("hit")
         n_no = buckets.count("no")
         n_hf_only = sum(1 for s in scans if _hf_only_write(s, self.app) and not _has_skipped_images(s))
+        self._summary_inner = inner
+        self._hf_only_flags = [_hf_only_write(s, self.app) for s in scans]
         # n_fail equals failed_file_count (bottom bar): scan failures plus files not written.
         tk.Label(inner, text=f"共 {len(scans)} 个文件", bg=BG_SURFACE, fg=INK, font=fonts["ui"]).pack(side="left")
         verb = "已替换" if self.app.written else "将替换"
         tk.Label(inner, text=f"    {verb} ", bg=BG_SURFACE, fg=INK, font=fonts["ui"]).pack(side="left")
-        tk.Label(inner, text=str(enabled), bg=BG_SURFACE, fg=INK, font=fonts["mono_big"]).pack(side="left")
+        enabled_lab = tk.Label(inner, text=str(enabled), bg=BG_SURFACE, fg=INK, font=fonts["mono_big"])
+        enabled_lab.pack(side="left")
+        self._summary_enabled_label = enabled_lab
         tk.Label(inner, text=" 处", bg=BG_SURFACE, fg=INK, font=fonts["ui"]).pack(side="left")
         if cancelled_n:
-            tk.Label(
+            cancelled_lab = tk.Label(
                 inner,
                 text=f"    （你取消了 {cancelled_n} 处）",
                 bg=BG_SURFACE,
                 fg="#c04700",
                 font=fonts["small"],
-            ).pack(side="left")
-        tk.Label(inner, text=f"    ✓ 有命中 {n_hit}", bg=BG_SURFACE, fg="#008035", font=fonts["small"]).pack(side="left")
+            )
+            cancelled_lab.pack(side="left")
+            self._summary_cancelled_label = cancelled_lab
+        hit_lab = tk.Label(inner, text=f"    ✓ 有命中 {n_hit}", bg=BG_SURFACE, fg="#008035", font=fonts["small"])
+        hit_lab.pack(side="left")
+        self._summary_after_cancelled = hit_lab
         tk.Label(inner, text=f"    — 无命中 {n_no}", bg=BG_SURFACE, fg=MUTED, font=fonts["small"]).pack(side="left")
         if n_hf_only:
             # #34 次项: these 0-hit files are still written (header/footer only).
@@ -489,6 +647,7 @@ class ResultView:
         )
         # Files.Treeview: a selected row keeps its status colour (#34 次项).
         tree = ttk.Treeview(parent, columns=("name", "n"), show="headings", selectmode="browse", style="Files.Treeview")
+        self._file_tree = tree
         tree.heading("name", text="文件")
         tree.heading("n", text="替换数")
         # "⚠ 命中偏多  入组统计报告_V2.pdf" is about 227px in the UI font.
@@ -503,6 +662,7 @@ class ResultView:
         all_id = tree.insert("", "end", values=("▤ 全部文件", total), tags=(all_tag,))
         ids = [all_id]
         hf_rows: dict[str, int] = {}
+        writing = bool(getattr(self.app, "writing", False))
         for index, scan in enumerate(scans):
             kind, status_text, tag = _scan_status(scan, self.app)
             icon, text, _ = status_style(kind)
@@ -528,31 +688,65 @@ class ResultView:
             sub = _hf_file_row(scan, self.app)
             if sub is not None:
                 # One line under the file: its own 「去掉页眉页脚」 box.
-                row = tree.insert("", "end", values=(sub, ""), tags=("hf_off" if _hf_box_disabled(scan, self.app) else "hf",))
+                disabled = _hf_box_disabled(scan, self.app) or writing
+                row = tree.insert("", "end", values=(sub, ""), tags=("hf_off" if disabled else "hf",))
                 hf_rows[row] = index
+        self._file_tree_ids = list(ids)
         tree.tag_configure("hf", foreground=INK)
         tree.tag_configure("hf_off", foreground=PLACE)
         target = ids[0] if self.app.selected == "all" else ids[self.app.selected + 1]
-        tree.selection_set(target)
-        tree.see(target)
+        self._building = True
+        try:
+            tree.selection_set(target)
+        finally:
+            self._building = False
+        saved_file_y = self._saved_scroll.get("file_tree")
+        if saved_file_y is None:
+            tree.see(target)
         tree.pack(fill="both", expand=True)
+        if saved_file_y is not None:
+            tree.yview_moveto(saved_file_y)
+            tree.after_idle(lambda t=tree, y=saved_file_y: t.winfo_exists() and t.yview_moveto(y))
 
         def on_sel(_e=None):
+            if getattr(self, "_building", False):
+                return
             sel = tree.selection()
             if not sel:
                 return
             if sel[0] in hf_rows:
-                index = hf_rows[sel[0]]
-                scan = scans[index]
-                if not _hf_box_disabled(scan, self.app):
-                    self.app.toggle_file_hf(scan)
-                    return
-                tree.selection_set(ids[index + 1])
+                # Selecting/navigating an hf_row via arrow keys or selection_set
+                # must never mutate scan.hf_keep.
                 return
             index = ids.index(sel[0])
             self._select("all" if index == 0 else index - 1)
 
+        def on_click(event):
+            row = tree.identify_row(event.y)
+            if row in hf_rows:
+                index = hf_rows[row]
+                scan = scans[index]
+                if not _hf_box_disabled(scan, self.app) and not getattr(self.app, "writing", False):
+                    self.app.toggle_file_hf(scan)
+                return "break"
+            return None
+
+        def on_space(_event=None):
+            row = tree.focus()
+            if not row:
+                sel = tree.selection()
+                row = sel[0] if sel else ""
+            if row in hf_rows:
+                index = hf_rows[row]
+                scan = scans[index]
+                if not _hf_box_disabled(scan, self.app) and not getattr(self.app, "writing", False):
+                    self.app.toggle_file_hf(scan)
+                return "break"
+            return None
+
         tree.bind("<<TreeviewSelect>>", on_sel)
+        tree.bind("<Button-1>", on_click)
+        tree.bind("<space>", on_space)
 
     def _all_preview(self, parent, scans, fonts, all_fail, nohit_all) -> None:
         head = tk.Frame(parent, bg=BG_INSET)
@@ -599,8 +793,9 @@ class ResultView:
         for col in range(1, ncols):
             table.columnconfigure(col, minsize=count_w, weight=0)
         name_labels: list[tk.Label] = []
+        matrix_labels: dict[tuple[int, int], tk.Label] = {}
 
-        def cell(row: int, col: int, text: str, *, header: bool = False, name: bool = False) -> None:
+        def cell(row: int, col: int, text: str, *, header: bool = False, name: bool = False) -> tk.Label:
             bg = BG_INSET if header or row == len(cats) + 1 else BG_SURFACE
             fg = INK2 if header else INK
             lab = tk.Label(
@@ -618,12 +813,18 @@ class ResultView:
             lab.grid(row=row, column=col, sticky="nsew")
             if name:
                 name_labels.append(lab)
+            matrix_labels[(row, col)] = lab
+            return lab
 
         for col, title in enumerate(headers):
             cell(0, col, title, header=True)
         # After a write, a file that was not written keeps its found counts,
         # says 未写出 in the 合计 row, and adds nothing to the totals.
         counted = [not self.app.written or self._counts_toward_write(scan) for scan in ok_scans]
+        self._matrix_labels = matrix_labels
+        self._matrix_ok_scans = list(ok_scans)
+        self._matrix_cats = list(cats)
+        self._matrix_counted = list(counted)
         for index, cat in enumerate(cats):
             cell(index + 1, 0, f"{marker_for(index)} {cat}", name=True)
             total = 0
@@ -771,7 +972,8 @@ class ResultView:
         if has_prev and _can_show_canvas(scan) and (scan.kind == KIND_IMAGE or _uses_page_canvas(self.app, scan)):
             tools = tk.Frame(head, bg=BG_INSET)
             tools.pack(fill="x", pady=(2, 0))
-            draw_active = bool(self.app.draw_mode and not self.app.written)
+            locked = bool(self.app.written or getattr(self.app, "writing", False))
+            draw_active = bool(self.app.draw_mode and not locked)
             draw_label = "完成补框" if draw_active else "手动补框"
             draw_btn = ttk.Button(
                 tools,
@@ -780,12 +982,12 @@ class ResultView:
                 command=self.app.toggle_draw_mode,
                 padding=(12, 6),
             )
-            if self.app.written:
+            if locked:
                 draw_btn.state(["disabled"])
             draw_btn.pack(side="left", padx=(8, 4))
             cur_hit = self.app.hit_by_id(self.app.current_hit)
             can_del_manual = (
-                not self.app.written
+                not locked
                 and cur_hit is not None
                 and cur_hit.category == MANUAL_NAME
             )
@@ -802,13 +1004,14 @@ class ResultView:
             if not can_del_manual:
                 del_btn.state(["disabled"])
             del_btn.pack(side="left", padx=2)
+            self._del_manual_btn = del_btn
             clear_btn = ttk.Button(
                 tools,
                 text="清空本页手框",
                 command=lambda s=scan: self._confirm_clear_manual(s),
                 padding=(12, 6),
             )
-            if self.app.written or page_manual_count == 0:
+            if locked or page_manual_count == 0:
                 clear_btn.state(["disabled"])
             clear_btn.pack(side="left", padx=2)
             zoom_row = tools
@@ -918,7 +1121,10 @@ class ResultView:
             hint = f"当前：{cur.location} · {self.app.marker(cur.category)} {cur.category}"
         else:
             hint = LOCATE_HINT
-        fit_label(foot, hint, bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(fill="x", padx=8, pady=4)
+        hint_box = fit_label(foot, hint, bg=BG_INSET, fg=INK2, font=fonts["small"])
+        hint_box.pack(fill="x", padx=8, pady=4)
+        msg_children = [w for w in hint_box.winfo_children() if w.winfo_class() == "Message"]
+        self._locate_hint_label = msg_children[0] if msg_children else None
 
         body.pack(fill="both", expand=True)
         if scan.kind == KIND_IMAGE:
@@ -948,10 +1154,13 @@ class ResultView:
             book.add(page, text=sheet.title or "表")
             pages.append(page)
         self._sheet_grid(pages[index], scan, sheets[index], fonts)
+        self._building = True
         try:
             book.select(index)
         except tk.TclError:
             pass
+        finally:
+            self._building = False
 
         def on_tab(_event=None) -> None:
             if getattr(self, "_building", False) or not book.winfo_exists():
@@ -969,17 +1178,32 @@ class ResultView:
         book.bind("<<NotebookTabChanged>>", on_tab)
 
     def _sheet_grid(self, parent, scan: FileScan, sheet, fonts) -> None:
-        canvas = tk.Canvas(parent, bg=BG_SURFACE, highlightthickness=0)
+        yscroll = ttk.Scrollbar(parent, orient="vertical")
+        xscroll = ttk.Scrollbar(parent, orient="horizontal")
+        canvas = tk.Canvas(
+            parent,
+            bg=BG_SURFACE,
+            highlightthickness=0,
+            xscrollcommand=xscroll.set,
+            yscrollcommand=yscroll.set,
+        )
+        yscroll.configure(command=canvas.yview)
+        xscroll.configure(command=canvas.xview)
+        yscroll.pack(side="right", fill="y")
+        xscroll.pack(side="bottom", fill="x")
         canvas.pack(fill="both", expand=True)
         self._sheet_canvas = canvas
         cells = list(sheet.cells)
         if not cells:
+            canvas.configure(scrollregion=(0, 0, 1, 1))
             return
         columns = sorted({cell.column for cell in cells})
         rows = sorted({cell.row for cell in cells})
         by_pos = {(cell.column, cell.row): cell for cell in cells}
         col_w, row_h = 96, 28
         origin_x, origin_y = 8, 8
+        total_w = origin_x + (len(columns) + 1) * col_w + 8
+        total_h = origin_y + (len(rows) + 1) * row_h + 8
         replacements = self.app.ruleset.replacements()
         canvas.create_rectangle(origin_x, origin_y, origin_x + col_w, origin_y + row_h, outline=LINE2, fill=BG_INSET)
         for i, column in enumerate(columns):
@@ -1001,11 +1225,39 @@ class ResultView:
                 canvas.create_text(
                     x + 6, y + row_h / 2, text=shown, anchor="w", fill=INK, font=fonts["small"], tags=tags
                 )
+        canvas.configure(scrollregion=(0, 0, total_w, total_h))
+        sx = self._saved_scroll.get("sheet_x")
+        sy = self._saved_scroll.get("sheet_y")
+        if sx is not None:
+            canvas.xview_moveto(sx)
+        if sy is not None:
+            canvas.yview_moveto(sy)
+
+        def on_ywheel(event) -> str:
+            units = _wheel_units(getattr(event, "delta", 0))
+            if units:
+                canvas.yview_scroll(units, "units")
+            return "break"
+
+        def on_xwheel(event) -> str:
+            units = _wheel_units(getattr(event, "delta", 0))
+            if units:
+                canvas.xview_scroll(units, "units")
+            return "break"
+
+        canvas.bind("<MouseWheel>", on_ywheel)
+        canvas.bind("<Shift-MouseWheel>", on_xwheel)
+        canvas.bind("<Button-4>", lambda _e: (canvas.yview_scroll(-1, "units"), "break")[1])
+        canvas.bind("<Button-5>", lambda _e: (canvas.yview_scroll(1, "units"), "break")[1])
+        canvas.bind("<Shift-Button-4>", lambda _e: (canvas.xview_scroll(-1, "units"), "break")[1])
+        canvas.bind("<Shift-Button-5>", lambda _e: (canvas.xview_scroll(1, "units"), "break")[1])
 
         def on_click(event) -> None:
-            if self.app.written:
+            if self.app.written or getattr(self.app, "writing", False):
                 return
-            for item in canvas.find_overlapping(event.x, event.y, event.x, event.y):
+            cx = canvas.canvasx(event.x)
+            cy = canvas.canvasy(event.y)
+            for item in canvas.find_overlapping(cx, cy, cx, cy):
                 tags = canvas.gettags(item)
                 if "yellow" not in tags:
                     continue
@@ -1038,7 +1290,7 @@ class ResultView:
                 shown = shown[: hit.start] + label + shown[hit.end :]
         return shown, yellow
 
-    def _select_sheet_hit(self, loc, scan: FileScan) -> None:
+    def _select_sheet_hit(self, loc, scan: FileScan, *, see: bool = True) -> None:
         hit = self.app.hit_by_id(self.app.current_hit)
         if hit is None:
             return
@@ -1048,15 +1300,21 @@ class ResultView:
             candidates.insert(0, f"cell:{place.sheet}:{place.column}:{place.row}")
         for iid in candidates:
             if loc.exists(iid):
-                loc.selection_set(iid)
-                loc.see(iid)
+                self._building = True
+                try:
+                    loc.selection_set(iid)
+                finally:
+                    self._building = False
+                if see:
+                    loc.see(iid)
                 return
 
     def _on_sheet_row(self, scan: FileScan | None, row: str, col: str) -> None:
         if scan is None:
             return
+        locked = bool(self.app.written or getattr(self.app, "writing", False))
         if row.startswith("col:"):
-            if col == "#1" and not self.app.written:
+            if col == "#1" and not locked:
                 _prefix, sheet_s, column_s = row.split(":")
                 cycle_column(scan, int(sheet_s), int(column_s))
                 self.refresh()
@@ -1078,10 +1336,13 @@ class ResultView:
             return
         if row.startswith("hit:"):
             hid = int(row.split(":", 1)[1])
-            if col == "#1" and not self.app.written:
-                self.app.toggle_hit(hid)
-            else:
-                self.app.jump_to_hit(hid)
+            if col == "#1":
+                if not locked:
+                    self.app.toggle_hit(hid)
+                    if not self.update_hit_in_place(hid):
+                        self.refresh()
+                return
+            self.app.jump_to_hit(hid)
             self.refresh()
 
     def _set_mode(self, value: str) -> None:
@@ -1146,6 +1407,9 @@ class ResultView:
         cats = {cat: i for i, cat in enumerate(self.app.category_order())}
         replacements = self.app.ruleset.replacements()
         self._short_plan = ShortPlan([rule.name for rule in self.app.ruleset.rules])
+        self._text_scan = scan
+        self._text_replacements = replacements
+        self._text_cats = cats
 
         def insert_run(block: str, block_hits: list, title: bool = False):
             pos = 0
@@ -1161,7 +1425,7 @@ class ResultView:
                 text.tag_add(tag_name, start_index, end_index)
                 self._hit_ranges[tag_name] = hit.hit_id
                 if hit.enabled and self.app.preview_mode == "orig":
-                    text.insert("end", marker_for(cats.get(hit.category, 0)), ("mark",))
+                    text.insert("end", marker_for(cats.get(hit.category, 0)), ("mark", f"m{hit.hit_id}"))
                 pos = hit.end
             if pos < len(block):
                 text.insert("end", block[pos:], ("title",) if title else ())
@@ -1279,20 +1543,29 @@ class ResultView:
             index = text.index(f"@{event.x},{event.y}")
             for tag in text.tag_names(index):
                 if tag.startswith("h") and tag[1:].isdigit():
-                    self.app.current_hit = int(tag[1:])
-                    self.refresh()
+                    hid = int(tag[1:])
+                    if not self.update_current_hit_in_place(hid):
+                        self.app.current_hit = hid
+                        self.refresh()
                     return
 
         text.bind("<Button-1>", on_click)
         text.configure(state="disabled")
-        if page_starts:
+        saved_text_y = self._saved_scroll.get("preview_text")
+        if saved_text_y is not None:
+            self._preview_text_revealed = True
+            text.yview_moveto(saved_text_y)
+            text.after_idle(lambda t=text, y=saved_text_y: t.winfo_exists() and t.yview_moveto(y))
+        elif page_starts:
             self._reveal_open_page(text, page_starts)
-        elif self.app.current_hit is not None:
-            tag = f"h{self.app.current_hit}"
-            try:
-                text.see(f"{tag}.first")
-            except tk.TclError:
-                pass
+        else:
+            self._preview_text_revealed = True
+            if self.app.current_hit is not None:
+                tag = f"h{self.app.current_hit}"
+                try:
+                    text.see(f"{tag}.first")
+                except tk.TclError:
+                    pass
 
     def _reveal_open_page(self, text: tk.Text, page_starts: list[str]) -> None:
         """Scroll so the open page's 「—— 第 N 页 ——」 is the first visible line.
@@ -1314,6 +1587,7 @@ class ResultView:
             state["height"] = height
             try:
                 scroll_page_marker(text, marker, to_top=(index == 0))
+                self._preview_text_revealed = True
             except tk.TclError:
                 state["height"] = 0
             finally:
@@ -1349,41 +1623,116 @@ class ResultView:
         return shown, ("cur" if cur else "hit",)
 
 
+    def _pdf_cache_key(self, scan: FileScan, page: int) -> tuple:
+        path_str = str(scan.path)
+        try:
+            st = os.stat(scan.path)
+            sig: object = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = None
+        return (path_str, sig, page)
+
+    def _cache_pdf_entry(self, key: tuple, image, geom: _PdfPageGeom) -> None:
+        self._pdf_page_cache[key] = (image, geom)
+        self._pdf_page_cache.move_to_end(key)
+        while len(self._pdf_page_cache) > PDF_PAGE_CACHE_MAX:
+            self._pdf_page_cache.popitem(last=False)
+
+    def _load_pdf_page(self, scan: FileScan, page: int):
+        key = self._pdf_cache_key(scan, page)
+        cached = self._pdf_page_cache.get(key)
+        if cached is not None:
+            self._pdf_page_cache.move_to_end(key)
+            return key, cached[0], cached[1]
+        try:
+            import fitz
+
+            doc = fitz.open(scan.path)
+            try:
+                if not (0 <= page < doc.page_count):
+                    return key, None, None
+                pdf_page = doc[page]
+                pix = render_page_pixmap(pdf_page, dpi=PREVIEW_DPI)
+                mode = "RGBA" if pix.alpha else "RGB"
+                image = Image.frombytes(mode, (pix.width, pix.height), pix.samples)
+                geom = _PdfPageGeom(
+                    rect=fitz.Rect(pdf_page.rect),
+                    derotation_matrix=fitz.Matrix(pdf_page.derotation_matrix),
+                    page_count=doc.page_count,
+                )
+            finally:
+                doc.close()
+        except Exception:
+            return key, None, None
+        self._cache_pdf_entry(key, image, geom)
+        return key, image, geom
+
+    def _schedule_prefetch(self, scan: FileScan, page: int, page_count: int) -> None:
+        if page_count <= 1:
+            return
+        targets = [
+            neighbor
+            for neighbor in (page - 1, page + 1)
+            if 0 <= neighbor < page_count and self._pdf_cache_key(scan, neighbor) not in self._pdf_page_cache
+        ]
+        if not targets:
+            return
+
+        def prefetch() -> None:
+            self._prefetch_job = None
+            pending = [
+                neighbor
+                for neighbor in targets
+                if self._pdf_cache_key(scan, neighbor) not in self._pdf_page_cache
+            ]
+            if not pending:
+                return
+            try:
+                import fitz
+
+                doc = fitz.open(scan.path)
+                try:
+                    for neighbor in pending:
+                        if not (0 <= neighbor < doc.page_count):
+                            continue
+                        nkey = self._pdf_cache_key(scan, neighbor)
+                        if nkey in self._pdf_page_cache:
+                            continue
+                        pdf_page = doc[neighbor]
+                        pix = render_page_pixmap(pdf_page, dpi=PREVIEW_DPI)
+                        mode = "RGBA" if pix.alpha else "RGB"
+                        image = Image.frombytes(mode, (pix.width, pix.height), pix.samples)
+                        geom = _PdfPageGeom(
+                            rect=fitz.Rect(pdf_page.rect),
+                            derotation_matrix=fitz.Matrix(pdf_page.derotation_matrix),
+                            page_count=doc.page_count,
+                        )
+                        self._cache_pdf_entry(nkey, image, geom)
+                finally:
+                    doc.close()
+            except Exception:
+                return
+
+        try:
+            self._prefetch_job = self.app.root.after_idle(prefetch)
+        except tk.TclError:
+            self._prefetch_job = None
+
     def _image_canvas(self, parent, scan: FileScan) -> None:
+        cache_key = ("image", str(scan.path), id(scan.image), 0)
         self._bind_page_canvas(
             parent,
             scan,
             image=scan.image,
             page=0,
             unit="image",
-            pdf_page=None,
+            cache_key=cache_key,
+            page_geom=None,
         )
 
     def _page_canvas(self, parent, scan: FileScan) -> None:
         page = self.app.pdf_page
-        image = None
-        pdf_page = None
-        try:
-            import fitz
-
-            doc = fitz.open(scan.path)
-            try:
-                if 0 <= page < doc.page_count:
-                    pdf_page = doc[page]
-                    pix = render_page_pixmap(pdf_page, dpi=PREVIEW_DPI)
-                    mode = "RGBA" if pix.alpha else "RGB"
-                    image = Image.frombytes(mode, (pix.width, pix.height), pix.samples)
-                    # Keep the document open until after box conversion on mouse-up
-                    # by stashing a copy of the page via a closed-over doc? We only
-                    # need the page at click time, so reopen then.
-            finally:
-                if image is not None:
-                    doc.close()
-                    pdf_page = None
-                else:
-                    doc.close()
-        except Exception:
-            image = None
+        cache_key, image, page_geom = self._load_pdf_page(scan, page)
         if image is None:
             tk.Label(
                 parent,
@@ -1398,15 +1747,18 @@ class ResultView:
             image=image,
             page=page,
             unit=f"pdfpage:{page}",
-            pdf_page=None,
+            cache_key=cache_key,
+            page_geom=page_geom,
         )
+        page_count = page_geom.page_count if page_geom is not None else len(scan.pages)
+        self._schedule_prefetch(scan, page, page_count)
 
     def _confirm_clear_manual(self, scan: FileScan) -> None:
         from doc_redactor.ruleset import MANUAL_NAME
 
         page = self.app.pdf_page if scan.kind == KIND_PDF else 0
         n = sum(1 for hit in scan.hits if hit.category == MANUAL_NAME and hit.page == page)
-        if n == 0 or self.app.written:
+        if n == 0 or self.app.written or getattr(self.app, "writing", False):
             return
         result = confirm_dialog(
             self.app.root,
@@ -1417,7 +1769,17 @@ class ResultView:
         if result == "ok":
             self.app.clear_page_manual(scan, page)
 
-    def _bind_page_canvas(self, parent, scan: FileScan, *, image, page: int, unit: str, pdf_page) -> None:
+    def _bind_page_canvas(
+        self,
+        parent,
+        scan: FileScan,
+        *,
+        image,
+        page: int,
+        unit: str,
+        cache_key: tuple | None = None,
+        page_geom: _PdfPageGeom | None = None,
+    ) -> None:
         frame = tk.Frame(parent, bg=BG_PAGE)
         frame.pack(fill="both", expand=True)
         canvas = tk.Canvas(frame, bg=BG_PAGE, highlightthickness=0, cursor="plus" if self.app.draw_mode else "arrow")
@@ -1427,9 +1789,10 @@ class ResultView:
         yscroll.pack(side="right", fill="y")
         xscroll.pack(side="bottom", fill="x")
         canvas.pack(fill="both", expand=True)
+        self._canvas_widget = canvas
         if image is None:
             return
-        placed = {"scale": 1.0, "x0": 8, "y0": 8}
+        placed = {"scale": 1.0, "x0": 8, "y0": 8, "photo_key": None, "drawn": False, "scroll_restored": False}
         drag = {"x0": None, "y0": None, "item": None}
 
         def factor(pane_w: int, pane_h: int) -> float:
@@ -1441,24 +1804,14 @@ class ResultView:
                 return min(max_w / w, max_h / h, 1.0)
             return chosen
 
-        def draw(_event=None) -> None:
-            pane_w = canvas.winfo_width()
-            pane_h = canvas.winfo_height()
-            if pane_w < 30 or pane_h < 30:
+        def redraw_overlay() -> None:
+            if not canvas.winfo_exists() or not placed["drawn"]:
                 return
-            scale = factor(pane_w, pane_h)
-            w, h = image.size
-            show = image.resize((max(1, int(w * scale)), max(1, int(h * scale))))
-            if self.app.hide_text:
-                show = show.point(lambda p: 230)
-            self._photo = ImageTk.PhotoImage(show)
-            x0, y0 = 8, 8
-            placed["scale"] = scale
-            placed["x0"] = x0
-            placed["y0"] = y0
-            canvas.delete("all")
-            canvas.create_image(x0, y0, anchor="nw", image=self._photo)
-            canvas.configure(scrollregion=(0, 0, show.width + 16, show.height + 16))
+            canvas.delete("overlay")
+            scale = placed["scale"]
+            x0 = placed["x0"]
+            y0 = placed["y0"]
+            cats = {cat: i for i, cat in enumerate(self.app.category_order())}
             for hit in scan.hits:
                 if hit.unit and hit.unit != unit:
                     continue
@@ -1466,14 +1819,90 @@ class ResultView:
                     if hit.page != page:
                         continue
                 for box in hit.boxes:
-                    self._paint_hit_box(canvas, hit, box, scale, x0, y0)
+                    self._paint_hit_box(canvas, hit, box, scale, x0, y0, cats=cats)
+
+        self._canvas_redraw_overlay = redraw_overlay
+
+        def draw(_event=None) -> None:
+            if not canvas.winfo_exists():
+                return
+            pane_w = canvas.winfo_width()
+            pane_h = canvas.winfo_height()
+            if pane_w < 30 or pane_h < 30:
+                return
+            scale = factor(pane_w, pane_h)
+            hide = bool(self.app.hide_text)
+            photo_key = (cache_key, round(scale, 3), hide)
+            x0, y0 = 8, 8
+            placed["scale"] = scale
+            placed["x0"] = x0
+            placed["y0"] = y0
+            if placed["photo_key"] != photo_key or not canvas.find_withtag("bg"):
+                cached_photo = self._scaled_photo_cache.get(photo_key)
+                if cached_photo is not None:
+                    self._scaled_photo_cache.move_to_end(photo_key)
+                    photo, show_w, show_h = cached_photo
+                else:
+                    w, h = image.size
+                    show = image.resize((max(1, int(w * scale)), max(1, int(h * scale))))
+                    if hide:
+                        show = show.point(lambda p: 230)
+                    photo = ImageTk.PhotoImage(show)
+                    show_w, show_h = show.width, show.height
+                    self._scaled_photo_cache[photo_key] = (photo, show_w, show_h)
+                    self._scaled_photo_cache.move_to_end(photo_key)
+                    while len(self._scaled_photo_cache) > SCALED_PHOTO_CACHE_MAX:
+                        self._scaled_photo_cache.popitem(last=False)
+                self._photo = photo
+                placed["photo_key"] = photo_key
+                canvas.delete("bg")
+                canvas.create_image(x0, y0, anchor="nw", image=photo, tags=("bg",))
+                canvas.tag_lower("bg")
+                canvas.configure(scrollregion=(0, 0, show_w + 16, show_h + 16))
+            placed["drawn"] = True
+            redraw_overlay()
+            if not placed["scroll_restored"]:
+                placed["scroll_restored"] = True
+                cx = self._saved_scroll.get("canvas_x")
+                cy = self._saved_scroll.get("canvas_y")
+                if cx is not None:
+                    canvas.xview_moveto(cx)
+                if cy is not None:
+                    canvas.yview_moveto(cy)
+
+        def run_debounced_draw() -> None:
+            self._canvas_resize_job = None
+            if canvas.winfo_exists():
+                draw()
+
+        def on_configure(_event=None) -> None:
+            if self._canvas_resize_job is not None:
+                try:
+                    self.app.root.after_cancel(self._canvas_resize_job)
+                except tk.TclError:
+                    pass
+                self._canvas_resize_job = None
+            if not canvas.winfo_exists():
+                return
+            if not placed["drawn"]:
+                self._canvas_resize_job = self.app.root.after_idle(run_debounced_draw)
+            else:
+                self._canvas_resize_job = self.app.root.after(CANVAS_RESIZE_DEBOUNCE_MS, run_debounced_draw)
+
+        def on_destroy(_event=None) -> None:
+            if self._canvas_resize_job is not None:
+                try:
+                    self.app.root.after_cancel(self._canvas_resize_job)
+                except tk.TclError:
+                    pass
+                self._canvas_resize_job = None
 
         def event_xy(event):
             return canvas.canvasx(event.x), canvas.canvasy(event.y)
 
         def on_press(event):
             x, y = event_xy(event)
-            if self.app.draw_mode and not self.app.written:
+            if self.app.draw_mode and not self.app.written and not getattr(self.app, "writing", False):
                 drag["x0"], drag["y0"] = x, y
                 drag["item"] = canvas.create_rectangle(x, y, x, y, outline=HL2, width=2, dash=(4, 3))
                 return
@@ -1503,24 +1932,28 @@ class ResultView:
             rects = []
             if scan.kind == KIND_PDF:
                 try:
-                    import fitz
+                    if page_geom is not None:
+                        rects = [pixmap_box_to_pdf_rect(page_geom, box, PREVIEW_DPI)]
+                    else:
+                        import fitz
 
-                    doc = fitz.open(scan.path)
-                    try:
-                        rects = [pixmap_box_to_pdf_rect(doc[page], box, PREVIEW_DPI)]
-                    finally:
-                        doc.close()
+                        doc = fitz.open(scan.path)
+                        try:
+                            rects = [pixmap_box_to_pdf_rect(doc[page], box, PREVIEW_DPI)]
+                        finally:
+                            doc.close()
                 except Exception:
                     rects = []
             self.app.add_manual_hit(scan, page=page, boxes=[box], rects=rects, unit=unit)
 
-        canvas.bind("<Configure>", draw)
+        canvas.bind("<Configure>", on_configure)
+        canvas.bind("<Destroy>", on_destroy, add="+")
         canvas.bind("<ButtonPress-1>", on_press)
         canvas.bind("<B1-Motion>", on_move)
         canvas.bind("<ButtonRelease-1>", on_release)
-        canvas.after_idle(draw)
+        self._canvas_resize_job = self.app.root.after_idle(run_debounced_draw)
 
-    def _paint_hit_box(self, canvas, hit, box, scale, x0, y0) -> None:
+    def _paint_hit_box(self, canvas, hit, box, scale, x0, y0, *, cats: dict[str, int] | None = None) -> None:
         left, top, width, height = box
         x1, y1 = x0 + left * scale, y0 + top * scale
         x2, y2 = x1 + width * scale, y1 + height * scale
@@ -1536,15 +1969,15 @@ class ResultView:
             outline, width_px, dash = INK, 2, (4, 3)
         else:
             outline, width_px, dash = INK, 2, None
-        kwargs = {"outline": outline, "width": width_px, "fill": fill}
+        kwargs = {"outline": outline, "width": width_px, "fill": fill, "tags": ("overlay",)}
         if dash:
             kwargs["dash"] = dash
         canvas.create_rectangle(x1, y1, x2, y2, **kwargs)
         if hit.enabled:
-            label = "手" if hit.category == MANUAL_NAME else marker_for(
-                {cat: i for i, cat in enumerate(self.app.category_order())}.get(hit.category, 0)
-            )
-            canvas.create_text(x2 - 2, y1 - 2, text=label, anchor="se", fill=INK)
+            if cats is None:
+                cats = {cat: i for i, cat in enumerate(self.app.category_order())}
+            label = "手" if hit.category == MANUAL_NAME else marker_for(cats.get(hit.category, 0))
+            canvas.create_text(x2 - 2, y1 - 2, text=label, anchor="se", fill=INK, tags=("overlay",))
 
     def _maybe_pick_box(self, event, scan, scale, x0, y0, canvas=None, unit: str | None = None) -> None:
         if canvas is not None:
@@ -1558,8 +1991,9 @@ class ResultView:
                 continue
             for left, top, width, height in hit.boxes:
                 if left <= px <= left + width and top <= py <= top + height:
-                    self.app.current_hit = hit.hit_id
-                    self.refresh()
+                    if not self.update_current_hit_in_place(hit.hit_id):
+                        self.app.current_hit = hit.hit_id
+                        self.refresh()
                     return
 
     def _confirm_bar(self, head, scan, bar, fonts) -> None:
@@ -1577,11 +2011,12 @@ class ResultView:
         strip.pack(fill="x", padx=0, pady=(1, 0))
         top = tk.Frame(strip, bg=bg)
         top.pack(fill="x")
+        can_confirm = bool(bar["enabled"]) and not bool(getattr(self.app, "writing", False))
         ttk.Button(
             top,
             text=bar["button"],
             command=lambda: self.app.toggle_file_hf_confirm(scan),
-            state="normal" if bar["enabled"] else "disabled",
+            state="normal" if can_confirm else "disabled",
         ).pack(side="right", padx=8, pady=(3, 0))
         tk.Label(top, text=bar["status"], bg=bg, fg=fg, font=fonts["small"]).pack(side="left", padx=8, pady=(3, 0))
         label = _wrap_label(strip, bar["text"], bg=bg, fg=INK, font=fonts["small"])
@@ -1589,6 +2024,8 @@ class ResultView:
         label.hf_bar = bar
 
     def _right_pane(self, parent, scans, fonts) -> None:
+        self._right_pane_frame = parent
+        writing = bool(getattr(self.app, "writing", False))
         if self.app.selected == "all":
             current = None
             hits = [h for s in scans if s.status != "fail" for h in s.visible_hits]
@@ -1608,6 +2045,8 @@ class ResultView:
         # pane is too short for every row (see _fit_right_pane).
         cat_box = tk.Frame(parent, bg=BG_SURFACE)
         tree = ttk.Treeview(cat_box, columns=("cat", "n"), show="headings", height=min(6, len(cats) + 1))
+        self._cat_tree = tree
+        self._cat_list = list(cats)
         tree.heading("cat", text="类别")
         tree.heading("n", text="个数")
         tree.column("cat", width=140, stretch=True)
@@ -1624,13 +2063,23 @@ class ResultView:
             unwritten = [h for s in blocked for h in s.enabled_hits]
             blocked_ids = {id(h) for h in unwritten}
             source = [h for h in source if id(h) not in blocked_ids]
+        cat_row_ids: list[str] = []
+        selected_cat_item = None
         for i, cat in enumerate(cats):
             n = sum(1 for h in source if h.category == cat)
             item = tree.insert("", "end", values=(f"{marker_for(i)} {cat}", n))
+            cat_row_ids.append(item)
             if self.app.selected_cat == cat:
-                tree.selection_set(item)
+                selected_cat_item = item
+        if selected_cat_item is not None:
+            self._building = True
+            try:
+                tree.selection_set(selected_cat_item)
+            finally:
+                self._building = False
+        self._cat_row_ids = cat_row_ids
         total = len(source)
-        tree.insert("", "end", values=("合计", total))
+        self._cat_total_id = tree.insert("", "end", values=("合计", total))
         if unwritten:
             tree.insert("", "end", values=(MSG_UNWRITTEN, len(unwritten)))
             tree.configure(height=min(7, len(cats) + 2))
@@ -1684,20 +2133,24 @@ class ResultView:
             write_errors=self.app.write_errors,
             category=self.app.selected_cat,
         )
-        tk.Label(loc_head, text=header, bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(
-            side="left", padx=10, pady=5
-        )
+        loc_head_lab = tk.Label(loc_head, text=header, bg=BG_INSET, fg=INK2, font=fonts["small"])
+        loc_head_lab.pack(side="left", padx=10, pady=5)
+        self._loc_head_label = loc_head_lab
         if self.app.selected_cat:
             ttk.Button(loc_head, text="看全部类别", command=lambda: self._clear_cat()).pack(side="right", padx=6)
         off = unchecked_count(scans)
         if off > 0 and not self.app.written:
             restore = tk.Frame(parent, bg="#fdf1e5")
             restore.pack(fill="x")
-            ttk.Button(
+            restore_btn = ttk.Button(
                 restore,
                 text=MSG_RESTORE.format(n=off),
                 command=self.app.restore_all_hits,
-            ).pack(anchor="w", padx=8, pady=4)
+                state=("disabled" if writing else "normal"),
+            )
+            restore_btn.pack(anchor="w", padx=8, pady=4)
+            self._restore_banner = restore
+            self._restore_btn = restore_btn
 
         loc = ttk.Treeview(parent, columns=("on", "loc", "cat", "text"), show="headings", selectmode="browse")
         self.loc_tree = loc
@@ -1711,7 +2164,7 @@ class ResultView:
         loc.column("cat", width=28, minwidth=28, stretch=False)
         loc.column("text", width=126, minwidth=124, stretch=True)
         cat_index = {c: i for i, c in enumerate(cats)}
-        unwritten_ids = set()
+        unwritten_ids: set[int] = set()
         if self.app.written:
             for scan in scans:
                 if scan.status != "fail" and not self._counts_toward_write(scan):
@@ -1723,6 +2176,7 @@ class ResultView:
                 spare = max(0, width - 32)
                 loc.column("on", width=width, minwidth=width)
                 loc.column("text", width=max(60, 126 - spare), minwidth=max(60, 124 - spare))
+        self._loc_unwritten_ids = unwritten_ids
         tips: dict[str, str] = {}
         sheet_mode = (
             current is not None
@@ -1730,6 +2184,8 @@ class ResultView:
             and current.status != "fail"
             and bool(current.sheets)
         )
+        self._sheet_mode = sheet_mode
+        saved_loc_y = self._saved_scroll.get("loc_tree")
         if sheet_mode:
             tab = self.app.sheet_tab
             if tab < 0 or tab >= len(current.sheets):
@@ -1748,7 +2204,7 @@ class ResultView:
                 if shown_loc != row.location or shown != content:
                     tips[row.iid] = f"{row.location}\n{content}".strip()
                 loc.insert(row.parent, "end", iid=row.iid, open=True, values=(mark, shown_loc, cat_mark, shown))
-            self._select_sheet_hit(loc, current)
+            self._select_sheet_hit(loc, current, see=(saved_loc_y is None))
         else:
             for hit in hits:
                 if self.app.written and hit.enabled and hit.hit_id in unwritten_ids:
@@ -1773,10 +2229,18 @@ class ResultView:
                     values=(mark, shown_loc, marker_for(cat_index.get(hit.category, 0)), shown),
                 )
             if self.app.current_hit is not None and loc.exists(str(self.app.current_hit)):
-                loc.selection_set(str(self.app.current_hit))
-                loc.see(str(self.app.current_hit))
+                self._building = True
+                try:
+                    loc.selection_set(str(self.app.current_hit))
+                finally:
+                    self._building = False
+                if saved_loc_y is None:
+                    loc.see(str(self.app.current_hit))
         loc.pack(fill="both", expand=True)
         self._fit_right_pane(parent, cat_box, tree, cat_scroll, loc, hf_rows)
+        if saved_loc_y is not None:
+            loc.yview_moveto(saved_loc_y)
+            loc.after_idle(lambda t=loc, y=saved_loc_y: t.winfo_exists() and t.yview_moveto(y))
 
         def on_loc_click(event):
             row = loc.identify_row(event.y)
@@ -1787,11 +2251,23 @@ class ResultView:
                 self._on_sheet_row(current, row, col)
                 return
             hid = int(row)
-            if col == "#1" and not self.app.written:
+            if col == "#1":
+                if self.app.written or getattr(self.app, "writing", False):
+                    return
                 self.app.toggle_hit(hid)
-                self.refresh()
+                if not self.update_hit_in_place(hid):
+                    self.refresh()
                 return
+            prev_state = (self.app.selected, self.app.pdf_page, self.app.sheet_tab)
             self.app.jump_to_hit(hid)
+            next_state = (self.app.selected, self.app.pdf_page, self.app.sheet_tab)
+            if prev_state == next_state and self.update_current_hit_in_place(hid):
+                if self._preview_text is not None and self._preview_text.winfo_exists():
+                    try:
+                        self._preview_text.see(f"h{hid}.first")
+                    except tk.TclError:
+                        pass
+                return
             self.refresh()
 
         loc.bind("<Button-1>", on_loc_click)
@@ -1969,6 +2445,7 @@ class ResultView:
             finally:
                 state["busy"] = False
 
+        self._right_fit_cb = fit
         parent.bind("<Configure>", lambda _e: parent.after_idle(fit), add="+")
         parent.after_idle(fit)
 
@@ -1979,29 +2456,393 @@ class ResultView:
         self.app.selected_cat = None
         self.refresh()
 
+    def update_write_progress(self) -> bool:
+        if not getattr(self.app, "writing", False):
+            return False
+        bar = self._write_progress_bar
+        label = self._write_status_label
+        if bar is None or label is None:
+            return False
+        try:
+            if not (bar.winfo_exists() and label.winfo_exists()):
+                return False
+            done, total, cur_name = getattr(self.app, "write_progress", (0, 0, ""))
+            max_val = max(1, int(total or 0))
+            bar.configure(maximum=max_val, value=min(int(done or 0), max_val))
+            label.configure(text=_write_progress_text(done, total, cur_name))
+            return True
+        except tk.TclError:
+            return False
+
+    def update_current_hit_in_place(self, hit_id: int | None) -> bool:
+        app = self.app
+        app.current_hit = hit_id
+        updated = False
+        try:
+            # 1. Update text preview highlight tag without resetting scroll.
+            if self._preview_text is not None and self._preview_text.winfo_exists():
+                text = self._preview_text
+                prev_ranges = text.tag_ranges("cur")
+                for idx in range(0, len(prev_ranges), 2):
+                    s_idx, e_idx = prev_ranges[idx], prev_ranges[idx + 1]
+                    text.tag_remove("cur", s_idx, e_idx)
+                    tags_here = set(text.tag_names(s_idx))
+                    if "off" not in tags_here and "redacted" not in tags_here and "black" not in tags_here:
+                        text.tag_add("hit", s_idx, e_idx)
+                if hit_id is not None:
+                    hranges = text.tag_ranges(f"h{hit_id}")
+                    for idx in range(0, len(hranges), 2):
+                        s_idx, e_idx = hranges[idx], hranges[idx + 1]
+                        tags_here = set(text.tag_names(s_idx))
+                        if "off" not in tags_here:
+                            text.tag_remove("hit", s_idx, e_idx)
+                            text.tag_add("cur", s_idx, e_idx)
+                updated = True
+            # 2. Update canvas vector overlay in place without touching background photo.
+            elif self._canvas_widget is not None and self._canvas_widget.winfo_exists() and self._canvas_redraw_overlay is not None:
+                self._canvas_redraw_overlay()
+                updated = True
+
+            # 3. Update manual-delete button state if present on canvas toolbar.
+            if self._del_manual_btn is not None and self._del_manual_btn.winfo_exists():
+                locked = bool(app.written or getattr(app, "writing", False))
+                cur_hit = app.hit_by_id(hit_id)
+                can_del = not locked and cur_hit is not None and cur_hit.category == MANUAL_NAME
+                self._del_manual_btn.state(["!disabled"] if can_del else ["disabled"])
+
+            # 4. Update footer locator hint.
+            if self._locate_hint_label is not None and self._locate_hint_label.winfo_exists():
+                cur = app.hit_by_id(hit_id)
+                if cur is not None:
+                    hint = f"当前：{cur.location} · {app.marker(cur.category)} {cur.category}"
+                else:
+                    hint = LOCATE_HINT
+                self._locate_hint_label.configure(text=hint)
+                updated = True
+
+            # 5. Update loc_tree selection without resetting scroll.
+            if self.loc_tree is not None and self.loc_tree.winfo_exists() and not self._sheet_mode:
+                self._building = True
+                try:
+                    if hit_id is not None and self.loc_tree.exists(str(hit_id)):
+                        self.loc_tree.selection_set(str(hit_id))
+                    elif hit_id is None:
+                        cur_sel = self.loc_tree.selection()
+                        if cur_sel:
+                            self.loc_tree.selection_remove(*cur_sel)
+                finally:
+                    self._building = False
+                updated = True
+        except tk.TclError:
+            return False
+        return updated
+
+    def update_hit_in_place(self, hit_id: int) -> bool:
+        app = self.app
+        scans = app.scans
+        if self._sheet_mode:
+            return False
+        if (
+            self.loc_tree is None
+            or self._file_tree is None
+            or self._cat_tree is None
+            or self._summary_enabled_label is None
+            or self._summary_inner is None
+            or self._loc_head_label is None
+            or self._write_btn is None
+        ):
+            return False
+        try:
+            if not (
+                self.loc_tree.winfo_exists()
+                and self._file_tree.winfo_exists()
+                and self._cat_tree.winfo_exists()
+                and self._summary_enabled_label.winfo_exists()
+                and self._summary_inner.winfo_exists()
+                and self._loc_head_label.winfo_exists()
+                and self._write_btn.winfo_exists()
+            ):
+                return False
+        except tk.TclError:
+            return False
+
+        # If any file's hf-only status flipped, rebuild so top summary & file status text stay exact.
+        if [_hf_only_write(s, app) for s in scans] != self._hf_only_flags:
+            return False
+
+        hit = app.hit_by_id(hit_id)
+        if hit is None:
+            return False
+
+        try:
+            loc_y = float(self.loc_tree.yview()[0])
+            # 1. Update loc_tree checkbox glyph(s).
+            affected_hits = [hit]
+            if isinstance(hit.place, CellPlace):
+                place = hit.place
+                for s in scans:
+                    for candidate in s.hits:
+                        if candidate is not hit and candidate.place == place:
+                            affected_hits.append(candidate)
+            for item_hit in affected_hits:
+                iid = str(item_hit.hit_id)
+                if self.loc_tree.exists(iid):
+                    if app.written and item_hit.enabled and item_hit.hit_id in self._loc_unwritten_ids:
+                        mark = MSG_UNWRITTEN
+                    else:
+                        mark = "✓" if app.written and item_hit.enabled else ("☑" if item_hit.enabled else "☐")
+                    vals = list(self.loc_tree.item(iid, "values"))
+                    if vals:
+                        vals[0] = mark
+                        self.loc_tree.item(iid, values=tuple(vals))
+
+            # 2. Update top summary counts (将替换 N 处 + （你取消了 M 处）).
+            enabled = writable_hit_total(scans, written=app.written, write_errors=app.write_errors)
+            cancelled_n = sum(len(s.visible_hits) - s.enabled_count() for s in scans if s.status != "fail")
+            self._summary_enabled_label.configure(text=str(enabled))
+            if cancelled_n > 0:
+                text_c = f"    （你取消了 {cancelled_n} 处）"
+                if self._summary_cancelled_label is None or not self._summary_cancelled_label.winfo_exists():
+                    if self._summary_after_cancelled is None or not self._summary_after_cancelled.winfo_exists():
+                        return False
+                    lab = tk.Label(
+                        self._summary_inner,
+                        text=text_c,
+                        bg=BG_SURFACE,
+                        fg="#c04700",
+                        font=app.fonts["small"],
+                    )
+                    lab.pack(side="left", before=self._summary_after_cancelled)
+                    self._summary_cancelled_label = lab
+                else:
+                    self._summary_cancelled_label.configure(text=text_c)
+            elif self._summary_cancelled_label is not None:
+                if self._summary_cancelled_label.winfo_exists():
+                    self._summary_cancelled_label.destroy()
+                self._summary_cancelled_label = None
+
+            # 3. Update left Files.Treeview file row counts & 全部文件 total.
+            if len(self._file_tree_ids) == len(scans) + 1:
+                all_id = self._file_tree_ids[0]
+                if self._file_tree.exists(all_id):
+                    vals = list(self._file_tree.item(all_id, "values"))
+                    if len(vals) >= 2:
+                        vals[1] = enabled
+                        self._file_tree.item(all_id, values=tuple(vals))
+                for idx, scan in enumerate(scans):
+                    row_id = self._file_tree_ids[idx + 1]
+                    if self._file_tree.exists(row_id):
+                        if counts_toward_write(scan, written=app.written, write_errors=app.write_errors):
+                            count = scan.enabled_count()
+                        else:
+                            count = "—"
+                        vals = list(self._file_tree.item(row_id, "values"))
+                        if len(vals) >= 2:
+                            vals[1] = count
+                            self._file_tree.item(row_id, values=tuple(vals))
+
+            # 4. Update right category table counts & 合计.
+            current = None if app.selected == "all" else scans[app.selected]
+            source = current.enabled_hits if current is not None else [h for s in scans for h in s.enabled_hits]
+            if current is not None and current.status == "fail":
+                source = []
+            if app.written:
+                pool_w = [current] if current is not None else scans
+                blocked = [s for s in pool_w if s.status != "fail" and not self._counts_toward_write(s)]
+                blocked_ids = {id(h) for s in blocked for h in s.enabled_hits}
+                source = [h for h in source if id(h) not in blocked_ids]
+            for i, cat in enumerate(self._cat_list):
+                if i < len(self._cat_row_ids) and self._cat_tree.exists(self._cat_row_ids[i]):
+                    n = sum(1 for h in source if h.category == cat)
+                    self._cat_tree.item(self._cat_row_ids[i], values=(f"{marker_for(i)} {cat}", n))
+            if self._cat_total_id is not None and self._cat_tree.exists(self._cat_total_id):
+                self._cat_tree.item(self._cat_total_id, values=("合计", len(source)))
+
+            # 5. Update location header & restore banner in place.
+            pool = [current] if current is not None else scans
+            header = location_header(
+                pool,
+                written=app.written,
+                write_errors=app.write_errors,
+                category=app.selected_cat,
+            )
+            self._loc_head_label.configure(text=header)
+            off = unchecked_count(scans)
+            want_restore = off > 0 and not app.written
+            writing = bool(getattr(app, "writing", False))
+            banner_toggled = False
+            if want_restore:
+                if self._restore_banner is None or not self._restore_banner.winfo_exists():
+                    if self._right_pane_frame is None or not self._right_pane_frame.winfo_exists():
+                        return False
+                    restore = tk.Frame(self._right_pane_frame, bg="#fdf1e5")
+                    restore.pack(fill="x", before=self.loc_tree)
+                    btn = ttk.Button(
+                        restore,
+                        text=MSG_RESTORE.format(n=off),
+                        command=app.restore_all_hits,
+                        state=("disabled" if writing else "normal"),
+                    )
+                    btn.pack(anchor="w", padx=8, pady=4)
+                    self._restore_banner = restore
+                    self._restore_btn = btn
+                    banner_toggled = True
+                elif self._restore_btn is not None and self._restore_btn.winfo_exists():
+                    self._restore_btn.configure(text=MSG_RESTORE.format(n=off))
+            elif self._restore_banner is not None:
+                if self._restore_banner.winfo_exists():
+                    self._restore_banner.destroy()
+                self._restore_banner = None
+                self._restore_btn = None
+                banner_toggled = True
+            if banner_toggled:
+                if (
+                    self._right_fit_cb is not None
+                    and self._right_pane_frame is not None
+                    and self._right_pane_frame.winfo_exists()
+                ):
+                    self._right_pane_frame.after_idle(self._right_fit_cb)
+                self.loc_tree.yview_moveto(loc_y)
+                self.loc_tree.after_idle(lambda t=self.loc_tree, y=loc_y: t.winfo_exists() and t.yview_moveto(y))
+
+            # 6. Update footer write button text & state.
+            n_files = app.written_file_count()
+            has_partial = any(_has_skipped_images(s) for s in scans)
+            all_fail = bool(scans) and all(s.status == "fail" for s in scans)
+            can_write = (
+                (not writing)
+                and write_allowed(has_fresh_scans=bool(scans))
+                and (enabled > 0 or n_files > 0)
+                and not all_fail
+            )
+            self._write_btn.configure(
+                text=(
+                    f"写出 {n_files} 个文件（含部分脱敏）"
+                    if has_partial
+                    else f"写出 {n_files} 个脱敏文件（替换 {enabled} 处）"
+                ),
+                state=("normal" if can_write else "disabled"),
+            )
+            if self._export_btn is not None and self._export_btn.winfo_exists():
+                self._export_btn.configure(state=("normal" if can_write else "disabled"))
+
+            # 7. Update preview pane (all-files matrix / text preview / page canvas overlay).
+            if app.selected == "all" and self._matrix_labels:
+                ncols = len(self._matrix_ok_scans) + 2
+                for r_idx, cat in enumerate(self._matrix_cats):
+                    total_cat = 0
+                    for f_idx, scan in enumerate(self._matrix_ok_scans):
+                        c_val = sum(1 for h in scan.enabled_hits if h.category == cat)
+                        if self._matrix_counted[f_idx]:
+                            total_cat += c_val
+                        lab = self._matrix_labels.get((r_idx + 1, f_idx + 1))
+                        if lab is not None and lab.winfo_exists():
+                            lab.configure(text=str(c_val))
+                    tot_lab = self._matrix_labels.get((r_idx + 1, ncols - 1))
+                    if tot_lab is not None and tot_lab.winfo_exists():
+                        tot_lab.configure(text=str(total_cat))
+                grand = 0
+                sum_row = len(self._matrix_cats) + 1
+                for f_idx, scan in enumerate(self._matrix_ok_scans):
+                    c_val = scan.enabled_count()
+                    lab = self._matrix_labels.get((sum_row, f_idx + 1))
+                    if self._matrix_counted[f_idx]:
+                        grand += c_val
+                        if lab is not None and lab.winfo_exists():
+                            lab.configure(text=str(c_val))
+                    elif lab is not None and lab.winfo_exists():
+                        lab.configure(text="—")
+                grand_lab = self._matrix_labels.get((sum_row, ncols - 1))
+                if grand_lab is not None and grand_lab.winfo_exists():
+                    grand_lab.configure(text=str(grand))
+            elif self._preview_text is not None and self._preview_text.winfo_exists() and self._text_scan is not None:
+                text = self._preview_text
+                tag_name = f"h{hit_id}"
+                ranges = text.tag_ranges(tag_name)
+                if ranges:
+                    y_before = float(text.yview()[0])
+                    prev_state = str(text.cget("state"))
+                    text.configure(state="normal")
+                    try:
+                        mtag = f"m{hit_id}"
+                        mranges = text.tag_ranges(mtag)
+                        for idx in range(len(mranges) - 2, -1, -2):
+                            text.delete(mranges[idx], mranges[idx + 1])
+                        display, tags = self._hit_display(
+                            self._text_scan, hit, self._text_replacements or app.ruleset.replacements()
+                        )
+                        clean_tags = tuple(t for t in tags if t) + (tag_name,)
+                        # Update each occurrence (normally 1) without altering scroll.
+                        ranges = text.tag_ranges(tag_name)
+                        for idx in range(len(ranges) - 2, -1, -2):
+                            s_idx, e_idx = str(ranges[idx]), str(ranges[idx + 1])
+                            if text.get(s_idx, e_idx) != display:
+                                text.delete(s_idx, e_idx)
+                                text.insert(s_idx, display, clean_tags)
+                                new_end = text.index(f"{s_idx}+{len(display)}c")
+                            else:
+                                for old_t in ("hit", "cur", "off", "redacted", "black"):
+                                    text.tag_remove(old_t, s_idx, e_idx)
+                                for new_t in clean_tags:
+                                    text.tag_add(new_t, s_idx, e_idx)
+                                new_end = e_idx
+                            if hit.enabled and app.preview_mode == "orig":
+                                marker_str = marker_for((self._text_cats or {}).get(hit.category, 0))
+                                text.insert(new_end, marker_str, ("mark", mtag))
+                    finally:
+                        text.configure(state=prev_state)
+                    text.yview_moveto(y_before)
+            elif self._canvas_widget is not None and self._canvas_widget.winfo_exists() and self._canvas_redraw_overlay is not None:
+                self._canvas_redraw_overlay()
+            return True
+        except tk.TclError:
+            return False
+
     def _foot(self, scans, fonts, all_fail, nohit_all) -> None:
         left, buttons = action_footer(self.frame)
         app = self.app
+        writing = bool(getattr(app, "writing", False))
         enabled = writable_hit_total(scans, written=app.written, write_errors=app.write_errors)
         n_files = app.written_file_count()
         failures = app.write_failure_rows()
         n_failed = failed_file_count(scans, app.write_errors)
         path = app.output_label()
         has_partial = any(_has_skipped_images(s) for s in scans)
-        if has_partial:
+        if has_partial and not writing:
             _wrap_label(
                 left,
                 _partial_batch_notice(scans, app) if app.written else f"⚠ {MSG_PARTIAL_IMAGES}。未检查的图片保留原样。",
                 bg=BG_SURFACE, fg=WARN, font=fonts["small"],
             ).pack(side="top", fill="x", pady=(0, 4))
-        if any(scan.kind == KIND_PDF for scan in scans):
+        if any(scan.kind == KIND_PDF for scan in scans) and not writing:
             _wrap_label(
                 left, MSG_PDF_WIDTH,
                 bg=BG_SURFACE,
                 fg=INK2,
                 font=fonts["small"],
             ).pack(side="bottom", fill="x")
-        if app.written and n_failed:
+        if writing:
+            done, total, cur_name = getattr(app, "write_progress", (0, 0, ""))
+            max_val = max(1, int(total or 0))
+            status_lab = tk.Label(
+                left,
+                text=_write_progress_text(done, total, cur_name),
+                bg=BG_SURFACE,
+                fg=INK,
+                font=fonts["small"],
+                anchor="w",
+            )
+            status_lab.pack(fill="x")
+            pbar = ttk.Progressbar(
+                left,
+                mode="determinate",
+                maximum=max_val,
+                value=min(int(done or 0), max_val),
+            )
+            pbar.pack(fill="x", pady=(2, 2))
+            self._write_progress_bar = pbar
+            self._write_status_label = status_lab
+        elif app.written and n_failed:
             tk.Label(
                 left,
                 text=f"✕ {MSG_PARTIAL_BOTTOM.format(n=n_files, m=n_failed)}  {MSG_PARTIAL_KEEP}",
@@ -2024,12 +2865,41 @@ class ResultView:
             # at 960px and cut the last character (#28 r2 m5).
             _wrap_label(left, _output_hint(scans, app), bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(fill="x")
         tk.Label(left, text=path, bg=BG_SURFACE, fg=INK2, font=fonts["mono_font"], anchor="w").pack(fill="x")
+        if writing:
+            ttk.Button(
+                buttons,
+                text="取消写出",
+                command=lambda: app.cancel_write(),
+            ).pack(side="right", fill="y")
+            if app.written and failures:
+                if any(not is_final_failure(reason) for _name, reason in failures):
+                    ttk.Button(buttons, text="重试失败的", state="disabled").pack(side="right", padx=(0, 8))
+            else:
+                write_btn = ttk.Button(
+                    buttons,
+                    text=(
+                        f"写出 {n_files} 个文件（含部分脱敏）"
+                        if has_partial
+                        else f"写出 {n_files} 个脱敏文件（替换 {enabled} 处）"
+                    ),
+                    style="Primary.TButton",
+                    state="disabled",
+                )
+                write_btn.pack(side="right", padx=(0, 8), fill="y")
+                self._write_btn = write_btn
+                export_btn = ttk.Button(buttons, text="导出命中清单", state="disabled")
+                export_btn.pack(side="right", padx=(0, 8))
+                self._export_btn = export_btn
+            ttk.Button(buttons, text="返回修改", state="disabled").pack(side="right", padx=(0, 8))
+            return
         if app.written and failures:
             ttk.Button(buttons, text="打开输出文件夹", style="Primary.TButton", command=app.open_output).pack(side="right", fill="y")
             if any(not is_final_failure(reason) for _name, reason in failures):
-                ttk.Button(buttons, text="重试失败的", command=lambda: app.write_files(retry=True)).pack(
-                    side="right", padx=(0, 8)
-                )
+                ttk.Button(
+                    buttons,
+                    text="重试失败的",
+                    command=lambda: getattr(app, "start_write", app.write_files)(retry=True),
+                ).pack(side="right", padx=(0, 8))
             ttk.Button(buttons, text="返回修改", command=app.back_to_rules).pack(side="right", padx=(0, 8))
             return
         if app.written:
@@ -2039,7 +2909,7 @@ class ResultView:
             ttk.Button(buttons, text="返回修改", command=app.back_to_rules).pack(side="right", padx=(0, 8))
             return
         can_write = write_allowed(has_fresh_scans=bool(scans)) and (enabled > 0 or n_files > 0) and not all_fail
-        ttk.Button(
+        write_btn = ttk.Button(
             buttons,
             text=(
                 f"写出 {n_files} 个文件（含部分脱敏）"
@@ -2047,15 +2917,19 @@ class ResultView:
                 else f"写出 {n_files} 个脱敏文件（替换 {enabled} 处）"
             ),
             style="Primary.TButton",
-            command=app.write_files,
+            command=lambda: getattr(app, "start_write", app.write_files)(retry=False),
             state=("normal" if can_write else "disabled"),
-        ).pack(side="right", fill="y")
-        ttk.Button(
+        )
+        write_btn.pack(side="right", fill="y")
+        self._write_btn = write_btn
+        export_btn = ttk.Button(
             buttons,
             text="导出命中清单",
             command=app.export_hit_list,
             state=("normal" if can_write else "disabled"),
-        ).pack(side="right", padx=(0, 8))
+        )
+        export_btn.pack(side="right", padx=(0, 8))
+        self._export_btn = export_btn
         ttk.Button(buttons, text="返回修改", command=app.back_to_rules).pack(side="right", padx=(0, 8))
 
 
