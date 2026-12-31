@@ -18,6 +18,8 @@ from doc_redactor.gui.rule_editors import (
 from doc_redactor.gui.theme import (
     BAD,
     BAD_BG,
+    BD,
+    BG_HOVER,
     BG_INSET,
     BG_PAGE,
     BG_SURFACE,
@@ -133,6 +135,182 @@ def place_more_menu(
     return right_aligned, y
 
 
+def _ensure_root_dismiss_bindings(root: tk.Misc) -> None:
+    if getattr(root, "_more_menu_dismiss_bound", False):
+        return
+
+    def _on_click(event) -> None:
+        popup = getattr(root, "_active_more_popup", None)
+        if popup is not None:
+            popup._on_root_click(event)
+
+    def _on_escape(_event) -> None:
+        popup = getattr(root, "_active_more_popup", None)
+        if popup is not None and popup.is_open:
+            popup.unpost()
+
+    root.bind("<Button-1>", _on_click, add="+")
+    root.bind("<Escape>", _on_escape, add="+")
+    root._more_menu_dismiss_bound = True
+
+
+class _MoreMenuPopup(tk.Toplevel):
+    """Borderless dropdown popup replacing tk.Menu to avoid layout jumps and macOS Aqua modal hangs."""
+
+    def __init__(
+        self,
+        master: tk.Misc,
+        *,
+        fonts: dict,
+        items: list[tuple[str, object]],
+        trigger: tk.Widget | None = None,
+        on_unpost=None,
+    ) -> None:
+        super().__init__(master)
+        self.withdraw()
+        self.overrideredirect(True)
+        self.configure(bg=BD)
+        self._root_win = master.winfo_toplevel()
+        self._trigger = trigger
+        self._on_unpost = on_unpost
+        self._is_open = False
+        self._had_focus = False
+        self._item_labels: list[tk.Label] = []
+
+        body = tk.Frame(self, bg=BG_SURFACE, highlightthickness=1, highlightbackground=BD)
+        body.pack(fill="both", expand=True)
+
+        for label, command in items:
+            lbl = tk.Label(
+                body,
+                text=label,
+                bg=BG_SURFACE,
+                fg=INK,
+                font=fonts["small"],
+                anchor="w",
+                padx=12,
+                pady=5,
+                cursor="hand2",
+            )
+            lbl.pack(fill="x")
+            lbl.bind("<Enter>", lambda _e, w=lbl: w.configure(bg=BG_HOVER))
+            lbl.bind("<Leave>", lambda _e, w=lbl: w.configure(bg=BG_SURFACE))
+            lbl.bind("<Button-1>", lambda _e, cmd=command: self._invoke(cmd))
+            self._item_labels.append(lbl)
+
+        self.bind("<Escape>", lambda _e: self.unpost())
+        self.bind("<FocusIn>", self._on_focus_in)
+        self.bind("<FocusOut>", self._on_focus_out)
+        self.bind("<Unmap>", self._on_unmap_event)
+        _ensure_root_dismiss_bindings(self._root_win)
+
+    @property
+    def is_open(self) -> bool:
+        return self._is_open
+
+    def _invoke(self, command) -> str:
+        self.unpost()
+        if callable(command):
+            command()
+        return "break"
+
+    def _owns_widget(self, widget: tk.Misc | None) -> bool:
+        cur = widget
+        while cur is not None:
+            if cur is self:
+                return True
+            cur = getattr(cur, "master", None)
+        return False
+
+    def _on_focus_in(self, _event=None) -> None:
+        if self._is_open:
+            self._had_focus = True
+
+    def _on_focus_out(self, _event=None) -> None:
+        if not self._is_open:
+            return
+        try:
+            focused = self.focus_get()
+        except (tk.TclError, KeyError):
+            focused = None
+        if focused is not None and not self._owns_widget(focused):
+            self.unpost()
+        elif focused is None and self._had_focus:
+            self.unpost()
+
+    def _on_unmap_event(self, _event=None) -> None:
+        if not self._is_open:
+            if callable(self._on_unpost):
+                self._on_unpost()
+            return
+        self._is_open = False
+        self._had_focus = False
+        if getattr(self._root_win, "_active_more_popup", None) is self:
+            self._root_win._active_more_popup = None
+        if callable(self._on_unpost):
+            self._on_unpost()
+
+    def _on_root_click(self, event) -> None:
+        if not self._is_open:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+            x, y = event.x_root, event.y_root
+            px, py = self.winfo_rootx(), self.winfo_rooty()
+            pw, ph = self.winfo_width(), self.winfo_height()
+            if px <= x < px + pw and py <= y < py + ph:
+                return
+            trig = self._trigger
+            if trig is not None and trig.winfo_exists():
+                tx, ty = trig.winfo_rootx(), trig.winfo_rooty()
+                tw, th = trig.winfo_width(), trig.winfo_height()
+                if tx <= x < tx + tw and ty <= y < ty + th:
+                    return
+        except tk.TclError:
+            pass
+        self.unpost()
+
+    def post(self, x: int, y: int, *, width: int | None = None, height: int | None = None) -> None:
+        self.update_idletasks()
+        w = max(width if width is not None else self.winfo_reqwidth(), 1)
+        h = max(height if height is not None else self.winfo_reqheight(), 1)
+        self.geometry(f"{w}x{h}+{int(x)}+{int(y)}")
+        self._is_open = True
+        self._had_focus = False
+        self._root_win._active_more_popup = self
+        self.deiconify()
+        self.lift()
+        self.update_idletasks()
+
+    def unpost(self) -> None:
+        was_open = self._is_open
+        self._is_open = False
+        self._had_focus = False
+        if getattr(self._root_win, "_active_more_popup", None) is self:
+            self._root_win._active_more_popup = None
+        for lbl in self._item_labels:
+            try:
+                if lbl.winfo_exists():
+                    lbl.configure(bg=BG_SURFACE)
+            except tk.TclError:
+                pass
+        try:
+            if self.winfo_exists():
+                self.withdraw()
+        except tk.TclError:
+            pass
+        if was_open and callable(self._on_unpost):
+            self._on_unpost()
+
+    def destroy(self) -> None:
+        self._is_open = False
+        self._had_focus = False
+        if getattr(self._root_win, "_active_more_popup", None) is self:
+            self._root_win._active_more_popup = None
+        super().destroy()
+
+
 class RulesView:
     def __init__(self, app) -> None:
         self.app = app
@@ -143,17 +321,89 @@ class RulesView:
         self._more_menu = None
         self._more_btn = None
         self._rules_tree = None
+        self._lib_tree = None
+        self._words_tree = None
+        self._list_summary_lbl = None
         self._menu_gap = None
         self._menu_pane = None
         self._placing_menu = False
         self._vars: list[tk.Variable] = []
+        self._flush_callbacks: list = []
+        self._saved_scroll: dict[str, float] = {}
+        self._tree_context: dict[str, int] = {}
+        self._scroll_context: dict[str, int] = {}
+        self._last_page: str | None = None
+
+    def register_flush(self, callback) -> None:
+        self._flush_callbacks.append(callback)
+
+    def flush_pending_edits(self) -> None:
+        for cb in list(self._flush_callbacks):
+            try:
+                cb()
+            except tk.TclError:
+                pass
+
+    def _capture_scroll(self) -> None:
+        for key, tree in (
+            ("list", self._rules_tree),
+            ("lib", self._lib_tree),
+            ("words", self._words_tree),
+        ):
+            if tree is None:
+                continue
+            try:
+                if tree.winfo_exists():
+                    self._saved_scroll[key] = float(tree.yview()[0])
+                    if key in self._tree_context:
+                        self._scroll_context[key] = self._tree_context[key]
+            except (tk.TclError, IndexError, TypeError, ValueError):
+                pass
+
+    def _restore_scroll(self, key: str, tree: ttk.Treeview, *, context_id: int | None = None) -> None:
+        if context_id is not None and self._scroll_context.get(key) != context_id:
+            return
+        top = self._saved_scroll.get(key)
+        if not top or top <= 0.0:
+            return
+
+        def _apply() -> None:
+            try:
+                if tree.winfo_exists():
+                    tree.yview_moveto(top)
+            except tk.TclError:
+                pass
+
+        try:
+            tree.update_idletasks()
+            tree.yview_moveto(top)
+        except tk.TclError:
+            return
+        try:
+            self.app.root.after_idle(_apply)
+        except tk.TclError:
+            pass
+
+    def _destroy_more_menu(self) -> None:
+        menu = self._more_menu
+        self._more_menu = None
+        if menu is not None:
+            try:
+                if menu.winfo_exists():
+                    menu.destroy()
+            except tk.TclError:
+                pass
 
     def present(self) -> None:
         self.frame.pack(fill="both", expand=True)
         self.refresh()
 
     def hide(self) -> None:
+        self.flush_pending_edits()
+        self._capture_scroll()
+        self._destroy_more_menu()
         self._cancel_jobs()
+        self._flush_callbacks.clear()
         self._vars.clear()
         self.frame.pack_forget()
 
@@ -166,11 +416,23 @@ class RulesView:
             self._eval_job = None
 
     def refresh(self) -> None:
+        self.flush_pending_edits()
+        self._capture_scroll()
+        self._destroy_more_menu()
         self._cancel_jobs()
+        self._flush_callbacks.clear()
         self._vars.clear()
+        self._rules_tree = None
+        self._lib_tree = None
+        self._words_tree = None
+        self._list_summary_lbl = None
+        self._more_btn = None
+        self._menu_gap = None
+        self._menu_pane = None
         for child in self.frame.winfo_children():
             child.destroy()
         page = self.app.rules_page
+        prev_page = self._last_page
         if page == "list":
             self._list()
         elif page == "edit":
@@ -182,11 +444,12 @@ class RulesView:
         elif page == "detector":
             build_detector_page(self)
         elif page == "lib":
-            self._lib()
+            self._lib(restore_scroll=(prev_page == "lib"))
         elif page == "import":
             self._import()
         else:
             self._list()
+        self._last_page = page
 
     def _head(self, title: str) -> tk.Frame:
         fonts = self.app.fonts
@@ -270,18 +533,22 @@ class RulesView:
         ttk.Button(bar, text="从常用规则库添加", command=self.app.show_library).pack(side="left")
         ttk.Button(bar, text="导入…", command=self.app.browse_import).pack(side="left", padx=6)
         ttk.Button(bar, text="导出…", command=self.app.export_rules_dialog).pack(side="left")
-        more = ttk.Button(bar, text="更多 ▾", command=self.post_more_menu)
+        more = ttk.Button(bar, text="更多 ▾", command=self._toggle_more_menu)
         more.pack(side="right")
-        menu = tk.Menu(self.app.root, tearoff=0)
-        menu.add_command(label=MSG_RESET_MENU, command=self.app.ask_restore_defaults)
-        menu.bind("<Unmap>", lambda _e: self._on_more_unmap())
+        menu = _MoreMenuPopup(
+            self.app.root,
+            fonts=fonts,
+            items=[(MSG_RESET_MENU, lambda: self.app.ask_restore_defaults())],
+            trigger=more,
+            on_unpost=self._on_more_unmap,
+        )
         self._more_btn = more
         self._more_menu = menu
         n = len(self.app.ruleset.rules)
         on = len(self.app.ruleset.enabled_rules())
-        tk.Label(bar, text=f"共 {n} 条 · 启用 {on}", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
-            side="right", padx=8
-        )
+        summary_lbl = tk.Label(bar, text=f"共 {n} 条 · 启用 {on}", bg=BG_PAGE, fg=INK2, font=fonts["small"])
+        summary_lbl.pack(side="right", padx=8)
+        self._list_summary_lbl = summary_lbl
 
         self._rules_tree = None
         gap = tk.Frame(body, bg=BG_PAGE, height=1)
@@ -332,6 +599,7 @@ class RulesView:
                 selectmode="browse",
             )
             self._rules_tree = tree
+            self._tree_context["list"] = id(self.app.ruleset)
             tree.heading("on", text="启用")
             tree.heading("name", text="规则名")
             tree.heading("kind", text="类型")
@@ -350,41 +618,12 @@ class RulesView:
             tree.tag_configure("off", foreground=MUTED)
 
             for i, rule in enumerate(self.app.ruleset.rules):
-                cap = rule_capability(rule)
-                readiness = rule_readiness(rule)
-                modified = self.app.ruleset.is_rule_modified(i, desktop=True)
-
-                on_label = "☑ 启用" if rule.enabled else "☐ 停用"
-                name_label = f"{rule.name} · 已改" if modified else rule.name
-                if readiness.state == READY_EMPTY:
-                    ex_label = "⚠ 待填词 · 不会命中"
-                elif readiness.state == READY_SAMPLE:
-                    ex_label = f"⚠ 仅示例词 · {rule.display_example()}"
-                elif cap.tier == CAP_DETECTOR:
-                    ex_label = cap.summary_desc or rule.display_example()
-                else:
-                    ex_label = rule.display_example() or cap.summary_desc
-
-                act_label = f"{cap.action_primary}   删除" if cap.can_delete else cap.action_primary
-                if not rule.enabled:
-                    row_tag = "off"
-                elif readiness.needs_attention:
-                    row_tag = "warn"
-                else:
-                    row_tag = "on"
-
+                values, row_tag = self._rule_row_data(i, rule)
                 tree.insert(
                     "",
                     "end",
                     iid=str(i),
-                    values=(
-                        on_label,
-                        name_label,
-                        cap.kind_badge,
-                        ex_label,
-                        rule.display_replacement(),
-                        act_label,
-                    ),
+                    values=values,
                     tags=(row_tag,),
                 )
 
@@ -392,6 +631,7 @@ class RulesView:
             tree.configure(yscrollcommand=vsb.set)
             vsb.pack(side="right", fill="y")
             tree.pack(side="left", fill="both", expand=True)
+            self._restore_scroll("list", tree, context_id=id(self.app.ruleset))
 
             def on_click(event):
                 row_id = tree.identify_row(event.y)
@@ -404,7 +644,6 @@ class RulesView:
                 rule = self.app.ruleset.rules[index]
                 if col == "#1":
                     self.app.toggle_rule(index, not rule.enabled)
-                    self.refresh()
                 elif col == "#6":
                     cap = rule_capability(rule)
                     if not cap.can_delete:
@@ -434,6 +673,76 @@ class RulesView:
             anchor="w",
         ).pack(fill="x", anchor="w", pady=(6, 0))
 
+    def _rule_row_data(self, index: int, rule: Rule) -> tuple[tuple[str, str, str, str, str, str], str]:
+        cap = rule_capability(rule)
+        readiness = rule_readiness(rule)
+        modified = self.app.ruleset.is_rule_modified(index, desktop=True)
+
+        on_label = "☑ 启用" if rule.enabled else "☐ 停用"
+        name_label = f"{rule.name} · 已改" if modified else rule.name
+        if readiness.state == READY_EMPTY:
+            ex_label = "⚠ 待填词 · 不会命中"
+        elif readiness.state == READY_SAMPLE:
+            ex_label = f"⚠ 仅示例词 · {rule.display_example()}"
+        elif cap.tier == CAP_DETECTOR:
+            ex_label = cap.summary_desc or rule.display_example()
+        else:
+            ex_label = rule.display_example() or cap.summary_desc
+
+        act_label = f"{cap.action_primary}   删除" if cap.can_delete else cap.action_primary
+        if not rule.enabled:
+            row_tag = "off"
+        elif readiness.needs_attention:
+            row_tag = "warn"
+        else:
+            row_tag = "on"
+
+        return (
+            on_label,
+            name_label,
+            cap.kind_badge,
+            ex_label,
+            rule.display_replacement(),
+            act_label,
+        ), row_tag
+
+    def update_list_row(self, index: int) -> bool:
+        """Update a single rule row and summary count in place without destroying the table."""
+        tree = self._rules_tree
+        if tree is None:
+            return False
+        try:
+            if not tree.winfo_exists():
+                return False
+        except tk.TclError:
+            return False
+        rules = self.app.ruleset.rules
+        if index < 0 or index >= len(rules):
+            return False
+        iid = str(index)
+        try:
+            if not tree.exists(iid):
+                return False
+            top = tree.yview()[0]
+            sel = tree.selection()
+            values, row_tag = self._rule_row_data(index, rules[index])
+            tree.item(iid, values=values, tags=(row_tag,))
+            if sel:
+                tree.selection_set(sel)
+            tree.yview_moveto(top)
+        except tk.TclError:
+            return False
+        summary = self._list_summary_lbl
+        if summary is not None:
+            try:
+                if summary.winfo_exists():
+                    n = len(rules)
+                    on = len(self.app.ruleset.enabled_rules())
+                    summary.configure(text=f"共 {n} 条 · 启用 {on}")
+            except tk.TclError:
+                pass
+        return True
+
     def _edit_selected(self, tree) -> None:
         sel = tree.selection()
         if sel:
@@ -445,7 +754,7 @@ class RulesView:
     def _paint_hits(self, widget, hits) -> None:
         paint_hits(widget, hits)
 
-    def _lib(self) -> None:
+    def _lib(self, *, restore_scroll: bool = False) -> None:
         self._head("常用规则库")
         fonts = self.app.fonts
         items = common_library()
@@ -495,6 +804,8 @@ class RulesView:
         pane = tk.Frame(body, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
         pane.pack(fill="both", expand=True)
         tree = ttk.Treeview(pane, columns=("ck", "name", "kind", "ex", "def"), show="headings")
+        self._lib_tree = tree
+        self._tree_context["lib"] = id(self.app.ruleset)
         tree.heading("ck", text="选")
         tree.heading("name", text="规则")
         tree.heading("kind", text="类型")
@@ -504,8 +815,9 @@ class RulesView:
         tree.column("name", width=185, minwidth=150, stretch=False)
         tree.column("kind", width=78, minwidth=70, stretch=False)
         tree.column("ex", width=210, minwidth=160, stretch=True)
-        tree.column("def", width=250, minwidth=200, stretch=False)
+        tree.column("def", width=275, minwidth=220, stretch=False)
         tree.tag_configure("off", foreground=MUTED)
+        existing_names = set(self.app.ruleset.names())
         parent_on = {
             item.name: bool(checked[i]) for i, item in enumerate(items) if not item.is_subitem
         }
@@ -539,6 +851,8 @@ class RulesView:
             else:
                 prefix = "默认勾上" if item.default_checked else "同事自己开"
                 note = f"{prefix} · {placeholder}"
+            if item.name in existing_names:
+                note = f"✓ 已添加 · {note}"
 
             tree.insert(
                 "",
@@ -557,6 +871,8 @@ class RulesView:
         tree.configure(yscrollcommand=vsb.set)
         vsb.pack(side="right", fill="y")
         tree.pack(side="left", fill="both", expand=True)
+        if restore_scroll:
+            self._restore_scroll("lib", tree, context_id=id(self.app.ruleset))
 
         fit_label(
             body,
@@ -790,82 +1106,67 @@ class RulesView:
         y2 = ry + max(tree.winfo_height(), cell[1] + cell[3])
         return [(x1, y1, x1 + cell[2], y2)]
 
-    def _open_menu_gap(self, height: int) -> None:
-        gap = self._menu_gap
-        if gap is None:
-            return
-        try:
-            if not gap.winfo_exists():
-                return
-            gap.configure(height=max(int(height), 1))
-            if not gap.winfo_manager():
-                gap.pack(fill="x", before=self._menu_pane)
-            gap.update_idletasks()
-        except tk.TclError:
-            return
+    def _open_menu_gap(self, height: int = 0) -> None:
+        """Retained for API compatibility; popup never pushes the table down."""
+        return
 
     def _close_menu_gap(self) -> None:
         gap = self._menu_gap
-        if gap is None:
-            return
-        try:
-            if gap.winfo_exists():
-                gap.pack_forget()
-                gap.configure(height=1)
-                gap.update_idletasks()
-        except tk.TclError:
-            return
+        if gap is not None:
+            try:
+                if gap.winfo_exists() and gap.winfo_manager():
+                    gap.pack_forget()
+                    gap.configure(height=1)
+                    gap.update_idletasks()
+            except tk.TclError:
+                pass
+        menu = self._more_menu
+        if menu is not None and getattr(menu, "is_open", False):
+            try:
+                menu.unpost()
+            except tk.TclError:
+                pass
 
     def _on_more_unmap(self) -> None:
         if self._placing_menu:
             return
-        self._close_menu_gap()
+        gap = self._menu_gap
+        if gap is not None:
+            try:
+                if gap.winfo_exists() and gap.winfo_manager():
+                    gap.pack_forget()
+                    gap.configure(height=1)
+            except tk.TclError:
+                pass
+
+    def _toggle_more_menu(self) -> None:
+        menu = self._more_menu
+        if menu is not None and getattr(menu, "is_open", False):
+            menu.unpost()
+            return
+        self.post_more_menu()
 
     def post_more_menu(self) -> None:
         btn = self._more_btn
         menu = self._more_menu
         if btn is None or menu is None:
             return
-        btn.update_idletasks()
-        root = btn.winfo_toplevel()
-        root.update_idletasks()
         self._placing_menu = True
         try:
-            # A menu reports width 1 until it has been posted once.
-            y0 = btn.winfo_rooty() + btn.winfo_height()
-            menu.post(btn.winfo_rootx(), y0)
-            menu.update_idletasks()
-            width = max(menu.winfo_width(), menu.winfo_reqwidth(), 1)
-            height = max(menu.winfo_height(), menu.winfo_reqheight(), 1)
-            menu.unpost()
-            # Push the table down so the slot under the button is empty.
-            self._open_menu_gap(height + 4)
+            btn.update_idletasks()
+            root = btn.winfo_toplevel()
             root.update_idletasks()
-            root.update()
-
-            def place(mw: int, mh: int) -> tuple[int, int]:
-                headings = self.heading_rects()
-                if self._rules_tree is not None and not headings:
-                    root.update()
-                    headings = self.heading_rects()
-                return place_more_menu(
-                    button=(btn.winfo_rootx(), btn.winfo_rooty(), btn.winfo_width(), btn.winfo_height()),
-                    menu_size=(mw, mh),
-                    window=(root.winfo_rootx(), root.winfo_rooty(), root.winfo_width(), root.winfo_height()),
-                    headings=headings,
-                    avoid=self.action_rects() + self.first_row_rects(),
-                )
-
-            x, y = place(width, height)
-            menu.post(x, y)
             menu.update_idletasks()
-            actual_w = max(menu.winfo_width(), width)
-            actual_h = max(menu.winfo_height(), height)
-            if (actual_w, actual_h) != (width, height):
-                self._open_menu_gap(actual_h + 4)
-                root.update_idletasks()
-                x, y = place(actual_w, actual_h)
-                menu.unpost()
-                menu.post(x, y)
+            width = max(menu.winfo_reqwidth(), 1)
+            height = max(menu.winfo_reqheight(), 1)
+            headings = self.heading_rects()
+            x, y = place_more_menu(
+                button=(btn.winfo_rootx(), btn.winfo_rooty(), btn.winfo_width(), btn.winfo_height()),
+                menu_size=(width, height),
+                window=(root.winfo_rootx(), root.winfo_rooty(), root.winfo_width(), root.winfo_height()),
+                headings=headings,
+                avoid=self.action_rects() + self.first_row_rects(),
+            )
+            menu.post(x, y, width=width, height=height)
         finally:
             self._placing_menu = False
