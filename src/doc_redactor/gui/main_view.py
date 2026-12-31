@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import time
 import tkinter as tk
 from tkinter import ttk
@@ -16,7 +17,31 @@ from doc_redactor.backpath import (
     rescan_hint,
 )
 from doc_redactor.persist import MSG_FIRST, MSG_OUTPUT_REMEMBER
-from doc_redactor.output_names import MSG_PREFIX_HINT
+from doc_redactor.output_names import (
+    MSG_PREFIX_HINT,
+    NO_MATCH,
+    classified_prefix,
+    clip_prefix_for_export,
+    compose_output_name,
+    longest_export_reserved_len,
+    sanitize_output_prefix,
+)
+
+try:
+    from doc_redactor.output_names import preview_output_name as _preview_output_name
+except ImportError:  # pragma: no cover - sibling branch before merge
+    def _preview_output_name(
+        prefix: str, *, sample_name: str = "示例文件.docx", label: str = NO_MATCH
+    ) -> tuple[str, bool]:
+        cleaned, _ = sanitize_output_prefix(prefix)
+        sample = Path(sample_name)
+        stem, suffix = sample.stem, sample.suffix
+        full_prefix = classified_prefix(label, cleaned) if cleaned else f"【{label}】"
+        clipped = clip_prefix_for_export(stem, suffix, full_prefix)
+        was_clipped = bool(full_prefix) and clipped != full_prefix
+        peer = longest_export_reserved_len(stem, suffix, partial=False)
+        out = compose_output_name(stem, f".redacted{suffix}", full_prefix, peer_reserved_len=peer)
+        return out, was_clipped
 from doc_redactor.ruleset import (
     CAP_WORDLIST,
     READY_EMPTY,
@@ -48,6 +73,7 @@ from doc_redactor.gui.theme import (
     LINE2,
     MUTED,
     PLACE,
+    PRIMARY,
     WARN,
     WARN_BG,
     status_style,
@@ -68,6 +94,32 @@ _STATUS_TAG = {
 }
 
 _DEMO_OUTPUT_DIR = r"D:\脱敏输出"
+_STALE_HINT_PREFIXES = ("规则改过了", "文件列表改过了", "文件和规则改过了")
+
+
+def _compute_rescan_hint(app) -> str | None:
+    diff_fn = getattr(app, "signature_diff_flags", None)
+    files_changed, rules_changed = diff_fn() if callable(diff_fn) else (None, None)
+    try:
+        return rescan_hint(
+            from_result=app.from_result,
+            cancelled=app.cancelled,
+            signature_matches=app.signature_matches_memory(),
+            unchecked=app.remembered_unchecks(),
+            files_changed=files_changed,
+            rules_changed=rules_changed,
+        )
+    except TypeError:
+        return rescan_hint(
+            from_result=app.from_result,
+            cancelled=app.cancelled,
+            signature_matches=app.signature_matches_memory(),
+            unchecked=app.remembered_unchecks(),
+        )
+
+
+def _is_stale_hint(hint: str) -> bool:
+    return hint.startswith(_STALE_HINT_PREFIXES)
 
 
 class MainView:
@@ -80,6 +132,7 @@ class MainView:
         self._rule_files_scroll_top = 0.0
         self._rule_files_row_count = 0
         self._output_trace_id: str | None = None
+        self._prefix_trace_id: str | None = None
         self._file_query: str = ""
         self._file_query_var: tk.StringVar | None = None
         self._file_query_trace_id: str | None = None
@@ -100,6 +153,7 @@ class MainView:
         self._rm_sel_btn: ttk.Button | None = None
         self._output_entry: tk.Entry | None = None
         self._output_err_lbl: tk.Label | None = None
+        self._prefix_hint_lbl: tk.Label | None = None
         self._next_btn: ttk.Button | None = None
 
         # Step 2 widget refs for in-place updates (PERF-02, UX-05, UX-12).
@@ -142,6 +196,7 @@ class MainView:
 
     def hide(self) -> None:
         self._detach_output_trace()
+        self._detach_prefix_trace()
         self._detach_file_query_trace()
         self.frame.pack_forget()
 
@@ -153,6 +208,14 @@ class MainView:
                 pass
             self._output_trace_id = None
 
+    def _detach_prefix_trace(self) -> None:
+        if self._prefix_trace_id is not None:
+            try:
+                self.app.output_prefix_var.trace_remove("write", self._prefix_trace_id)
+            except tk.TclError:
+                pass
+            self._prefix_trace_id = None
+
     def _detach_file_query_trace(self) -> None:
         if self._file_query_trace_id is not None and self._file_query_var is not None:
             try:
@@ -163,6 +226,7 @@ class MainView:
 
     def _clear_file_refs(self) -> None:
         self._detach_output_trace()
+        self._detach_prefix_trace()
         self._detach_file_query_trace()
         self._file_query_var = None
         self._file_tree = None
@@ -179,6 +243,7 @@ class MainView:
         self._rm_sel_btn = None
         self._output_entry = None
         self._output_err_lbl = None
+        self._prefix_hint_lbl = None
         self._next_btn = None
 
     def _clear_rule_refs(self) -> None:
@@ -214,6 +279,7 @@ class MainView:
         use_rules = app.main_step == 1 or app.running or app.cancelled
         if use_rules:
             self._detach_output_trace()
+            self._detach_prefix_trace()
             self._detach_file_query_trace()
             if self._rule_files_tree is not None and self._rule_files_tree.winfo_exists():
                 try:
@@ -404,15 +470,11 @@ class MainView:
                 pass
             self._no_rules_hint_lbl = None
 
-        hint = rescan_hint(
-            from_result=app.from_result,
-            cancelled=app.cancelled,
-            signature_matches=app.signature_matches_memory(),
-            unchecked=app.remembered_unchecks(),
-        )
+        hint = _compute_rescan_hint(app)
         if hint and self._scan_inner is not None and self._scan_inner.winfo_exists():
-            color = WARN if hint.startswith("规则改过了") else INK2
-            prefix = "⚠ " if hint.startswith("规则改过了") else ""
+            stale = _is_stale_hint(hint)
+            color = WARN if stale else INK2
+            prefix = "⚠ " if stale else ""
             if self._rescan_hint_lbl is not None and self._rescan_hint_lbl.winfo_exists():
                 self._rescan_hint_lbl.configure(text=prefix + hint, fg=color)
             else:
@@ -441,6 +503,8 @@ class MainView:
         app = self.app
         if not app.running or app.screen != "main":
             return False
+        if not getattr(app, "scan_progress_visible", True):
+            return True
         if (
             self._rule_files_tree is None
             or self._scan_progress_bar is None
@@ -566,32 +630,75 @@ class MainView:
             tree.after_idle(lambda t=tree, p=pos: _restore_tree_yview(t, p))
 
     def _empty_drop(self, parent, fonts) -> None:
-        wrap = tk.Frame(parent, bg=BG_INSET)
+        wrap = tk.Frame(parent, bg=BG_INSET, highlightthickness=1, highlightbackground=LINE2)
         wrap.pack(fill="both", expand=True, padx=8, pady=8)
         inner = tk.Frame(wrap, bg=BG_INSET)
         inner.place(relx=0.5, rely=0.5, anchor="center")
-        tk.Label(inner, text="⤓", bg=BG_INSET, fg=MUTED, font=self.app.fonts["title"]).pack()
-        tk.Label(inner, text="把要脱敏的文件拖到这里", bg=BG_INSET, fg=INK, font=fonts["title"]).pack(pady=(8, 4))
+        bg_widgets: list[tk.Widget] = [inner]
+        icon_lbl = tk.Label(inner, text="⤓", bg=BG_INSET, fg=MUTED, font=self.app.fonts["title"])
+        icon_lbl.pack()
+        title_lbl = tk.Label(inner, text="把要脱敏的文件拖到这里", bg=BG_INSET, fg=INK, font=fonts["title"])
+        title_lbl.pack(pady=(8, 4))
         hint = (
             "支持 Word（.docx）、PDF、图片（.png .jpg .jpeg）和表格（.xlsx .xls .csv）。可以一次放很多个，也可以放整个文件夹。"
             if self.app.dnd_ok
             else "未装上拖入支持，请点「选择文件…」。支持 Word（.docx）、PDF、图片（.png .jpg .jpeg）和表格（.xlsx .xls .csv）。"
         )
-        tk.Label(inner, text=hint, bg=BG_INSET, fg=INK2, font=fonts["small"], wraplength=480, justify="center").pack()
+        hint_lbl = tk.Label(
+            inner,
+            text=hint,
+            bg=BG_INSET,
+            fg=INK2,
+            font=fonts["small"],
+            wraplength=480,
+            justify="center",
+        )
+        hint_lbl.pack()
         row = tk.Frame(inner, bg=BG_INSET)
         row.pack(pady=10)
+        bg_widgets.extend([icon_lbl, title_lbl, hint_lbl, row])
         ttk.Button(row, text="选择文件…", style="Primary.TButton", command=self.app.browse_files).pack(side="left", padx=4)
         ttk.Button(row, text="选择文件夹…", command=self.app.browse_folder).pack(side="left", padx=4)
         if not self.app.dnd_ok:
-            tk.Label(
+            no_dnd_lbl = tk.Label(
                 inner,
                 text="当前环境没有拖入，只能用上面的按钮。",
                 bg=BG_INSET,
                 fg=INK2,
                 font=fonts["small"],
-            ).pack()
+            )
+            no_dnd_lbl.pack()
+            bg_widgets.append(no_dnd_lbl)
         if self.app.dnd_ok:
-            self.app.bind_drop(wrap)
+            def _set_drag_highlight(active: bool) -> None:
+                if not wrap.winfo_exists():
+                    return
+                bg = BADGE_BUILTIN_BG if active else BG_INSET
+                border = PRIMARY if active else LINE2
+                thickness = 2 if active else 1
+                try:
+                    wrap.configure(
+                        highlightthickness=thickness,
+                        highlightbackground=border,
+                        highlightcolor=border,
+                        bg=bg,
+                    )
+                    for widget in bg_widgets:
+                        if widget.winfo_exists():
+                            widget.configure(bg=bg)
+                except tk.TclError:
+                    pass
+
+            def on_drag_enter(_event=None) -> None:
+                _set_drag_highlight(True)
+
+            def on_drag_leave(_event=None) -> None:
+                _set_drag_highlight(False)
+
+            try:
+                self.app.bind_drop(wrap, on_drag_enter=on_drag_enter, on_drag_leave=on_drag_leave)
+            except TypeError:
+                self.app.bind_drop(wrap)
 
     def _file_picker(self, parent, fonts) -> None:
         app = self.app
@@ -915,12 +1022,10 @@ class MainView:
         prefix_entry.pack(side="left", fill="x", expand=True, padx=8)
 
         def on_prefix_focus_out(_event=None):
-            notice = app.prefix_notice
             app.apply_prefix_input()
             if not app.shoot:
                 app.persist_now()
-            if app.prefix_notice != notice:
-                app.refresh()
+            self._sync_prefix_hint(show_notice=True)
 
         prefix_entry.bind("<FocusOut>", on_prefix_focus_out)
         if app.output_error:
@@ -938,17 +1043,61 @@ class MainView:
             out_lbl.pack(fill="x", pady=(2, 0))
         self._output_err_lbl = out_lbl
 
-        prefix_msg = app.prefix_notice or MSG_PREFIX_HINT
-        prefix_color = BAD if app.prefix_notice else INK2
         hint = tk.Label(
             left,
-            text=prefix_msg,
+            text=MSG_PREFIX_HINT,
             bg=BG_SURFACE,
-            fg=prefix_color,
+            fg=INK2,
             font=fonts["small"],
             anchor="w",
+            justify="left",
         )
         hint.pack(fill="x", pady=(2, 0))
+        self._prefix_hint_lbl = hint
+        self._sync_prefix_hint(show_notice=True)
+
+        def sync_prefix_hint_wrap(event, lbl=hint) -> None:
+            if not lbl.winfo_exists() or event.width <= 40:
+                return
+            avail = max(240, event.width - 4)
+            if int(float(lbl.cget("wraplength") or 0)) != avail:
+                lbl.configure(wraplength=avail)
+
+        left.bind("<Configure>", sync_prefix_hint_wrap, add="+")
+
+        def on_prefix_var_write(*_args) -> None:
+            if self._prefix_hint_lbl is None or not self._prefix_hint_lbl.winfo_exists():
+                return
+            self._sync_prefix_hint(show_notice=False)
+
+        self._detach_prefix_trace()
+        trace_id = app.output_prefix_var.trace_add("write", on_prefix_var_write)
+        self._prefix_trace_id = trace_id
+
+        def on_prefix_entry_destroy(_event=None, tid=trace_id) -> None:
+            if self._prefix_trace_id == tid:
+                self._detach_prefix_trace()
+
+        prefix_entry.bind("<Destroy>", on_prefix_entry_destroy, add="+")
+
+    def _sync_prefix_hint(self, *, show_notice: bool = False) -> None:
+        lbl = self._prefix_hint_lbl
+        if lbl is None or not lbl.winfo_exists():
+            return
+        app = self.app
+        if show_notice and app.prefix_notice:
+            lbl.configure(text=app.prefix_notice, fg=BAD)
+            return
+        raw = app.output_prefix_var.get()
+        cleaned, _ = sanitize_output_prefix(raw)
+        if not cleaned:
+            lbl.configure(text=MSG_PREFIX_HINT, fg=INK2)
+            return
+        sample_name, clipped = _preview_output_name(cleaned)
+        if clipped:
+            lbl.configure(text=f"输出示例：{sample_name}（前缀较长，写出时将自动缩短）", fg=WARN)
+        else:
+            lbl.configure(text=f"输出示例：{sample_name}", fg=INK2)
 
     def _build_rules(self, parent) -> None:
         app = self.app
@@ -1139,13 +1288,23 @@ class MainView:
             viewport.yview_moveto(previous_top)
 
         def scroll(event):
+            num = getattr(event, "num", None)
+            delta = getattr(event, "delta", 0)
+            if num not in (4, 5) and delta == 0:
+                return "break"
             if viewport.yview() != (0.0, 1.0):
-                up = event.num == 4 or event.delta > 0
-                viewport.yview_scroll(-1 if up else 1, "units")
+                if num in (4, 5):
+                    up = num == 4
+                    steps = 1
+                else:
+                    up = delta > 0
+                    steps = max(1, abs(delta) // 120) if abs(delta) >= 120 else 1
+                viewport.yview_scroll(-steps if up else steps, "units")
             return "break"
 
         for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
             viewport.bind(sequence, scroll)
+            scroll_host.bind(sequence, scroll)
         # Wheel events over embedded labels and checkboxes belong to the same viewport.
         children = [body]
         while children:
@@ -1518,6 +1677,27 @@ class MainView:
         inner, actions = action_footer(parent)
         self._scan_inner = inner
         if running:
+            if not getattr(app, "scan_progress_visible", True):
+                row = tk.Frame(inner, bg=BG_SURFACE)
+                row.pack(fill="x")
+                self._scan_row = row
+                prep_btn = ttk.Button(
+                    actions,
+                    text="正在准备扫描…",
+                    style="Primary.TButton",
+                    state="disabled",
+                )
+                prep_btn.pack(side="right", fill="y")
+                ttk.Button(actions, text="取消", command=app.cancel_scan).pack(
+                    side="right", padx=(0, 8), fill="y"
+                )
+                self._scan_status_lbl = None
+                self._scan_progress_bar = None
+                self._scan_btn = prep_btn
+                self._back_files_lbl = None
+                self._no_rules_hint_lbl = None
+                self._rescan_hint_lbl = None
+                return
             n = len(app.files) or 1
             done = sum(1 for state in app.file_status if state in {"scanned", "fail"})
             status_text = _scan_status_text(app)
@@ -1551,12 +1731,7 @@ class MainView:
             return
         self._scan_status_lbl = None
         self._scan_progress_bar = None
-        hint = rescan_hint(
-            from_result=app.from_result,
-            cancelled=app.cancelled,
-            signature_matches=app.signature_matches_memory(),
-            unchecked=app.remembered_unchecks(),
-        )
+        hint = _compute_rescan_hint(app)
         row = tk.Frame(inner, bg=BG_SURFACE)
         row.pack(fill="x")
         self._scan_row = row
@@ -1609,8 +1784,9 @@ class MainView:
 
             err_row.bind("<Configure>", sync_err_wrap)
         if hint:
-            color = WARN if hint.startswith("规则改过了") else INK2
-            prefix = "⚠ " if hint.startswith("规则改过了") else ""
+            stale = _is_stale_hint(hint)
+            color = WARN if stale else INK2
+            prefix = "⚠ " if stale else ""
             self._rescan_hint_lbl = tk.Label(
                 inner,
                 text=prefix + hint,
