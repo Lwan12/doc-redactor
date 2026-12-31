@@ -332,16 +332,33 @@ def test_check_output_dir_uses_unique_probe_without_collision(tmp_path: Path, mo
 
 
 def test_reveal_windows_opens_others_copy(tmp_path: Path):
+    """UX-15f: darwin runs open, linux runs xdg-open, win32 uses startfile, OSError copies."""
     folder = tmp_path / "doc-redactor"
     called = []
     win = reveal_directory(folder, platform="win32", startfile=lambda p: called.append(p))
-    assert win.opened is True
-    assert win.message == MSG_OPENED
+    assert win == RevealResult(opened=True, copied=False, path=str(folder), message=MSG_OPENED)
     assert called == [str(folder)]
-    linux = reveal_directory(folder, platform="linux")
-    assert linux.opened is False
-    assert linux.copied is True
-    assert linux.path == str(folder)
+
+    cmds: list[list[str]] = []
+    mac = reveal_directory(folder, platform="darwin", opener=lambda cmd: cmds.append(cmd))
+    assert mac == RevealResult(opened=True, copied=False, path=str(folder), message=MSG_OPENED)
+    assert cmds == [["open", str(folder)]]
+
+    cmds.clear()
+    linux = reveal_directory(folder, platform="linux", opener=lambda cmd: cmds.append(cmd))
+    assert linux == RevealResult(opened=True, copied=False, path=str(folder), message=MSG_OPENED)
+    assert cmds == [["xdg-open", str(folder)]]
+
+    def fail_opener(_cmd):
+        raise OSError("missing opener")
+
+    mac_fail = reveal_directory(folder, platform="darwin", opener=fail_opener)
+    assert mac_fail == RevealResult(opened=False, copied=True, path=str(folder), message=MSG_COPIED)
+    linux_fail = reveal_directory(folder, platform="linux", opener=fail_opener)
+    assert linux_fail == RevealResult(opened=False, copied=True, path=str(folder), message=MSG_COPIED)
+
+    other = reveal_directory(folder, platform="freebsd", opener=lambda cmd: cmds.append(cmd))
+    assert other == RevealResult(opened=False, copied=True, path=str(folder), message=MSG_COPIED)
 
 
 def test_reveal_directory_degrades_gracefully_on_oserror(tmp_path: Path, monkeypatch):

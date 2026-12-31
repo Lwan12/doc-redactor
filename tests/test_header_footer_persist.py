@@ -32,13 +32,21 @@ def test_old_settings_without_the_key_load_as_on(tmp_path):
 
 
 def test_a_non_boolean_value_is_treated_as_a_damaged_file(tmp_path):
+    """REL-17b: non-boolean remove_header_footer fail-safes to True without corrupting rules."""
+    from doc_redactor.ruleset import KIND_PATTERN, Rule
+
     path = tmp_path / "s.json"
-    save_session(default_rules(), [], str(tmp_path), path=path)
+    rules = default_rules() + [
+        Rule(name="自定义编号", kind=KIND_PATTERN, pattern=r"ZZ-\d+", examples=["ZZ-1"], enabled=True)
+    ]
+    save_session(rules, [], str(tmp_path), path=path, remove_hf=False)
     data = json.loads(path.read_text(encoding="utf-8"))
     data["remove_header_footer"] = "yes"
     path.write_text(json.dumps(data), encoding="utf-8")
     session = load_session(path=path)
-    assert session.corrupt_name and session.remove_hf is True
+    assert session.corrupt_name is None
+    assert session.remove_hf is True
+    assert any(rule.name == "自定义编号" for rule in session.rules)
 
 
 def test_flipping_the_box_changes_the_signature():
