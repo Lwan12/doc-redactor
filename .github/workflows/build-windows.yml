@@ -1,0 +1,303 @@
+name: build-windows
+
+on:
+  workflow_dispatch:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 社区源偶发 5xx 时 choco 会"装了 0 个包"却不报错。
+      # 先查缓存；没命中再带重试地装，并按 tesseract.exe 是否存在判断成败。
+      - name: Restore staged Tesseract
+        id: tess-cache
+        uses: actions/cache@v4
+        with:
+          path: build/tesseract
+          key: tesseract-win-5.5.3.20260724-fast-eng-chi_sim-v1
+
+      - name: Install and stage Tesseract (with retry)
+        if: steps.tess-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Find-Tess {
+            foreach ($p in @("C:\Program Files\Tesseract-OCR\tesseract.exe", "C:\Program Files (x86)\Tesseract-OCR\tesseract.exe")) {
+              if (Test-Path -LiteralPath $p) { return $p }
+            }
+            return $null
+          }
+          $tess = Find-Tess
+          for ($i = 1; ($i -le 5) -and (-not $tess); $i++) {
+            Write-Host "choco install tesseract: attempt $i"
+            choco install tesseract --version 5.5.3.20260724 -y --no-progress
+            $tess = Find-Tess
+            if (-not $tess) { Start-Sleep -Seconds (15 * $i) }
+          }
+          if (-not $tess) { throw "tesseract.exe not found after 5 choco attempts" }
+          Write-Host "tesseract.exe at $tess"
+          $root = Split-Path $tess
+          $dlls = @(Get-ChildItem -Path $root -Filter *.dll -File)
+          if ($dlls.Count -lt 1) { throw "no DLLs next to $tess" }
+          New-Item -ItemType Directory -Force -Path build\tesseract\tessdata | Out-Null
+          Copy-Item -LiteralPath $tess -Destination build\tesseract\tesseract.exe
+          Copy-Item -Path $dlls.FullName -Destination build\tesseract\
+          $base = "https://github.com/tesseract-ocr/tessdata_fast/raw/main"
+          foreach ($lang in @("eng", "chi_sim")) {
+            $out = "build\tesseract\tessdata\$lang.traineddata"
+            for ($i = 1; $i -le 5; $i++) {
+              try { Invoke-WebRequest -Uri "$base/$lang.traineddata" -OutFile $out; break }
+              catch { if ($i -eq 5) { throw }; Start-Sleep -Seconds (10 * $i) }
+            }
+          }
+
+      - name: Check staged Tesseract
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($p in @("build\tesseract\tesseract.exe", "build\tesseract\tessdata\eng.traineddata", "build\tesseract\tessdata\chi_sim.traineddata")) {
+            if (-not (Test-Path -LiteralPath $p)) { throw "missing $p" }
+          }
+          & build\tesseract\tesseract.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "staged tesseract does not run" }
+          Write-Host "cache hit: ${{ steps.tess-cache.outputs.cache-hit }}"
+
+      - name: Install Python dependencies
+        run: python -m pip install --upgrade pip; python -m pip install -r requirements.txt
+
+      - name: Test Windows workflow controls
+        env:
+          PYTHONPATH: src
+          DOC_REDACTOR_GUI_TESTS: "1"
+        run: >-
+          python -m pytest -v -o faulthandler_timeout=45 tests/test_gui_layout.py
+          -k "windows_startup_window or workflow_controls_fit or canvas_zoom_keeps
+          or start_scan_is_visible or rule_settings_reachable or share_bottom_right"
+
+      - name: Test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:PYTHONPATH = "src"
+          # Tests that need Tesseract fail instead of skipping when it is missing (tests/helpers.py).
+          $env:REQUIRE_TESSERACT = "1"
+          $env:TESSERACT_CMD = (Resolve-Path "build\tesseract\tesseract.exe").Path
+          $env:TESSDATA_PREFIX = (Resolve-Path "build\tesseract\tessdata").Path
+          python -m pytest -rs
+          if ($LASTEXITCODE -ne 0) { throw "pytest failed" }
+
+      - name: Wrap tesseract.exe for a Chinese install path
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw "Visual Studio C++ tools not found" }
+          $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
+          # Cache may restore a post-wrap tree (both tesseract.exe launcher and tesseract-bin.exe).
+          # Rename-Item cannot replace an existing target even with -Force; only rename when needed.
+          $bin = "build\tesseract\tesseract-bin.exe"
+          $exe = "build\tesseract\tesseract.exe"
+          if (-not (Test-Path -LiteralPath $bin)) {
+            if (-not (Test-Path -LiteralPath $exe)) { throw "missing $exe before wrap" }
+            Rename-Item -LiteralPath $exe -NewName "tesseract-bin.exe"
+          } elseif (-not (Test-Path -LiteralPath $exe)) {
+            throw "tesseract-bin.exe present but tesseract.exe missing"
+          } else {
+            Write-Host "tesseract-bin.exe already present; skip Rename-Item"
+          }
+          & cmd.exe /d /c "call `"$vcvars`" && cl /nologo /O1 /MT /W3 /DUNICODE /D_UNICODE /Fobuild\tesseract_launch.obj tools\tesseract_launch.c /Febuild\tesseract\tesseract.exe /link /INCREMENTAL:NO /SUBSYSTEM:CONSOLE"
+          if ($LASTEXITCODE -ne 0) { throw "tesseract launcher compile failed" }
+          foreach ($path in @("build\tesseract\tesseract.exe", "build\tesseract\tesseract-bin.exe")) {
+            if (-not (Test-Path -LiteralPath $path)) { throw "missing $path" }
+          }
+
+      - name: Build onedir package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          # doc-redactor.spec is onedir: two EXE targets, one COLLECT. Not --onefile.
+          pyinstaller --noconfirm --clean --distpath dist --workpath build\pyi doc-redactor.spec
+          if ($LASTEXITCODE -ne 0) { throw "pyinstaller failed" }
+
+      - name: Zip onedir package and write SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python tools\make_windows_zip.py dist\doc-redactor dist\doc-redactor-windows.zip dist\SHA256SUMS.txt
+          if ($LASTEXITCODE -ne 0) { throw "zip packaging failed" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: doc-redactor-windows
+          path: |
+            dist/doc-redactor-windows.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  verify:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install output checkers
+        run: python -m pip install --upgrade pip; python -m pip install "python-docx==1.2.0" "pymupdf==1.28.2"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: doc-redactor-windows
+          path: artifact
+
+      - name: Unpack into the user profile and redact samples
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          foreach ($name in @("TESSERACT_CMD", "PYTHONPATH", "TESSDATA_PREFIX")) {
+            if (Test-Path "Env:$name") { Remove-Item "Env:$name" }
+          }
+          $kept = New-Object System.Collections.Generic.List[string]
+          foreach ($part in ($env:PATH -split ";")) {
+            if ([string]::IsNullOrWhiteSpace($part)) { continue }
+            if ($part -match "(?i)tesseract") { continue }
+            if (Test-Path -LiteralPath (Join-Path $part "tesseract.exe")) { continue }
+            $kept.Add($part)
+          }
+          $env:PATH = ($kept -join ";")
+          $resolved = Get-Command tesseract -ErrorAction SilentlyContinue
+          if ($null -ne $resolved) { throw "tesseract is still on PATH: $($resolved.Source)" }
+          if (Test-Path Env:TESSERACT_CMD) { throw "TESSERACT_CMD is set" }
+          if (Test-Path Env:PYTHONPATH) { throw "PYTHONPATH is set" }
+
+          $sums = (Get-Content -Raw artifact\SHA256SUMS.txt).Trim()
+          $parts = $sums -split "\s+", 2
+          if ($parts.Count -lt 2) { throw "SHA256SUMS.txt is empty" }
+          $expected = $parts[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Algorithm SHA256 artifact\doc-redactor-windows.zip).Hash.ToLowerInvariant()
+          if ($expected -ne $actual) { throw "SHA256 mismatch: expected $expected actual $actual" }
+          if ($parts[1] -ne "doc-redactor-windows.zip") { throw "SHA256SUMS.txt does not name the zip" }
+
+          $apps = Join-Path $env:USERPROFILE "apps"
+          $appsFull = [System.IO.Path]::GetFullPath($apps)
+          if ($appsFull -match "(?i)Program Files") { throw "refusing to unpack into $appsFull" }
+          if (Test-Path $apps) { Remove-Item -Recurse -Force $apps }
+          New-Item -ItemType Directory -Path $apps | Out-Null
+          Expand-Archive -LiteralPath artifact\doc-redactor-windows.zip -DestinationPath $apps
+
+          $cli = Join-Path $apps "doc-redactor\doc-redactor.exe"
+          $gui = Join-Path $apps "doc-redactor\doc-redactor-gui.exe"
+          $tess = Join-Path $apps "doc-redactor\tesseract\tesseract.exe"
+          foreach ($path in @($cli, $gui, $tess)) {
+            if (-not (Test-Path -LiteralPath $path)) { throw "missing $path" }
+          }
+          $cliFull = (Resolve-Path -LiteralPath $cli).Path
+          if ($cliFull -match "(?i)Program Files") { throw "cli unpacked under Program Files: $cliFull" }
+
+          $repo = (Get-Location).Path
+          $out = Join-Path $apps "out"
+          & $cli @(
+            (Join-Path $repo "samples\sample.docx"),
+            (Join-Path $repo "samples\sample.pdf"),
+            (Join-Path $repo "samples\sample.png"),
+            "-r", (Join-Path $repo "rules.example.yaml"),
+            "-o", $out
+          )
+          if ($LASTEXITCODE -ne 0) { throw "packaged CLI failed with exit $LASTEXITCODE" }
+
+          & python (Join-Path $repo "tools\check_redacted_output.py") --output $out --tesseract $tess
+          if ($LASTEXITCODE -ne 0) { throw "redaction check failed" }
+
+          # Reproduce installation paths containing Chinese characters and spaces.
+          # Do not supply an ASCII TESSDATA_PREFIX: the packaged app must select
+          # the language data beside its own executable through the normal path.
+          $unicodeRoot = Join-Path $apps "中文 路径"
+          New-Item -ItemType Directory -Path $unicodeRoot | Out-Null
+          Copy-Item -LiteralPath (Join-Path $apps "doc-redactor") -Destination $unicodeRoot -Recurse
+          $unicodeCli = Join-Path $unicodeRoot "doc-redactor\doc-redactor.exe"
+          $unicodeInputs = Join-Path $unicodeRoot "输入 文件"
+          New-Item -ItemType Directory -Path $unicodeInputs | Out-Null
+          foreach ($name in @("sample.docx", "sample.pdf", "sample.png")) {
+            Copy-Item -LiteralPath (Join-Path $repo "samples\$name") -Destination $unicodeInputs
+          }
+          $unicodeOut = Join-Path $unicodeRoot "输出 文件"
+          # Exercise the bundled photo model as well as OCR in the Chinese install path.
+          $unicodeRules = Join-Path $repo "rules.windows-check.yaml"
+          Copy-Item -LiteralPath (Join-Path $repo "rules.example.yaml") -Destination $unicodeRules
+          Add-Content -LiteralPath $unicodeRules -Encoding utf8 -Value "`ndetectors:`n  - name: 证件照"
+          foreach ($name in @("TESSERACT_CMD", "TESSDATA_PREFIX")) {
+            if (Test-Path "Env:$name") { Remove-Item "Env:$name" }
+          }
+          & $unicodeCli @(
+            (Join-Path $unicodeInputs "sample.docx"),
+            (Join-Path $unicodeInputs "sample.pdf"),
+            (Join-Path $unicodeInputs "sample.png"),
+            "-r", $unicodeRules,
+            "-o", $unicodeOut
+          )
+          if ($LASTEXITCODE -ne 0) { throw "Chinese-path packaged CLI failed with exit $LASTEXITCODE" }
+          # This independent checker uses the original ASCII-path binary. It
+          # checks the outputs, not whether raw third-party Tesseract was fixed.
+          $checkOut = Join-Path $apps "out-unicode-install"
+          Copy-Item -LiteralPath $unicodeOut -Destination $checkOut -Recurse
+          & python (Join-Path $repo "tools\check_redacted_output.py") --output $checkOut --tesseract $tess
+          if ($LASTEXITCODE -ne 0) { throw "Chinese-path redaction check failed" }
+
+          $unicodeTess = Join-Path $unicodeRoot "doc-redactor\tesseract\tesseract.exe"
+          $unicodeBin = Join-Path $unicodeRoot "doc-redactor\tesseract\tesseract-bin.exe"
+          foreach ($path in @($unicodeTess, $unicodeBin)) {
+            if (-not (Test-Path -LiteralPath $path)) { throw "missing $path" }
+          }
+          foreach ($name in @("TESSERACT_CMD", "TESSDATA_PREFIX")) {
+            if (Test-Path "Env:$name") { Remove-Item "Env:$name" }
+          }
+          Push-Location $env:USERPROFILE
+          try {
+            $PSNativeCommandUseErrorActionPreference = $false
+            $listedPath = Join-Path $env:TEMP "tess-list-langs.txt"
+            $rawPath = Join-Path $env:TEMP "tess-bin-list-langs.txt"
+            & cmd.exe /d /c "`"$unicodeTess`" --list-langs > `"$listedPath`" 2>&1"
+            $launcherCode = $LASTEXITCODE
+            $listed = ""
+            if (Test-Path -LiteralPath $listedPath) {
+              $listed = [System.IO.File]::ReadAllText($listedPath)
+            }
+            Write-Host "launcher exit $launcherCode"
+            Write-Host $listed
+            if ($launcherCode -ne 0) { throw "launcher --list-langs failed: $listed" }
+            if ($listed -notmatch "chi_sim" -or $listed -notmatch "eng") {
+              throw "launcher --list-langs missing languages: $listed"
+            }
+            & cmd.exe /d /c "`"$unicodeBin`" --list-langs > `"$rawPath`" 2>&1"
+            $binCode = $LASTEXITCODE
+            $raw = ""
+            if (Test-Path -LiteralPath $rawPath) {
+              $raw = [System.IO.File]::ReadAllText($rawPath)
+            }
+            Write-Host "tesseract-bin exit $binCode"
+            Write-Host $raw
+            if ($binCode -eq 0) { throw "tesseract-bin.exe --list-langs should fail without the launcher" }
+            if ($raw -notmatch "Illegal byte sequence" -and $raw -notmatch "filesystem error") {
+              throw "tesseract-bin.exe failed for a different reason: $raw"
+            }
+          } finally {
+            Pop-Location
+          }
+          # pwsh -Command keeps the last native exit code. The raw binary is supposed to fail.
+          exit 0
