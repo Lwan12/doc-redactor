@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import copy
+from enum import Enum
+import inspect
 import json
 import os
 import queue
@@ -65,6 +68,7 @@ from doc_redactor.persist import (
     MSG_RESET_DONE,
     MSG_RESET_SAME,
     MSG_RESET_TITLE,
+    atomic_write,
     changed_from_defaults,
     check_output_dir,
     default_output_dir,
@@ -117,6 +121,10 @@ from doc_redactor.scan import (
     size_label,
     write_scans,
 )
+try:
+    from doc_redactor.scan import toggle_cell
+except ImportError:  # pragma: no cover - fallback until scan.toggle_cell is merged
+    toggle_cell = None
 
 _EXPORT_CHOICES = (("全部规则", "all"), ("只导出勾选的几条", "enabled"))
 _SHOOT_OUTPUT_DIR = r"D:\脱敏输出"
@@ -173,6 +181,16 @@ def _desktop_client_area(root: tk.Tk):
     return max(1, screen_w), max(1, screen_h - 80), 0, 0
 
 
+class AppPhase(str, Enum):
+    FILES = "files"
+    RULES = "rules"
+    SCANNING = "scanning"
+    RESULT_PREVIEW = "result_preview"
+    WRITING = "writing"
+    RESULT_WRITTEN = "result_written"
+    RULES_MGMT = "rules_mgmt"
+
+
 class App:
     writing: bool = False
     write_progress: tuple[int, int, str] = (0, 0, "")
@@ -184,7 +202,40 @@ class App:
     _scan_poll_job = None
     _write_poll_job = None
     _output_check_job = None
+    scan_started_at: float | None = None
+    scan_current_file: str = ""
+    scan_detail: str = ""
+    _last_scan_tick_sec: int = -1
+    _persist_job = None
+    _persist_dirty: bool = False
+    _output_check_gen: int = 0
+    _output_check_inflight: int | None = None
+    _output_check_queue: queue.Queue | None = None
+    _output_poll_job = None
+    _folder_queue: queue.Queue | None = None
+    _folder_poll_job = None
+    _folder_scanning: bool = False
+    _folder_gen: int = 0
+    _editor_drafts: dict | None = None
+    _file_undo = None
+    _file_undo_job = None
+    _closing: bool = False
     shoot: bool = False
+
+    @property
+    def phase(self) -> AppPhase:
+        if getattr(self, "writing", False):
+            return AppPhase.WRITING
+        if getattr(self, "running", False):
+            return AppPhase.SCANNING
+        screen = getattr(self, "screen", "main")
+        if screen == "rules":
+            return AppPhase.RULES_MGMT
+        if screen == "result":
+            return AppPhase.RESULT_WRITTEN if getattr(self, "written", False) else AppPhase.RESULT_PREVIEW
+        if getattr(self, "main_step", 0) == 1:
+            return AppPhase.RULES
+        return AppPhase.FILES
 
     def __init__(self, root: tk.Tk, dnd_type=None, *, shoot: bool = False) -> None:
         self.root = root
@@ -218,6 +269,20 @@ class App:
         root.bind("<Control-Z>", self._on_preview_key)
         root.bind("<Control-y>", self._on_preview_key)
         root.bind("<Control-Y>", self._on_preview_key)
+        root.bind("<Control-Shift-z>", self._on_preview_key)
+        root.bind("<Control-Shift-Z>", self._on_preview_key)
+        for _cmd_seq in (
+            "<Command-z>",
+            "<Command-Z>",
+            "<Command-y>",
+            "<Command-Y>",
+            "<Command-Shift-z>",
+            "<Command-Shift-Z>",
+        ):
+            try:
+                root.bind(_cmd_seq, self._on_preview_key)
+            except tk.TclError:
+                pass
 
         self.files: list[Path] = []
         self.file_sizes: list[str] = []
@@ -302,6 +367,24 @@ class App:
         self._scan_poll_job = None
         self._write_poll_job = None
         self._output_check_job = None
+        self.scan_started_at: float | None = None
+        self.scan_current_file: str = ""
+        self.scan_detail: str = ""
+        self._last_scan_tick_sec: int = -1
+        self._persist_job = None
+        self._persist_dirty: bool = False
+        self._output_check_gen: int = 0
+        self._output_check_inflight: int | None = None
+        self._output_check_queue: queue.Queue | None = None
+        self._output_poll_job = None
+        self._folder_queue: queue.Queue | None = None
+        self._folder_poll_job = None
+        self._folder_scanning: bool = False
+        self._folder_gen: int = 0
+        self._editor_drafts: dict = {}
+        self._file_undo = None
+        self._file_undo_job = None
+        self._closing: bool = False
         self.toast = None
         self._undo_job = None
         self._word_undo_job = None
@@ -380,6 +463,8 @@ class App:
             setattr(self, attr, None)
 
     def add_files(self, paths) -> None:
+        if self.running or self.writing:
+            return
         existing = {_norm_path_key(p) for p in self.files}
         added = 0
         skipped_unsupported = 0
@@ -441,22 +526,88 @@ class App:
             self.refresh()
 
     def remove_paths(self, drop: set[str]) -> None:
-        self.files, self.file_sizes, self.file_status = without_paths(
+        if self.running or self.writing:
+            return
+        before_files = list(self.files)
+        before_sizes = list(self.file_sizes)
+        before_status = list(self.file_status)
+        kept_files, kept_sizes, kept_status = without_paths(
             self.files, self.file_sizes, self.file_status, drop
         )
+        removed = len(before_files) - len(kept_files)
+        self.files, self.file_sizes, self.file_status = kept_files, kept_sizes, kept_status
         self.file_selected -= drop
+        if removed > 0:
+            self._file_undo = (before_files, before_sizes, before_status, time.monotonic())
+            self._arm_file_undo_expiry()
+            self.refresh()
+            self._show_toast(
+                f"已移除 {removed} 个文件。10 分钟内可撤销。",
+                self.undo_remove_files,
+            )
+            return
         self.refresh()
 
     def remove_selected_files(self) -> None:
+        if self.running or self.writing:
+            return
         if self.file_selected:
             self.remove_paths(set(self.file_selected))
+
+    def _arm_file_undo_expiry(self) -> None:
+        self._cancel_job("_file_undo_job")
+        try:
+            self._file_undo_job = self.root.after(int(UNDO_TTL_SECONDS * 1000), self._expire_file_undo)
+        except (AttributeError, tk.TclError):
+            self._file_undo_job = None
+
+    def _expire_file_undo(self) -> None:
+        self._file_undo_job = None
+        self._file_undo = None
+        if self.toast is not None:
+            try:
+                self.toast.destroy()
+            except tk.TclError:
+                pass
+            self.toast = None
+
+    def undo_remove_files(self) -> bool:
+        if self.running or self.writing:
+            return False
+        snap = getattr(self, "_file_undo", None)
+        if snap is None:
+            return False
+        files, sizes, status, saved_at = snap
+        self._cancel_job("_file_undo_job")
+        self._file_undo = None
+        if time.monotonic() - float(saved_at) > UNDO_TTL_SECONDS:
+            if self.toast is not None:
+                try:
+                    self.toast.destroy()
+                except tk.TclError:
+                    pass
+                self.toast = None
+            return False
+        self.files = list(files)
+        self.file_sizes = list(sizes)
+        self.file_status = list(status)
+        self.file_selected = set()
+        if self.toast is not None:
+            try:
+                self.toast.destroy()
+            except tk.TclError:
+                pass
+            self.toast = None
+        self.refresh()
+        return True
 
     def go_rules_step(self) -> None:
         self.validate_output_now()
         if not self.files or self.output_error:
             return
         self.apply_prefix_input()
-        self.persist_now()
+        self._persist_dirty = True
+        self.flush_persist()
         self.main_step = 1
         self.cancelled = False
         self.show("main")
@@ -564,38 +715,105 @@ class App:
             self.show_rules()
 
     def browse_files(self) -> None:
+        if self.running or self.writing:
+            return
         selected = filedialog.askopenfilenames(title="选择文件", filetypes=dialog_filetypes())
         if selected:
             self.add_files(selected)
 
     def browse_folder(self) -> None:
+        if self.running or self.writing:
+            return
         chosen = filedialog.askdirectory(title="选择文件夹")
         if not chosen:
             return
         folder = Path(chosen)
-        found = []
-        for path in sorted(folder.rglob("*")):
-            if path.suffix.lower() in KIND_BY_SUFFIX and path.is_file():
-                found.append(path)
-        if not found:
-            self.file_add_notice = (
-                "info",
-                f"这个文件夹里没有找到支持的文件。{_SUPPORTED_FILES_HINT}",
-            )
-            self.refresh()
+        self._cancel_job("_folder_poll_job")
+        self._folder_gen += 1
+        gen = self._folder_gen
+        fq: queue.Queue = queue.Queue()
+        self._folder_queue = fq
+        self._folder_scanning = True
+        self.file_add_notice = ("info", "正在扫描文件夹，请稍候…")
+        self.refresh()
+
+        def worker(folder: Path = folder, gen: int = gen, fq: queue.Queue = fq) -> None:
+            try:
+                found = [
+                    path
+                    for path in sorted(folder.rglob("*"))
+                    if path.suffix.lower() in KIND_BY_SUFFIX and path.is_file()
+                ]
+            except Exception as exc:
+                fq.put(("error", gen, str(exc)))
+            else:
+                fq.put(("done", gen, found))
+
+        try:
+            self._folder_poll_job = self.root.after(30, self._poll_folder_queue)
+        except tk.TclError:
+            self._folder_poll_job = None
+        Thread(target=worker, daemon=True).start()
+
+    def _poll_folder_queue(self) -> None:
+        self._folder_poll_job = None
+        q = self._folder_queue
+        if q is None:
             return
-        self.add_files(found)
+        while True:
+            try:
+                item = q.get_nowait()
+            except queue.Empty:
+                break
+            kind, gen = item[0], item[1]
+            if gen != self._folder_gen:
+                continue
+            self._folder_scanning = False
+            self._folder_queue = None
+            if self.running or self.writing:
+                return
+            if kind == "error":
+                self.file_add_notice = ("warn", "扫描这个文件夹时出错，请检查访问权限后重试。")
+                self.refresh()
+                return
+            found = item[2]
+            if not found:
+                self.file_add_notice = (
+                    "info",
+                    f"这个文件夹里没有找到支持的文件。{_SUPPORTED_FILES_HINT}",
+                )
+                self.refresh()
+                return
+            self.add_files(found)
+            return
+        if self._folder_scanning and self._folder_queue is q:
+            try:
+                self._folder_poll_job = self.root.after(30, self._poll_folder_queue)
+            except tk.TclError:
+                pass
 
     def clear_files(self) -> None:
+        if self.running or self.writing:
+            return
+        if not self.files:
+            self.file_selected = set()
+            self.refresh()
+            return
+        self._file_undo = (list(self.files), list(self.file_sizes), list(self.file_status), time.monotonic())
         self.files, self.file_sizes, self.file_status = [], [], []
         self.file_selected = set()
+        self._arm_file_undo_expiry()
         self.refresh()
+        self._show_toast("已清空列表（未删除电脑上的文件）。10 分钟内可撤销。", self.undo_remove_files)
 
     def browse_output(self) -> None:
         chosen = filedialog.askdirectory(title="选择输出目录")
         if chosen:
             self.output_var.set(chosen)
             self._cancel_job("_output_check_job")
+            self._cancel_job("_output_poll_job")
+            self._output_check_gen += 1
+            self._output_check_inflight = None
             self._check_output()
             self.persist_now()
             self.refresh()
@@ -606,15 +824,81 @@ class App:
             return
         self.output_error = check_output_dir(raw).error
 
-    def schedule_output_check(self) -> None:
+    def schedule_output_check(self, delay_ms: int = 300) -> None:
         self._cancel_job("_output_check_job")
+        self._output_check_gen += 1
+        self._output_check_inflight = None
+        if delay_ms <= 0:
+            self._start_output_check()
+            return
         try:
-            self._output_check_job = self.root.after(300, self.validate_output_now)
+            self._output_check_job = self.root.after(delay_ms, self._start_output_check)
         except tk.TclError:
             self._output_check_job = None
 
+    def _start_output_check(self) -> None:
+        self._output_check_job = None
+        raw = self.output_var.get()
+        if self.shoot and raw == _SHOOT_OUTPUT_DIR:
+            return
+        self._output_check_gen += 1
+        gen = self._output_check_gen
+        self._output_check_inflight = gen
+        if self._output_check_queue is None:
+            self._output_check_queue = queue.Queue()
+        q = self._output_check_queue
+
+        def worker(raw: str = raw, gen: int = gen, q: queue.Queue = q) -> None:
+            try:
+                err = check_output_dir(raw).error
+            except Exception:
+                err = None
+            q.put((gen, err))
+
+        self._cancel_job("_output_poll_job")
+        try:
+            self._output_poll_job = self.root.after(30, self._poll_output_queue)
+        except tk.TclError:
+            self._output_poll_job = None
+        Thread(target=worker, daemon=True).start()
+
+    def _poll_output_queue(self) -> None:
+        self._output_poll_job = None
+        q = self._output_check_queue
+        if q is None:
+            return
+        applied = False
+        new_error = self.output_error
+        while True:
+            try:
+                gen, err = q.get_nowait()
+            except queue.Empty:
+                break
+            if gen != self._output_check_gen:
+                continue
+            new_error = err
+            applied = True
+        if applied:
+            self._output_check_inflight = None
+            prev_error = self.output_error
+            self.output_error = new_error
+            updater = getattr(self.main_view, "update_output_error", None)
+            if callable(updater) and updater():
+                return
+            if self.output_error != prev_error:
+                self.refresh()
+            return
+        if self._output_check_inflight == self._output_check_gen and self._output_check_queue is q:
+            try:
+                self._output_poll_job = self.root.after(30, self._poll_output_queue)
+            except tk.TclError:
+                pass
+
     def validate_output_now(self) -> None:
         self._cancel_job("_output_check_job")
+        self._cancel_job("_output_poll_job")
+        self._output_check_gen += 1
+        self._output_check_inflight = None
         prev_error = self.output_error
         self._check_output()
         updater = getattr(self.main_view, "update_output_error", None)
@@ -625,12 +909,16 @@ class App:
 
     def set_remove_hf(self, value: bool) -> None:
         self.remove_hf = bool(value)
-        self.persist_now()
+        if hasattr(self, "remove_hf_var"):
+            self.remove_hf_var.set(self.remove_hf)
+        self.schedule_persist()
         self.refresh()
 
     def set_add_watermark(self, value: bool) -> None:
         self.add_watermark = bool(value)
-        self.persist_now()
+        if hasattr(self, "add_watermark_var"):
+            self.add_watermark_var.set(self.add_watermark)
+        self.schedule_persist()
         self.refresh()
 
     def toggle_file_hf(self, scan) -> None:  # noqa: D401
@@ -663,8 +951,11 @@ class App:
         return cleaned
 
     def persist_now(self) -> None:
+        self._cancel_job("_persist_job")
+        self._persist_dirty = False
         if self.shoot:
             return
+        prev_failed = bool(getattr(self, "save_failed", False))
         prefix = self.apply_prefix_input(update_notice=False)
         ok = save_session(
             self.ruleset.rules,
@@ -675,6 +966,30 @@ class App:
             output_prefix=prefix,
         )
         self.save_failed = not ok
+        if (
+            self.save_failed != prev_failed
+            and not getattr(self, "_closing", False)
+            and hasattr(self, "main_view")
+        ):
+            self.refresh()
+
+    def schedule_persist(self, delay_ms: int = 250) -> None:
+        if self.shoot:
+            return
+        self._persist_dirty = True
+        self._cancel_job("_persist_job")
+        try:
+            self._persist_job = self.root.after(delay_ms, self.flush_persist)
+        except (AttributeError, tk.TclError):
+            self._persist_job = None
+            self.flush_persist()
+
+    def flush_persist(self) -> None:
+        self._cancel_job("_persist_job")
+        if not getattr(self, "_persist_dirty", False):
+            return
+        self._persist_dirty = False
+        self.persist_now()
 
     def dismiss_first_run(self) -> None:
         self.first_run_hint = False
@@ -695,6 +1010,12 @@ class App:
     def _show_corrupt_dialog(self) -> None:
         name = self.corrupt_name
         extra = MSG_BAD_FILE.format(name=name) if name else None
+        status_var = tk.StringVar(value="")
+
+        def on_stay(_v) -> None:
+            self.open_settings_location()
+            status_var.set(self.settings_open_msg or "")
+
         prompt_dialog(
             self.root,
             MSG_BAD_TITLE,
@@ -705,7 +1026,8 @@ class App:
             fonts=self.fonts,
             focus="ok",
             stay_values=("open",),
-            on_stay=lambda _v: self.open_settings_location(),
+            on_stay=on_stay,
+            status_var=status_var,
         )
 
     def ask_restore_defaults(self) -> None:
@@ -732,6 +1054,7 @@ class App:
             return
         meta = {"lib_checked": list(self.lib_checked), "remove_hf": self.remove_hf}
         self.ruleset.restore_defaults(label=MSG_RESET_DONE, desktop=True, meta=meta)
+        self._drafts().clear()
         self.lib_checked = default_library_checked()
         self.remove_hf = True
         self.remove_hf_var.set(True)
@@ -742,7 +1065,7 @@ class App:
     def toggle_rule(self, index: int, enabled: bool) -> None:
         if 0 <= index < len(self.ruleset.rules):
             self.ruleset.set_enabled(index, enabled)
-            self.persist_now()
+            self.schedule_persist()
             if self.screen == "rules" and self.rules_page == "list":
                 updater = getattr(self.rules_view, "update_list_row", None)
                 if callable(updater) and updater(index):
@@ -772,10 +1095,102 @@ class App:
         self.rules_page = "list"
         self.refresh()
 
+    def _drafts(self) -> dict:
+        if self._editor_drafts is None:
+            self._editor_drafts = {}
+        return self._editor_drafts
+
+    def _fresh_rule_form(self, index: int | None) -> dict:
+        if isinstance(index, int) and 0 <= index < len(self.ruleset.rules):
+            rule = self.ruleset.rules[index]
+            if rule_capability(rule).tier == CAP_CUSTOM_PATTERN:
+                mode = infer_input_mode(rule)
+                inner = strip_pattern_wrapper(rule.pattern) if mode == MODE_ADVANCED else None
+                form = _empty_rule_form()
+                form.update(
+                    {
+                        "index": index,
+                        "name": rule.name,
+                        "input_mode": mode,
+                        "examples": "\n".join(rule.examples),
+                        "placeholder": rule.placeholder,
+                        "case_sensitive": rule.case_sensitive,
+                        "replacement": rule.replacement_text(),
+                        "template": mode == MODE_TEMPLATE,
+                        "advanced": inner,
+                        "adv_open": mode == MODE_ADVANCED,
+                    }
+                )
+                return form
+        return _empty_rule_form()
+
+    def _fresh_word_form(self, index: int | None) -> dict:
+        if isinstance(index, int) and 0 <= index < len(self.ruleset.rules):
+            rule = self.ruleset.rules[index]
+            if rule_capability(rule).tier == CAP_WORDLIST:
+                return {
+                    "index": index,
+                    "name": rule.name,
+                    "words": list(rule.terms),
+                    "sel": [],
+                    "incoming": "",
+                    "message": None,
+                    "snap": None,
+                    "snap_at": None,
+                    "case_sensitive": False if rule.name == PROTOCOL_LIST_NAME else bool(rule.case_sensitive),
+                    "test": "",
+                    "kind": "plan" if rule.name == PROTOCOL_LIST_NAME else "words",
+                    "replacement": rule.replacement_text(),
+                }
+        return _empty_word_form()
+
+    def _stash_editor_draft(self) -> None:
+        rv = getattr(self, "rules_view", None)
+        if rv is not None and hasattr(rv, "flush_pending_edits"):
+            try:
+                rv.flush_pending_edits()
+            except tk.TclError:
+                pass
+        page = self.rules_page
+        drafts = self._drafts()
+        if page == "edit":
+            self.rule_form = retain_editor_draft(self.rule_form)
+            index = self.rule_form.get("index")
+            baseline = self._fresh_rule_form(index)
+            if _form_has_unsaved_edits("edit", self.rule_form, baseline):
+                snap = copy.deepcopy(self.rule_form)
+                snap.pop("_draft_restored", None)
+                drafts[("edit", index)] = snap
+            else:
+                drafts.pop(("edit", index), None)
+        elif page == "words":
+            self.word_form = retain_editor_draft(self.word_form)
+            index = self.word_form.get("index")
+            baseline = self._fresh_word_form(index)
+            if _form_has_unsaved_edits("words", self.word_form, baseline):
+                snap = copy.deepcopy(self.word_form)
+                snap.pop("_draft_restored", None)
+                drafts[("words", index)] = snap
+            else:
+                drafts.pop(("words", index), None)
+
+    def discard_editor_draft(self) -> None:
+        page = self.rules_page
+        drafts = self._drafts()
+        if page == "edit":
+            index = self.rule_form.get("index")
+            drafts.pop(("edit", index), None)
+            self.rule_form = self._fresh_rule_form(index)
+            self.refresh()
+        elif page == "words":
+            index = self.word_form.get("index")
+            drafts.pop(("words", index), None)
+            self.word_form = self._fresh_word_form(index)
+            self.refresh()
+
     def rules_back(self) -> None:
         if self.rules_page != "list":
-            self.rule_form = retain_editor_draft(self.rule_form)
-            self.word_form = retain_editor_draft(self.word_form)
+            self._stash_editor_draft()
             self._exit_rule_editor()
             return
         self.rules_return_to_main = False
@@ -783,12 +1198,24 @@ class App:
         self.show("main")
 
     def new_rule(self) -> None:
-        self.rule_form = _empty_rule_form()
+        key = ("edit", None)
+        drafts = self._drafts()
+        if key in drafts:
+            self.rule_form = copy.deepcopy(drafts[key])
+            self.rule_form["_draft_restored"] = True
+        else:
+            self.rule_form = _empty_rule_form()
         self.rules_page = "edit"
         self.refresh()
 
     def new_words(self) -> None:
-        self.word_form = _empty_word_form()
+        key = ("words", None)
+        drafts = self._drafts()
+        if key in drafts:
+            self.word_form = copy.deepcopy(drafts[key])
+            self.word_form["_draft_restored"] = True
+        else:
+            self.word_form = _empty_word_form()
         self.rules_page = "words"
         self.refresh()
 
@@ -797,21 +1224,15 @@ class App:
             return
         rule = self.ruleset.rules[index]
         cap = rule_capability(rule)
+        drafts = self._drafts()
         if cap.tier == CAP_WORDLIST:
-            self.word_form = {
-                "index": index,
-                "name": rule.name,
-                "words": list(rule.terms),
-                "sel": [],
-                "incoming": "",
-                "message": None,
-                "snap": None,
-                "snap_at": None,
-                "case_sensitive": False if rule.name == PROTOCOL_LIST_NAME else bool(rule.case_sensitive),
-                "test": "",
-                "kind": "plan" if rule.name == PROTOCOL_LIST_NAME else "words",
-                "replacement": rule.replacement_text(),
-            }
+            key = ("words", index)
+            if key in drafts:
+                self.word_form = copy.deepcopy(drafts[key])
+                self.word_form["index"] = index
+                self.word_form["_draft_restored"] = True
+            else:
+                self.word_form = self._fresh_word_form(index)
             self.rules_page = "words"
             self.refresh()
             return
@@ -831,23 +1252,13 @@ class App:
             self.refresh()
             return
         if cap.tier == CAP_CUSTOM_PATTERN:
-            mode = infer_input_mode(rule)
-            inner = strip_pattern_wrapper(rule.pattern) if mode == MODE_ADVANCED else None
-            self.rule_form = _empty_rule_form()
-            self.rule_form.update(
-                {
-                    "index": index,
-                    "name": rule.name,
-                    "input_mode": mode,
-                    "examples": "\n".join(rule.examples),
-                    "placeholder": rule.placeholder,
-                    "case_sensitive": rule.case_sensitive,
-                    "replacement": rule.replacement_text(),
-                    "template": mode == MODE_TEMPLATE,
-                    "advanced": inner,
-                    "adv_open": mode == MODE_ADVANCED,
-                }
-            )
+            key = ("edit", index)
+            if key in drafts:
+                self.rule_form = copy.deepcopy(drafts[key])
+                self.rule_form["index"] = index
+                self.rule_form["_draft_restored"] = True
+            else:
+                self.rule_form = self._fresh_rule_form(index)
             self.rules_page = "edit"
             self.refresh()
 
@@ -880,6 +1291,9 @@ class App:
     def reset_single_rule(self, index: int) -> None:
         if not self.ruleset.reset_rule(index, desktop=True):
             return
+        drafts = self._drafts()
+        drafts.pop(("edit", index), None)
+        drafts.pop(("words", index), None)
         self.persist_now()
         self._arm_undo_expiry()
         reloaded = (
@@ -952,6 +1366,7 @@ class App:
             self._show_toast(reason)
             return
         rule = self.ruleset.delete(index)
+        self._drafts().clear()
         self.persist_now()
         self.refresh()
         self._show_toast(
@@ -982,6 +1397,8 @@ class App:
 
     def undo_rules(self) -> None:
         ok, meta = self.ruleset.undo_with_meta()
+        if ok:
+            self._drafts().clear()
         if ok and isinstance(meta, dict):
             if "lib_checked" in meta:
                 self.lib_checked = list(meta["lib_checked"])
@@ -1016,8 +1433,7 @@ class App:
         self.refresh()
 
     def cancel_rule_edit(self) -> None:
-        self.rule_form = retain_editor_draft(self.rule_form)
-        self.word_form = retain_editor_draft(self.word_form)
+        self._stash_editor_draft()
         self._exit_rule_editor()
 
     def save_rule(self) -> None:
@@ -1086,6 +1502,8 @@ class App:
             self.ruleset.replace(index, rule)
         else:
             self.ruleset.add(rule, overwrite=bool(form.get("overwrite")))
+        self._drafts().pop(("edit", index), None)
+        form.pop("_draft_restored", None)
         self.persist_now()
         self._exit_rule_editor()
 
@@ -1161,7 +1579,24 @@ class App:
         path = filedialog.askopenfilename(title="从文本文件导入", filetypes=[("文本", "*.txt *.csv"), ("所有文件", "*.*")])
         if not path:
             return
-        text = Path(path).read_text(encoding="utf-8-sig")
+        file_path = Path(path)
+        text: str | None = None
+        try:
+            text = file_path.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            try:
+                text = file_path.read_text(encoding="gb18030")
+            except (OSError, UnicodeDecodeError):
+                text = None
+        except OSError:
+            text = None
+        if text is None:
+            self.word_form["message"] = (
+                "err",
+                "这个词表文件读不了，请确认为 UTF-8 或 GBK 编码的文本/CSV 文件。",
+            )
+            self.refresh()
+            return
         self.add_word_lines(text)
 
     def save_words(self) -> None:
@@ -1180,10 +1615,13 @@ class App:
             case_sensitive=bool(form.get("case_sensitive")),
             replacement=form.get("replacement") or "",
         )
-        if form.get("index") is None:
+        index = form.get("index")
+        if index is None:
             self.ruleset.add(rule)
         else:
-            self.ruleset.replace(form["index"], rule)
+            self.ruleset.replace(index, rule)
+        self._drafts().pop(("words", index), None)
+        form.pop("_draft_restored", None)
         self.persist_now()
         self._exit_rule_editor()
 
@@ -1197,7 +1635,7 @@ class App:
     def toggle_library(self, index: int) -> None:
         items = common_library()
         self.lib_checked = apply_library_toggle(items, self.lib_checked, index)
-        self.persist_now()
+        self.schedule_persist()
         self.refresh()
 
     def add_library(self) -> None:
@@ -1224,6 +1662,7 @@ class App:
         if self.import_preview is None:
             return
         self.ruleset.apply_import(self.import_preview)
+        self._drafts().clear()
         self.persist_now()
         self.rules_page = "list"
         self.refresh()
@@ -1247,11 +1686,17 @@ class App:
         )
         if not path:
             return
-        self.ruleset.save(path, only_enabled=(choice == "enabled"))
+        try:
+            self.ruleset.save(path, only_enabled=(choice == "enabled"))
+        except OSError:
+            self._show_toast("规则文件没能导出，请检查目录写入权限或更换保存位置。")
+        else:
+            self._show_toast("已导出规则文件。")
 
     def start_scan(self) -> None:
         if self.running or self.writing or not self.files or not self.ruleset.enabled_rules():
             return
+        self.flush_persist()
         self._check_output()
         if self.output_error:
             self.refresh()
@@ -1261,6 +1706,7 @@ class App:
         ticket = ScanTicket(self.scan_generation)
         cancel_event = Event()
         scan_queue: queue.Queue = queue.Queue()
+        paths = list(self.files)
         self.cancel_event = cancel_event
         self._scan_queue = scan_queue
         self.running = True
@@ -1271,9 +1717,12 @@ class App:
         self.note_cleared = False
         self.main_step = 1
         self.file_status = ["pending"] * len(self.files)
+        self.scan_started_at = time.monotonic()
+        self.scan_current_file = paths[0].name if paths else ""
+        self.scan_detail = ""
+        self._last_scan_tick_sec = 0
         self.show("main")
         engine = self.ruleset.to_engine()
-        paths = list(self.files)
         remove_hf = self.remove_hf
 
         def worker(
@@ -1281,12 +1730,31 @@ class App:
             scan_queue: queue.Queue = scan_queue,
             ticket: ScanTicket = ticket,
         ) -> None:
-            def progress(index, _path, status):
+            def progress(index, path, status):
                 mapped = {"running": "running", "ok": "scanned", "nohit": "scanned", "fail": "fail"}.get(status, status)
-                scan_queue.put(("progress", ticket, index, mapped))
+                name = Path(path).name if path else ""
+                scan_queue.put(("progress", ticket, index, mapped, name))
+
+            def detail(index, path, text):
+                name = Path(path).name if path else ""
+                scan_queue.put(("detail", ticket, index, name, str(text or "")))
+
+            scan_kwargs = {
+                "cancel": cancel_event,
+                "progress": progress,
+                "remove_hf": remove_hf,
+            }
+            try:
+                sig = inspect.signature(scan_paths)
+                if "detail" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    scan_kwargs["detail"] = detail
+            except (TypeError, ValueError):
+                scan_kwargs["detail"] = detail
 
             try:
-                results = scan_paths(paths, engine, cancel=cancel_event, progress=progress, remove_hf=remove_hf)
+                results = scan_paths(paths, engine, **scan_kwargs)
             except Exception as exc:
                 scan_queue.put(("error", ticket, str(exc)))
             else:
@@ -1316,9 +1784,24 @@ class App:
                 continue
             if kind == "progress":
                 index, mapped = item[2], item[3]
+                name = item[4] if len(item) > 4 else ""
                 if 0 <= index < len(self.file_status):
                     self.file_status[index] = mapped
+                    if mapped == "running":
+                        if name:
+                            self.scan_current_file = name
+                        elif 0 <= index < len(self.files):
+                            self.scan_current_file = self.files[index].name
+                        self.scan_detail = ""
                     progressed = True
+            elif kind == "detail":
+                index, name, detail_text = item[2], item[3], item[4]
+                if name:
+                    self.scan_current_file = name
+                elif 0 <= index < len(self.files):
+                    self.scan_current_file = self.files[index].name
+                self.scan_detail = detail_text
+                progressed = True
             elif kind == "done":
                 results = item[2]
                 finished = True
@@ -1330,6 +1813,11 @@ class App:
                 self._scan_queue = None
                 self._scan_error(ticket)
                 return
+        if self.running and self.scan_started_at is not None:
+            elapsed_sec = int(max(0.0, time.monotonic() - self.scan_started_at))
+            if elapsed_sec != self._last_scan_tick_sec:
+                self._last_scan_tick_sec = elapsed_sec
+                progressed = True
         if progressed:
             updater = getattr(self.main_view, "update_scan_progress", None)
             if not (callable(updater) and updater()):
@@ -1340,11 +1828,18 @@ class App:
             except tk.TclError:
                 pass
 
+    def _clear_scan_progress_state(self) -> None:
+        self.scan_started_at = None
+        self.scan_current_file = ""
+        self.scan_detail = ""
+        self._last_scan_tick_sec = -1
+
     def _scan_error(self, ticket: ScanTicket) -> None:
         if not is_current(ticket, self.scan_generation):
             return
         self.running = False
         self.cancelled = True
+        self._clear_scan_progress_state()
         self.scans = discard_scan_results(self.scans)
         self.file_status = ["cancelled" for _ in self.file_status]
         self.main_step = 1
@@ -1359,6 +1854,7 @@ class App:
         self._scan_queue = None
         self.running = False
         self.cancelled = True
+        self._clear_scan_progress_state()
         self.scans = discard_scan_results(self.scans)
         self.file_status = ["cancelled" for _ in self.file_status]
         self.main_step = 1
@@ -1368,9 +1864,11 @@ class App:
         if not is_current(ticket, self.scan_generation):
             return
         if self.cancelled:
+            self._clear_scan_progress_state()
             self.scans = discard_scan_results(results)
             return
         self.running = False
+        self._clear_scan_progress_state()
         signature = session_signature(self.files, self.ruleset.rules, self.remove_hf)
         outcome = apply_unchecks(results, self.uncheck_memory, signature)
         self.note_cleared = outcome == "cleared"
@@ -1439,7 +1937,20 @@ class App:
         if isinstance(place, CellPlace):
             for scan in self.scans:
                 if any(item.hit_id == hit_id for item in scan.hits):
-                    disable_cell(scan, place.sheet, place.column, place.row)
+                    if toggle_cell is not None:
+                        toggle_cell(scan, place.sheet, place.column, place.row)
+                    else:
+                        cell_hits = [
+                            item
+                            for item in scan.hits
+                            if isinstance(item.place, CellPlace)
+                            and item.place.sheet == place.sheet
+                            and item.place.column == place.column
+                            and item.place.row == place.row
+                        ]
+                        target_enabled = not any(item.enabled for item in cell_hits)
+                        for item in cell_hits:
+                            item.enabled = target_enabled
                     return
             return
         hit.enabled = not hit.enabled
@@ -1460,15 +1971,57 @@ class App:
 
 
     def _focus_is_entry(self) -> bool:
-        widget = self.root.focus_get()
+        try:
+            widget = self.root.focus_get()
+        except tk.TclError:
+            return False
         if widget is None:
             return False
         return isinstance(widget, (tk.Entry, tk.Text, ttk.Entry, ttk.Combobox, ttk.Spinbox))
 
+    def _focus_blocks_nav(self) -> bool:
+        try:
+            widget = self.root.focus_get()
+        except tk.TclError:
+            return False
+        if widget is None:
+            return False
+        return isinstance(
+            widget,
+            (
+                ttk.Treeview,
+                ttk.Button,
+                ttk.Checkbutton,
+                ttk.Radiobutton,
+                tk.Button,
+                tk.Checkbutton,
+                tk.Radiobutton,
+            ),
+        )
+
     def _on_preview_key(self, event) -> str | None:
         if self.screen != "result" or self._focus_is_entry():
             return None
-        key = event.keysym
+        key = getattr(event, "keysym", "")
+        state = int(getattr(event, "state", 0) or 0)
+        mod = bool((state & 0x4) or (state & 0x8))
+        shift = bool(state & 0x1)
+        if mod and key.lower() == "z":
+            if shift:
+                self.redo_manual()
+            else:
+                self.undo_manual()
+            return "break"
+        if mod and key.lower() == "y":
+            self.redo_manual()
+            return "break"
+        if key == "Escape":
+            if self.draw_mode:
+                self.draw_mode = False
+                self.refresh()
+            return "break"
+        if self._focus_blocks_nav():
+            return None
         if key in {"Left", "Prior"}:
             self.turn_page(-1)
             return "break"
@@ -1485,19 +2038,8 @@ class App:
                 self.pdf_page = len(scan.pages) - 1
                 self.refresh()
             return "break"
-        if key == "Escape":
-            if self.draw_mode:
-                self.draw_mode = False
-                self.refresh()
-            return "break"
         if key in {"Delete", "BackSpace"}:
             self.delete_current_manual()
-            return "break"
-        if event.state & 0x4 and key.lower() == "z":
-            self.undo_manual()
-            return "break"
-        if event.state & 0x4 and key.lower() == "y":
-            self.redo_manual()
             return "break"
         return None
 
@@ -1589,9 +2131,32 @@ class App:
         remain = [hit for hit in scan.hits if not (hit.category == MANUAL_NAME and hit.page == page)]
         if len(remain) == len(scan.hits):
             return
+        removed_ids = {hit.hit_id for hit in before} - {hit.hit_id for hit in remain}
         scan.hits[:] = remain
         self._push_manual(scan, before)
+        if self.current_hit in removed_ids:
+            self.current_hit = None
         self.refresh()
+
+    def _sync_after_manual_history(self, scan, before: list, after: list) -> None:
+        for i, item in enumerate(self.scans):
+            if item is scan:
+                self.selected = i
+                break
+        before_ids = {h.hit_id for h in before}
+        after_ids = {h.hit_id for h in after}
+        changed_ids = before_ids ^ after_ids
+        for h in (*after, *before):
+            if h.hit_id in changed_ids:
+                page = getattr(h, "page", None)
+                if isinstance(page, int) and page >= 0:
+                    if getattr(scan, "pages", None):
+                        self.pdf_page = max(0, min(len(scan.pages) - 1, page))
+                    else:
+                        self.pdf_page = page
+                    break
+        if self.current_hit is not None and not any(h.hit_id == self.current_hit for h in scan.hits):
+            self.current_hit = None
 
     def undo_manual(self) -> None:
         if self.written or self.writing or not self._manual_undo:
@@ -1599,6 +2164,7 @@ class App:
         scan, before, after = self._manual_undo.pop()
         self._manual_redo.append((scan, before, after))
         scan.hits[:] = list(before)
+        self._sync_after_manual_history(scan, before, after)
         self.refresh()
 
     def redo_manual(self) -> None:
@@ -1607,6 +2173,7 @@ class App:
         scan, before, after = self._manual_redo.pop()
         self._manual_undo.append((scan, before, after))
         scan.hits[:] = list(after)
+        self._sync_after_manual_history(scan, before, after)
         self.refresh()
 
     def clear_manual_history(self) -> None:
@@ -1615,9 +2182,20 @@ class App:
         self.draw_mode = False
 
     def remove_scan(self, scan: FileScan) -> None:
+        if self.writing:
+            return
         if scan in self.scans:
             self.scans.remove(scan)
+        key = str(scan.path)
+        self.write_errors.pop(key, None)
+        self.write_notes.pop(key, None)
+        self._manual_undo = [item for item in self._manual_undo if item[0] is not scan]
+        self._manual_redo = [item for item in self._manual_redo if item[0] is not scan]
         self.selected = "all" if self.scans else 0
+        self.selected_cat = None
+        self.pdf_page = 0
+        self.sheet_tab = 0
+        self.current_hit = None
         self.refresh()
 
     def written_file_count(self) -> int:
@@ -1715,6 +2293,7 @@ class App:
         """Each write gets a new timestamp folder. Retry stays in that folder and skips successes."""
         if self.writing or self.running or not write_allowed(has_fresh_scans=bool(self.scans)):
             return
+        self.flush_persist()
         prepared = self._prepare_write_targets(retry=retry)
         if prepared is None:
             return
@@ -1748,6 +2327,7 @@ class App:
             return
         if not retry and self.written:
             return
+        self.flush_persist()
         prepared = self._prepare_write_targets(retry=retry)
         if prepared is None:
             return
@@ -1872,20 +2452,46 @@ class App:
             replacements=self.ruleset.replacements(),
             category_order=[rule.name for rule in self.ruleset.rules],
         )
-        Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        try:
+            atomic_write(Path(path), json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        except OSError:
+            self._show_toast("命中清单没能导出，请检查目录写入权限或更换保存位置。")
+        else:
+            self._show_toast("已导出命中清单。")
 
     def open_output(self) -> None:
-        path = self.batch_dir if self.batch_dir is not None else Path(self.output_var.get().strip())
-        path.mkdir(parents=True, exist_ok=True)
-        if sys.platform.startswith("win"):
-            os.startfile(path)  # type: ignore[attr-defined]
-        elif sys.platform == "darwin":
-            subprocess.Popen(["open", str(path)])
+        if self.batch_dir is not None:
+            path = self.batch_dir
         else:
-            subprocess.Popen(["xdg-open", str(path)])
+            raw = self.output_var.get().strip() if hasattr(self, "output_var") else ""
+            path = Path(raw) if raw else default_output_dir()
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            if sys.platform.startswith("win"):
+                os.startfile(path)  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(path)])
+            else:
+                subprocess.Popen(["xdg-open", str(path)])
+        except OSError:
+            self._show_toast("打不开输出文件夹，请检查路径是否存在或是否有访问权限。")
 
     def on_close(self) -> None:
-        if decide_close(on_result=self.screen == "result", written=self.written, has_preview=bool(self.scans)):
+        if self.running or self.writing:
+            body = (
+                "正在扫描文件，关闭后将中止扫描且不会写出任何文件。"
+                if self.running
+                else "正在写出脱敏文件，关闭后将中止尚未完成的文件。"
+            )
+            choice = confirm_dialog(
+                self.root,
+                "正在处理中，确认关闭吗？",
+                body,
+                [("继续处理", "back", False), ("仍然关闭", "close", True)],
+            )
+            if choice != "close":
+                return
+        elif decide_close(on_result=self.screen == "result", written=self.written, has_preview=bool(self.scans)):
             choice = confirm_dialog(
                 self.root,
                 "脱敏文件还没有写出",
@@ -1894,18 +2500,38 @@ class App:
             )
             if choice != "close":
                 return
+        self._closing = True
+        for attr in (
+            "_scan_poll_job",
+            "_write_poll_job",
+            "_output_poll_job",
+            "_folder_poll_job",
+            "_output_check_job",
+            "_persist_job",
+            "_undo_job",
+            "_word_undo_job",
+            "_file_undo_job",
+        ):
+            self._cancel_job(attr)
         self.scan_generation = bump_generation(self.scan_generation)
         self.write_generation += 1
+        self._output_check_gen += 1
+        self._output_check_inflight = None
+        self._folder_gen += 1
         if self.cancel_event is not None:
             self.cancel_event.set()
         if self._write_cancel is not None:
             self._write_cancel.set()
-        for attr in ("_scan_poll_job", "_write_poll_job", "_output_check_job", "_undo_job", "_word_undo_job"):
-            self._cancel_job(attr)
+        self.flush_persist()
         self._scan_queue = None
         self._write_queue = None
+        self._output_check_queue = None
+        self._folder_queue = None
+        self._folder_scanning = False
         self.running = False
         self.writing = False
+        self._clear_scan_progress_state()
+        self._file_undo = None
         self.scans = []
         self.root.destroy()
 
@@ -1976,9 +2602,26 @@ class App:
         self.output_display = None
         self.file_selected = set()
         self.output_var.set(_SHOOT_OUTPUT_DIR)
-        self._cancel_job("_output_check_job")
-        self._cancel_job("_scan_poll_job")
-        self._cancel_job("_write_poll_job")
+        for attr in (
+            "_output_check_job",
+            "_output_poll_job",
+            "_scan_poll_job",
+            "_write_poll_job",
+            "_folder_poll_job",
+            "_persist_job",
+            "_file_undo_job",
+        ):
+            self._cancel_job(attr)
+        self._persist_dirty = False
+        self._output_check_gen += 1
+        self._output_check_inflight = None
+        self._output_check_queue = None
+        self._folder_gen += 1
+        self._folder_queue = None
+        self._folder_scanning = False
+        self._clear_scan_progress_state()
+        self._drafts().clear()
+        self._file_undo = None
         self.output_prefix_var.set("")
         self.prefix_notice = None
         self.drop_step_tip()
@@ -2000,6 +2643,8 @@ class App:
 
         self.remove_hf = True
         self.remove_hf_var.set(True)
+        self.add_watermark = False
+        self.add_watermark_var.set(False)
         if key.startswith("res-hf-"):
             from doc_redactor.gui.demo import demo_hf_scans
 
@@ -2628,6 +3273,39 @@ class App:
             btn.pack(side="right", padx=(8, 0))
             made.append((btn, label))
         self._overlay_frame = mask
+
+
+_EDIT_DRAFT_FIELDS = (
+    "name",
+    "input_mode",
+    "examples",
+    "placeholder",
+    "test",
+    "template",
+    "template_kind",
+    "letters",
+    "sep",
+    "digits",
+    "digits2",
+    "case_sensitive",
+    "replacement",
+    "overwrite",
+    "advanced",
+    "adv_open",
+)
+_WORD_DRAFT_FIELDS = (
+    "name",
+    "words",
+    "incoming",
+    "case_sensitive",
+    "test",
+    "replacement",
+)
+
+
+def _form_has_unsaved_edits(page: str, form: dict, baseline: dict) -> bool:
+    fields = _EDIT_DRAFT_FIELDS if page == "edit" else _WORD_DRAFT_FIELDS
+    return any(form.get(field) != baseline.get(field) for field in fields)
 
 
 def _effective_rule_input_mode(form: dict) -> str:
