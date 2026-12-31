@@ -20,14 +20,17 @@ class StepBar:
         for child in self.frame.winfo_children():
             child.destroy()
         self._labels = []
+        self._tips: list[str] = []
         app = self.app
         current = app.current_step()
         reached = app.reached
         running = app.running
         fonts = app.fonts
-        tip = step_tip(on_result=app.screen == "result", written=app.written)
+        on_result = app.screen == "result"
+        written = app.written
         for index, name in enumerate(STEP_NAMES):
             clickable = step_clickable(target=index, current=current, reached=reached, running=running)
+            tip = step_tip(on_result=on_result, written=written, target=index)
             if index == current:
                 font = fonts["bold"]
                 color = INK
@@ -50,6 +53,7 @@ class StepBar:
             )
             label.pack(side="left")
             self._labels.append(label)
+            self._tips.append(tip)
             if clickable:
                 label.bind("<Button-1>", lambda _event, step=index: app.on_step(step))
                 label.bind("<Enter>", lambda _event, widget=label, text=tip: self.show_tip(widget, text))
@@ -58,7 +62,7 @@ class StepBar:
                 tk.Label(self.frame, text=" › ", bg=BG_SURFACE, fg=PLACE, font=fonts["small"]).pack(side="left")
         pinned = getattr(app, "pin_step_tip", None)
         if pinned is not None and 0 <= pinned < len(self._labels):
-            self.show_tip(self._labels[pinned], tip, pinned=True)
+            self.show_tip(self._labels[pinned], self._tips[pinned], pinned=True)
 
     def show_tip(self, widget, text: str, *, pinned: bool = False) -> None:
         self.hide_tip(force=True)
