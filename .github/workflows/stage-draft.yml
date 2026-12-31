@@ -1,0 +1,36 @@
+name: stage-draft
+
+on:
+  push:
+    branches:
+      - tmp/stage-win10-5a39d1c
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      EXPECTED_SHA256: "2b50faf09ece6f68665420e5687768ac3d0b8653ede1c1056869e56290b7384f"
+    steps:
+      - name: Download verified artifact and stage as draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf out
+          mkdir -p out
+          gh run download 52908574902 -R "$GITHUB_REPOSITORY" -n doc-redactor-windows -D out
+          actual="$(sha256sum out/doc-redactor-windows.zip | awk '{print $1}')"
+          listed="$(awk 'NR==1{print $1}' out/SHA256SUMS.txt | tr -d '\r')"
+          echo "actual=$actual listed=$listed expected=$EXPECTED_SHA256"
+          test "$actual" = "$EXPECTED_SHA256"
+          test "$listed" = "$EXPECTED_SHA256"
+          gh release create tmp-stage-5a39d1c out/doc-redactor-windows.zip out/SHA256SUMS.txt \
+            -R "$GITHUB_REPOSITORY" \
+            --draft \
+            --target 5a39d1ce1922f963ff427d4d6c49cb9c8483e655 \
+            --title "tmp stage 5a39d1c" \
+            --notes "temporary staging artifact for win10 delivery"
