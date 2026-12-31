@@ -29,6 +29,7 @@ from doc_redactor.gui.steps import StepBar
 from doc_redactor.gui import hf_text
 from doc_redactor.gui.theme import (
     action_footer,
+    BAD,
     BADGE_BUILTIN_BG,
     BADGE_BUILTIN_FG,
     BADGE_WARN_BG,
@@ -44,8 +45,20 @@ from doc_redactor.gui.theme import (
     LINE2,
     MUTED,
     PLACE,
+    WARN,
+    WARN_BG,
     status_style,
 )
+
+_STATUS_TAG = {
+    "pending": "wait",
+    "running": "run",
+    "scanned": "ok",
+    "fail": "bad",
+    "cancelled": "cx",
+}
+
+_DEMO_OUTPUT_DIR = r"D:\脱敏输出"
 
 
 class MainView:
@@ -53,6 +66,46 @@ class MainView:
         self.app = app
         self.frame = ttk.Frame(app.container)
         self._rules_scroll_top = 0.0
+        self._file_tree_scroll_top = 0.0
+        self._file_tree_row_count = 0
+        self._rule_files_scroll_top = 0.0
+        self._rule_files_row_count = 0
+        self._output_trace_id: str | None = None
+
+        # Step 1 widget refs for in-place updates (PERF-02, UX-02).
+        self._file_tree: ttk.Treeview | None = None
+        self._file_bar: tk.Frame | None = None
+        self._file_count_lbl: tk.Label | None = None
+        self._rm_sel_btn: ttk.Button | None = None
+        self._output_entry: tk.Entry | None = None
+        self._output_err_lbl: tk.Label | None = None
+        self._next_btn: ttk.Button | None = None
+
+        # Step 2 widget refs for in-place updates (PERF-02).
+        self._rule_files_tree: ttk.Treeview | None = None
+        self._rule_files_rendered_status: list[str] = []
+        self._rules_canvas: tk.Canvas | None = None
+        self._rule_list_body: tk.Frame | None = None
+        self._rules_pane_parent: tk.Frame | None = None
+        self._scroll_host: tk.Frame | None = None
+        self._readiness_frame: tk.Frame | None = None
+        self._readiness_title_lbl: tk.Label | None = None
+        self._readiness_detail_lbl: tk.Label | None = None
+        self._readiness_btn: ttk.Button | None = None
+        self._rule_vars: dict[int, tk.BooleanVar] = {}
+        self._rule_badge_widgets: dict[int, tuple[tk.Label, str]] = {}
+        self._rules_count_lbl: tk.Label | None = None
+        self._scan_status_lbl: tk.Label | None = None
+        self._scan_progress_bar: ttk.Progressbar | None = None
+        self._scan_btn: ttk.Button | None = None
+        self._scan_inner: tk.Frame | None = None
+        self._scan_row: tk.Frame | None = None
+        self._back_files_lbl: tk.Label | None = None
+        self._no_rules_hint_lbl: tk.Label | None = None
+        self._rescan_hint_lbl: tk.Label | None = None
+        self._hf_var: tk.BooleanVar | None = None
+        self._water_var: tk.BooleanVar | None = None
+
         # These two frames stay for the life of the window. Going back raises
         # one of them; it does not destroy the page or the files and rules on it.
         self.file_page = tk.Frame(self.frame, bg=BG_PAGE)
@@ -65,22 +118,305 @@ class MainView:
         self.refresh()
 
     def hide(self) -> None:
+        self._detach_output_trace()
         self.frame.pack_forget()
+
+    def _detach_output_trace(self) -> None:
+        if self._output_trace_id is not None:
+            try:
+                self.app.output_var.trace_remove("write", self._output_trace_id)
+            except tk.TclError:
+                pass
+            self._output_trace_id = None
+
+    def _clear_file_refs(self) -> None:
+        self._detach_output_trace()
+        self._file_tree = None
+        self._file_bar = None
+        self._file_count_lbl = None
+        self._rm_sel_btn = None
+        self._output_entry = None
+        self._output_err_lbl = None
+        self._next_btn = None
+
+    def _clear_rule_refs(self) -> None:
+        self._rule_files_tree = None
+        self._rule_files_rendered_status = []
+        self._rules_canvas = None
+        self._rule_list_body = None
+        self._rules_pane_parent = None
+        self._scroll_host = None
+        self._readiness_frame = None
+        self._readiness_title_lbl = None
+        self._readiness_detail_lbl = None
+        self._readiness_btn = None
+        self._rule_vars = {}
+        self._rule_badge_widgets = {}
+        self._rules_count_lbl = None
+        self._scan_status_lbl = None
+        self._scan_progress_bar = None
+        self._scan_btn = None
+        self._scan_inner = None
+        self._scan_row = None
+        self._back_files_lbl = None
+        self._no_rules_hint_lbl = None
+        self._rescan_hint_lbl = None
+        self._hf_var = None
+        self._water_var = None
 
     def refresh(self) -> None:
         app = self.app
         app.drop_step_tip()
         use_rules = app.main_step == 1 or app.running or app.cancelled
+        if use_rules:
+            self._detach_output_trace()
+            if self._rule_files_tree is not None and self._rule_files_tree.winfo_exists():
+                try:
+                    self._rule_files_scroll_top = float(self._rule_files_tree.yview()[0])
+                    self._rule_files_row_count = len(self._rule_files_tree.get_children())
+                except tk.TclError:
+                    self._rule_files_scroll_top = 0.0
+                    self._rule_files_row_count = 0
+            if self._rules_canvas is not None and self._rules_canvas.winfo_exists():
+                try:
+                    self._rules_scroll_top = float(self._rules_canvas.yview()[0])
+                except tk.TclError:
+                    pass
+            self._file_tree_scroll_top = 0.0
+            self._file_tree_row_count = 0
+        else:
+            if self._file_tree is not None and self._file_tree.winfo_exists():
+                try:
+                    self._file_tree_scroll_top = float(self._file_tree.yview()[0])
+                    self._file_tree_row_count = len(self._file_tree.get_children())
+                except tk.TclError:
+                    self._file_tree_scroll_top = 0.0
+                    self._file_tree_row_count = 0
+            self._rules_scroll_top = 0.0
+            self._rule_files_scroll_top = 0.0
+            self._rule_files_row_count = 0
+
         page = self.rule_page if use_rules else self.file_page
         for child in page.winfo_children():
             child.destroy()
         if use_rules:
+            self._clear_rule_refs()
             self._build_rules(page)
             self.rule_page.tkraise()
         else:
-            self._rules_scroll_top = 0.0
+            self._clear_file_refs()
             self._build_files(page)
             self.file_page.tkraise()
+
+    def update_output_error(self) -> bool:
+        """Update Step 1 output validation feedback in place without dropping focus."""
+        app = self.app
+        if app.screen != "main" or app.main_step != 0 or app.running or app.cancelled:
+            return False
+        if (
+            self._output_entry is None
+            or self._output_err_lbl is None
+            or self._next_btn is None
+            or not self._output_entry.winfo_exists()
+            or not self._output_err_lbl.winfo_exists()
+            or not self._next_btn.winfo_exists()
+        ):
+            return False
+        has_err = bool(app.output_error)
+        border = BAD if has_err else BD
+        self._output_entry.configure(highlightbackground=border, highlightcolor=border)
+        if has_err:
+            self._output_err_lbl.configure(text=app.output_error, fg=BAD)
+        else:
+            self._output_err_lbl.configure(text=MSG_OUTPUT_PARENT + MSG_OUTPUT_REMEMBER, fg=INK2)
+        can_next = bool(app.files) and not has_err
+        self._next_btn.configure(state=("normal" if can_next else "disabled"))
+        return True
+
+    def update_file_selection(self) -> bool:
+        """Update Step 1 file checkboxes and remove-selected button in place."""
+        app = self.app
+        if app.screen != "main" or app.main_step != 0 or app.running or app.cancelled:
+            return False
+        if (
+            self._file_tree is None
+            or self._file_bar is None
+            or not self._file_tree.winfo_exists()
+            or not self._file_bar.winfo_exists()
+        ):
+            return False
+        tree = self._file_tree
+        if len(tree.get_children()) != len(app.files):
+            return False
+        for index, path in enumerate(app.files):
+            iid = str(index)
+            if not tree.exists(iid):
+                return False
+            mark = "☑" if str(path) in app.file_selected else "☐"
+            if tree.set(iid, "pick") != mark:
+                tree.set(iid, "pick", mark)
+        selected = len(app.file_selected)
+        if selected:
+            label = MSG_REMOVE_SELECTED.format(n=selected)
+            if self._rm_sel_btn is not None and self._rm_sel_btn.winfo_exists():
+                self._rm_sel_btn.configure(text=label)
+                if not self._rm_sel_btn.winfo_manager():
+                    self._rm_sel_btn.pack(side="right", padx=(0, 8), pady=4)
+            else:
+                self._rm_sel_btn = ttk.Button(
+                    self._file_bar,
+                    text=label,
+                    command=app.remove_selected_files,
+                )
+                self._rm_sel_btn.pack(side="right", padx=(0, 8), pady=4)
+        elif self._rm_sel_btn is not None:
+            try:
+                self._rm_sel_btn.destroy()
+            except tk.TclError:
+                pass
+            self._rm_sel_btn = None
+        return True
+
+    def update_rule_toggles(self) -> bool:
+        """Update Step 2 rule checkboxes, counts, action state, and readiness banner in place."""
+        app = self.app
+        if app.screen != "main" or app.main_step != 1 or app.running:
+            return False
+        if (
+            self._rules_canvas is None
+            or self._rule_list_body is None
+            or self._rules_count_lbl is None
+            or self._scan_btn is None
+            or not self._rules_canvas.winfo_exists()
+            or not self._rule_list_body.winfo_exists()
+            or not self._rules_count_lbl.winfo_exists()
+            or not self._scan_btn.winfo_exists()
+        ):
+            return False
+        if len(self._rule_vars) != len(app.ruleset.rules):
+            return False
+
+        for index, rule in enumerate(app.ruleset.rules):
+            var = self._rule_vars.get(index)
+            if var is None:
+                return False
+            if bool(var.get()) != bool(rule.enabled):
+                var.set(bool(rule.enabled))
+            badge_info = self._rule_badge_widgets.get(index)
+            if badge_info is not None:
+                badge_lbl, readiness_state = badge_info
+                if badge_lbl.winfo_exists():
+                    bg, fg = _wordlist_badge_colors(readiness_state, rule.enabled)
+                    badge_lbl.configure(bg=bg, fg=fg)
+        if self._hf_var is not None and bool(self._hf_var.get()) != bool(app.remove_hf):
+            self._hf_var.set(bool(app.remove_hf))
+        if self._water_var is not None and bool(self._water_var.get()) != bool(app.add_watermark):
+            self._water_var.set(bool(app.add_watermark))
+
+        from doc_redactor.gui.result_view import wrap_lines  # noqa: PLC0415 - avoids an import cycle
+
+        measure_small = app.fonts["small"].measure
+        enabled_count = len(app.ruleset.enabled_rules())
+        summary_text = f"已选 {enabled_count} 类。命中文字按规则替换，PDF 位置窄时会先缩小或换成短码，图片用白色遮盖。"
+        self._rules_count_lbl.configure(text="\n".join(wrap_lines(summary_text, 264, measure_small)))
+        self._rules_count_lbl.logical_text = summary_text
+
+        can_go = bool(app.files) and enabled_count > 0 and not app.output_error
+        self._scan_btn.configure(state=("normal" if can_go else "disabled"))
+
+        if enabled_count == 0:
+            if (
+                (self._no_rules_hint_lbl is None or not self._no_rules_hint_lbl.winfo_exists())
+                and self._scan_row is not None
+                and self._scan_row.winfo_exists()
+            ):
+                lbl = tk.Label(
+                    self._scan_row,
+                    text="至少选一类规则",
+                    bg=BG_SURFACE,
+                    fg=INK2,
+                    font=app.fonts["small"],
+                )
+                if self._back_files_lbl is not None and self._back_files_lbl.winfo_exists():
+                    lbl.pack(side="left", padx=8, before=self._back_files_lbl)
+                else:
+                    lbl.pack(side="left", padx=8)
+                self._no_rules_hint_lbl = lbl
+        elif self._no_rules_hint_lbl is not None:
+            try:
+                self._no_rules_hint_lbl.destroy()
+            except tk.TclError:
+                pass
+            self._no_rules_hint_lbl = None
+
+        hint = rescan_hint(
+            from_result=app.from_result,
+            cancelled=app.cancelled,
+            signature_matches=app.signature_matches_memory(),
+            unchecked=app.remembered_unchecks(),
+        )
+        if hint and self._scan_inner is not None and self._scan_inner.winfo_exists():
+            color = WARN if hint.startswith("规则改过了") else INK2
+            prefix = "⚠ " if hint.startswith("规则改过了") else ""
+            if self._rescan_hint_lbl is not None and self._rescan_hint_lbl.winfo_exists():
+                self._rescan_hint_lbl.configure(text=prefix + hint, fg=color)
+            else:
+                self._rescan_hint_lbl = tk.Label(
+                    self._scan_inner,
+                    text=prefix + hint,
+                    bg=BG_SURFACE,
+                    fg=color,
+                    font=app.fonts["small"],
+                    anchor="w",
+                    justify="left",
+                )
+                self._rescan_hint_lbl.pack(fill="x", pady=(4, 0))
+        elif self._rescan_hint_lbl is not None:
+            try:
+                self._rescan_hint_lbl.destroy()
+            except tk.TclError:
+                pass
+            self._rescan_hint_lbl = None
+
+        self._sync_readiness_banner()
+        return True
+
+    def update_scan_progress(self) -> bool:
+        """Update Step 2 scan status cells and progress bar in place while scanning."""
+        app = self.app
+        if not app.running or app.screen != "main":
+            return False
+        if (
+            self._rule_files_tree is None
+            or self._scan_progress_bar is None
+            or self._scan_status_lbl is None
+            or not self._rule_files_tree.winfo_exists()
+            or not self._scan_progress_bar.winfo_exists()
+            or not self._scan_status_lbl.winfo_exists()
+        ):
+            return False
+        tree = self._rule_files_tree
+        if len(tree.get_children()) != len(app.files):
+            return False
+        for index in range(len(app.files)):
+            state = app.file_status[index] if index < len(app.file_status) else "pending"
+            if index < len(self._rule_files_rendered_status) and self._rule_files_rendered_status[index] == state:
+                continue
+            iid = str(index)
+            if not tree.exists(iid):
+                return False
+            icon, text, _color = status_style(state)
+            tag = _STATUS_TAG.get(state, "wait")
+            tree.set(iid, "status", f"{icon} {text}")
+            tree.item(iid, tags=(tag,))
+            if index < len(self._rule_files_rendered_status):
+                self._rule_files_rendered_status[index] = state
+        n = len(app.files) or 1
+        done = sum(1 for state in app.file_status if state in {"scanned", "fail"})
+        current = min(done + 1, n)
+        self._scan_progress_bar.configure(maximum=n, value=done)
+        self._scan_status_lbl.configure(text=f"正在扫描 {current} / {n} 个")
+        return True
 
     def _head(self, parent) -> None:
         head = tk.Frame(parent, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
@@ -90,6 +426,47 @@ class MainView:
         # it does not cover the file list title in the screenshot.
         if getattr(self.app, "pin_step_tip", None) is not None:
             tk.Frame(head, height=26, bg=BG_SURFACE).pack(fill="x")
+
+    def _file_add_notice_bar(self, parent, fonts) -> None:
+        notice = getattr(self.app, "file_add_notice", None)
+        if not notice:
+            return
+        tone, text = notice
+        if tone == "warn":
+            bg, fg, border, icon = WARN_BG, WARN, "#f0c89c", "⚠ "
+        else:
+            bg, fg, border, icon = BG_INSET, INK, LINE2, "ⓘ "
+        bar = tk.Frame(parent, bg=bg, highlightthickness=1, highlightbackground=border)
+        bar.pack(fill="x")
+        inner = tk.Frame(bar, bg=bg)
+        inner.pack(fill="x", padx=12, pady=6)
+        dismiss_cmd = getattr(self.app, "dismiss_file_add_notice", None)
+        btn = ttk.Button(
+            inner,
+            text="知道了",
+            command=dismiss_cmd if dismiss_cmd is not None else self.app.refresh,
+        )
+        btn.pack(side="right", padx=(8, 0))
+        display = icon + text
+        lbl = tk.Label(
+            inner,
+            text=display,
+            bg=bg,
+            fg=fg,
+            font=fonts["small"],
+            anchor="w",
+            justify="left",
+            wraplength=640,
+        )
+        lbl.logical_text = display
+        lbl.pack(side="left", fill="x", expand=True)
+
+        def sync_wrap(event, label=lbl, button=btn) -> None:
+            avail = max(180, event.width - button.winfo_reqwidth() - 16)
+            if int(float(label.cget("wraplength") or 0)) != avail:
+                label.configure(wraplength=avail)
+
+        inner.bind("<Configure>", sync_wrap)
 
     def _build_files(self, parent) -> None:
         app = self.app
@@ -109,6 +486,7 @@ class MainView:
                 anchor="w",
             ).pack(side="left")
             ttk.Button(inner, text="知道了", command=app.dismiss_first_run).pack(side="right")
+        self._file_add_notice_bar(parent, fonts)
         body = tk.Frame(parent, bg=BG_PAGE)
         pane = tk.Frame(body, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
         pane.pack(fill="both", expand=True)
@@ -118,6 +496,16 @@ class MainView:
             self._file_picker(pane, fonts)
         self._file_foot(parent, fonts)
         body.pack(fill="both", expand=True, padx=12, pady=8)
+        if (
+            self._file_tree is not None
+            and self._file_tree_scroll_top > 0.0
+            and len(app.files) == self._file_tree_row_count
+        ):
+            tree = self._file_tree
+            pos = self._file_tree_scroll_top
+            tree.update_idletasks()
+            tree.yview_moveto(pos)
+            tree.after_idle(lambda t=tree, p=pos: _restore_tree_yview(t, p))
 
     def _empty_drop(self, parent, fonts) -> None:
         wrap = tk.Frame(parent, bg=BG_INSET)
@@ -151,18 +539,21 @@ class MainView:
         app = self.app
         bar = tk.Frame(parent, bg=BG_INSET)
         bar.pack(fill="x")
-        tk.Label(bar, text=f"已添加 {len(app.files)} 个文件", bg=BG_INSET, fg=INK, font=fonts["small"]).pack(
-            side="left", padx=10, pady=5
-        )
+        self._file_bar = bar
+        self._file_count_lbl = tk.Label(bar, text=f"已添加 {len(app.files)} 个文件", bg=BG_INSET, fg=INK, font=fonts["small"])
+        self._file_count_lbl.pack(side="left", padx=10, pady=5)
         ttk.Button(bar, text="清空", command=app.clear_files).pack(side="right", padx=8, pady=4)
         ttk.Button(bar, text="添加文件…", command=app.browse_files).pack(side="right", pady=4)
         selected = len(app.file_selected)
         if selected:
-            ttk.Button(
+            self._rm_sel_btn = ttk.Button(
                 bar,
                 text=MSG_REMOVE_SELECTED.format(n=selected),
                 command=app.remove_selected_files,
-            ).pack(side="right", padx=(0, 8), pady=4)
+            )
+            self._rm_sel_btn.pack(side="right", padx=(0, 8), pady=4)
+        else:
+            self._rm_sel_btn = None
         columns = ("pick", "name", "type", "size", "act")
         tree = ttk.Treeview(parent, columns=columns, show="headings", selectmode="browse")
         tree.heading("pick", text="选")
@@ -185,6 +576,7 @@ class MainView:
                 values=(mark, path.name, _type_label(path.suffix), size, "移除"),
             )
         tree.pack(fill="both", expand=True)
+        self._file_tree = tree
 
         def on_click(event):
             row = tree.identify_row(event.y)
@@ -220,13 +612,16 @@ class MainView:
         if not app.files:
             tk.Label(actions, text="先添加文件", bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(anchor="e", pady=(0, 4))
         can_next = bool(app.files) and not app.output_error
-        ttk.Button(
+        next_btn = ttk.Button(
             actions,
             text="下一步：选规则",
             style="Primary.TButton",
             command=app.go_rules_step,
             state=("normal" if can_next else "disabled"),
-        ).pack(anchor="e")
+        )
+        next_btn.pack(anchor="e")
+        self._next_btn = next_btn
+
         row = tk.Frame(left, bg=BG_SURFACE)
         row.pack(fill="x")
         tk.Label(row, text="输出到", bg=BG_SURFACE, fg=INK2, font=fonts["small"], width=8, anchor="w").pack(side="left")
@@ -237,10 +632,31 @@ class MainView:
             relief="solid",
             bd=1,
             highlightthickness=1,
-            highlightbackground="#cb2f39" if app.output_error else BD,
-            highlightcolor="#cb2f39" if app.output_error else BD,
+            highlightbackground=BAD if app.output_error else BD,
+            highlightcolor=BAD if app.output_error else BD,
         )
         entry.pack(side="left", fill="x", expand=True, padx=8)
+        self._output_entry = entry
+
+        def on_output_var_write(*_args) -> None:
+            if self._output_entry is None or not self._output_entry.winfo_exists():
+                return
+            if app.shoot and app.output_var.get() == _DEMO_OUTPUT_DIR:
+                return
+            if hasattr(app, "schedule_output_check"):
+                app.schedule_output_check()
+
+        def on_output_commit(_event=None) -> None:
+            if app.shoot and app.output_var.get() == _DEMO_OUTPUT_DIR:
+                return
+            if hasattr(app, "validate_output_now"):
+                app.validate_output_now()
+
+        self._detach_output_trace()
+        self._output_trace_id = app.output_var.trace_add("write", on_output_var_write)
+        entry.bind("<FocusOut>", on_output_commit)
+        entry.bind("<Return>", on_output_commit)
+
         ttk.Button(row, text="更改…", command=app.browse_output).pack(side="left")
         prefix_row = tk.Frame(left, bg=BG_SURFACE)
         prefix_row.pack(fill="x", pady=(6, 0))
@@ -267,20 +683,22 @@ class MainView:
 
         prefix_entry.bind("<FocusOut>", on_prefix_focus_out)
         if app.output_error:
-            tk.Label(left, text=app.output_error, bg=BG_SURFACE, fg="#cb2f39", font=fonts["small"], anchor="w").pack(
-                fill="x", pady=(4, 0)
-            )
+            out_lbl = tk.Label(left, text=app.output_error, bg=BG_SURFACE, fg=BAD, font=fonts["small"], anchor="w")
+            out_lbl.pack(fill="x", pady=(4, 0))
         else:
-            tk.Label(
+            out_lbl = tk.Label(
                 left,
                 text=MSG_OUTPUT_PARENT + MSG_OUTPUT_REMEMBER,
                 bg=BG_SURFACE,
                 fg=INK2,
                 font=fonts["small"],
                 anchor="w",
-            ).pack(fill="x", pady=(2, 0))
+            )
+            out_lbl.pack(fill="x", pady=(2, 0))
+        self._output_err_lbl = out_lbl
+
         prefix_msg = app.prefix_notice or MSG_PREFIX_HINT
-        prefix_color = "#cb2f39" if app.prefix_notice else INK2
+        prefix_color = BAD if app.prefix_notice else INK2
         hint = tk.Label(
             left,
             text=prefix_msg,
@@ -296,6 +714,7 @@ class MainView:
         fonts = app.fonts
         running = app.running
         self._head(parent)
+        self._file_add_notice_bar(parent, fonts)
         self._scan_actions(parent, fonts, running)
         body = tk.Frame(parent, bg=BG_PAGE)
         body.pack(fill="both", expand=True, padx=12, pady=8)
@@ -327,23 +746,37 @@ class MainView:
         tree.column("size", width=70, stretch=False, anchor="e")
         tree.column("status", width=90, stretch=False)
         tree.tag_configure("ok", foreground="#008035")
-        tree.tag_configure("bad", foreground="#cb2f39")
+        tree.tag_configure("bad", foreground=BAD)
         tree.tag_configure("wait", foreground="#62656b")
         tree.tag_configure("run", foreground="#1f2124")
-        tree.tag_configure("cx", foreground="#c04700")
+        tree.tag_configure("cx", foreground=WARN)
+        rendered: list[str] = []
         for index, path in enumerate(app.files):
             size = app.file_sizes[index] if index < len(app.file_sizes) else ""
             state = app.file_status[index] if index < len(app.file_status) else "pending"
             icon, text, _color = status_style(state)
-            tag = {"pending": "wait", "running": "run", "scanned": "ok", "fail": "bad", "cancelled": "cx"}.get(
-                state, "wait"
+            tag = _STATUS_TAG.get(state, "wait")
+            tree.insert(
+                "",
+                "end",
+                iid=str(index),
+                values=(path.name, _type_label(path.suffix), size, f"{icon} {text}"),
+                tags=(tag,),
             )
-            tree.insert("", "end", values=(path.name, _type_label(path.suffix), size, f"{icon} {text}"), tags=(tag,))
+            rendered.append(state)
         tree.pack(fill="both", expand=True)
+        self._rule_files_tree = tree
+        self._rule_files_rendered_status = rendered
+        if self._rule_files_scroll_top > 0.0 and len(app.files) == self._rule_files_row_count:
+            pos = self._rule_files_scroll_top
+            tree.update_idletasks()
+            tree.yview_moveto(pos)
+            tree.after_idle(lambda t=tree, p=pos: _restore_tree_yview(t, p))
         if app.dnd_ok and not running:
             app.bind_drop(tree)
 
     def _rules_pane(self, parent, fonts, running: bool) -> None:
+        self._rules_pane_parent = parent
         head = tk.Frame(parent, bg=BG_INSET)
         head.pack(fill="x")
         tk.Label(head, text="要遮哪些内容", bg=BG_INSET, fg=INK2, font=fonts["small"]).pack(
@@ -352,16 +785,21 @@ class MainView:
         measure_small = fonts["small"].measure
         issues = scan_readiness_issues(self.app.ruleset.rules)
         if issues and not running:
-            self._readiness_banner(parent, issues, fonts, measure_small)
+            self._readiness_frame = self._readiness_banner(parent, issues, fonts, measure_small)
+        else:
+            self._readiness_frame = None
 
         scroll_host = tk.Frame(parent, bg=BG_SURFACE)
         scroll_host.pack(fill="both", expand=True)
+        self._scroll_host = scroll_host
         viewport = tk.Canvas(scroll_host, height=1, width=276, bg=BG_SURFACE, highlightthickness=0)
         scrollbar = ttk.Scrollbar(scroll_host, orient="vertical", command=viewport.yview)
         scrollbar.pack(side="right", fill="y")
         viewport.pack(side="left", fill="both", expand=True, padx=(10, 4), pady=8)
         body = tk.Frame(viewport, bg=BG_SURFACE)
         window_id = viewport.create_window(0, 0, anchor="nw", window=body)
+        self._rules_canvas = viewport
+        self._rule_list_body = body
         self._rule_options(body, fonts, running, measure_small)
 
         def update_scrollregion() -> None:
@@ -415,7 +853,7 @@ class MainView:
             child.bindtags((str(viewport), *child.bindtags()))
             children.extend(child.winfo_children())
 
-    def _readiness_banner(self, parent, issues, fonts, measure_small) -> None:
+    def _readiness_banner(self, parent, issues, fonts, measure_small, *, before=None) -> tk.Frame:
         from doc_redactor.gui.result_view import wrap_lines  # noqa: PLC0415 - avoids an import cycle
 
         banner = tk.Frame(
@@ -424,7 +862,10 @@ class MainView:
             highlightthickness=1,
             highlightbackground="#f0c89c",
         )
-        banner.pack(fill="x", padx=10, pady=(8, 0))
+        pack_kw = {"fill": "x", "padx": 10, "pady": (8, 0)}
+        if before is not None:
+            pack_kw["before"] = before
+        banner.pack(**pack_kw)
         inner = tk.Frame(banner, bg=BADGE_WARN_BG)
         inner.pack(fill="x", padx=8, pady=6)
 
@@ -444,12 +885,13 @@ class MainView:
         row = tk.Frame(inner, bg=BADGE_WARN_BG)
         row.pack(fill="x", pady=(4, 0))
         first_name = issues[0].rule_name
-        ttk.Button(
+        btn = ttk.Button(
             row,
             text="去填词",
             width=0,
             command=lambda name=first_name: self.app.edit_rule_by_name(name, return_to_main=True),
-        ).pack(side="right", padx=(6, 0))
+        )
+        btn.pack(side="right", padx=(6, 0))
 
         shown_names = "、".join(issue.rule_name for issue in issues[:3])
         if len(issues) > 3:
@@ -466,6 +908,66 @@ class MainView:
         )
         detail_label.logical_text = detail
         detail_label.pack(side="left", fill="x", expand=True)
+
+        self._readiness_title_lbl = title_label
+        self._readiness_detail_lbl = detail_label
+        self._readiness_btn = btn
+        return banner
+
+    def _sync_readiness_banner(self) -> None:
+        from doc_redactor.gui.result_view import wrap_lines  # noqa: PLC0415 - avoids an import cycle
+
+        app = self.app
+        issues = scan_readiness_issues(app.ruleset.rules)
+        if not issues or app.running:
+            if self._readiness_frame is not None:
+                try:
+                    self._readiness_frame.destroy()
+                except tk.TclError:
+                    pass
+                self._readiness_frame = None
+                self._readiness_title_lbl = None
+                self._readiness_detail_lbl = None
+                self._readiness_btn = None
+            return
+        measure_small = app.fonts["small"].measure
+        if (
+            self._readiness_frame is not None
+            and self._readiness_frame.winfo_exists()
+            and self._readiness_title_lbl is not None
+            and self._readiness_title_lbl.winfo_exists()
+            and self._readiness_detail_lbl is not None
+            and self._readiness_detail_lbl.winfo_exists()
+            and self._readiness_btn is not None
+            and self._readiness_btn.winfo_exists()
+        ):
+            title = f"⚠ {len(issues)} 项词表待填真实内容（不拦扫描）"
+            self._readiness_title_lbl.configure(text="\n".join(wrap_lines(title, 260, measure_small)))
+            self._readiness_title_lbl.logical_text = title
+            shown_names = "、".join(issue.rule_name for issue in issues[:3])
+            if len(issues) > 3:
+                shown_names += f" 等 {len(issues)} 项"
+            detail = f"涉及：{shown_names}"
+            self._readiness_detail_lbl.configure(text="\n".join(wrap_lines(detail, 196, measure_small)))
+            self._readiness_detail_lbl.logical_text = detail
+            first_name = issues[0].rule_name
+            self._readiness_btn.configure(
+                command=lambda name=first_name: self.app.edit_rule_by_name(name, return_to_main=True)
+            )
+            return
+        if (
+            self._rules_pane_parent is not None
+            and self._rules_pane_parent.winfo_exists()
+            and self._scroll_host is not None
+            and self._scroll_host.winfo_exists()
+        ):
+            self._readiness_frame = self._readiness_banner(
+                self._rules_pane_parent,
+                issues,
+                app.fonts,
+                measure_small,
+                before=self._scroll_host,
+            )
 
     def _section_header(self, parent, title: str, *, bg: str, fg: str, fonts, top_pad: int = 0) -> None:
         bar = tk.Frame(parent, bg=bg)
@@ -496,6 +998,7 @@ class MainView:
             command=lambda name=rule.name: self.app.edit_rule_by_name(name, return_to_main=True),
         ).pack(side="right", padx=(4, 0))
         var = tk.BooleanVar(value=rule.enabled)
+        self._rule_vars[index] = var
         ttk.Checkbutton(
             top,
             text=rule.name,
@@ -508,25 +1011,18 @@ class MainView:
         meta.pack(fill="x", padx=(22, 0), pady=(1, 0))
         if readiness.state == READY_EMPTY:
             badge_text = "⚠ 待填词"
-            badge_bg = BADGE_WARN_BG if rule.enabled else BG_INSET
-            badge_fg = BADGE_WARN_FG if rule.enabled else INK2
             detail_text = ""
         elif readiness.state == READY_SAMPLE:
             badge_text = "⚠ 示例词"
-            badge_bg = BADGE_WARN_BG if rule.enabled else BG_INSET
-            badge_fg = BADGE_WARN_FG if rule.enabled else INK2
             detail_text = f"当前：{rule.terms[0]}" if rule.terms else ""
         elif readiness.state == READY_OK:
             badge_text = f"{len(rule.terms)} 个词"
-            badge_bg = BADGE_WORDLIST_BG if rule.enabled else BG_INSET
-            badge_fg = BADGE_WORDLIST_FG if rule.enabled else INK2
             detail_text = rule.terms[0] if rule.terms else ""
         else:
             badge_text = f"{len(rule.terms)} 个词"
-            badge_bg = BG_INSET
-            badge_fg = INK2
             detail_text = ""
-        tk.Label(
+        badge_bg, badge_fg = _wordlist_badge_colors(readiness.state, rule.enabled)
+        badge_lbl = tk.Label(
             meta,
             text=badge_text,
             bg=badge_bg,
@@ -534,7 +1030,9 @@ class MainView:
             font=fonts["small"],
             padx=5,
             pady=1,
-        ).pack(side="left")
+        )
+        badge_lbl.pack(side="left")
+        self._rule_badge_widgets[index] = (badge_lbl, readiness.state)
         if detail_text:
             tk.Label(
                 meta,
@@ -549,6 +1047,7 @@ class MainView:
         row = tk.Frame(parent, bg=BG_SURFACE)
         row.pack(fill="x", pady=2)
         var = tk.BooleanVar(value=rule.enabled)
+        self._rule_vars[index] = var
         ttk.Checkbutton(
             row,
             text=rule.name,
@@ -569,6 +1068,8 @@ class MainView:
 
     def _rule_options(self, body, fonts, running: bool, measure_small) -> None:
         state = "disabled" if running else "normal"
+        self._rule_vars = {}
+        self._rule_badge_widgets = {}
         wordlist_items = []
         other_items = []
         for index, rule in enumerate(self.app.ruleset.rules):
@@ -605,6 +1106,7 @@ class MainView:
         # 「去掉页眉页脚」: its own line under the rule list, not a rule (方案.md 2.11).
         tk.Frame(body, bg=LINE2, height=1).pack(fill="x", pady=(8, 6))
         hf_var = tk.BooleanVar(value=self.app.remove_hf)
+        self._hf_var = hf_var
         ttk.Checkbutton(
             body,
             text=hf_text.BOX,
@@ -620,6 +1122,7 @@ class MainView:
         hint.logical_text = hf_text.BOX_HINT
         hint.pack(anchor="w", padx=(20, 0))
         water_var = tk.BooleanVar(value=self.app.add_watermark)
+        self._water_var = water_var
         ttk.Checkbutton(
             body,
             text="在页顶标注处理结果",
@@ -646,23 +1149,32 @@ class MainView:
         )
         summary_label.logical_text = summary_text
         summary_label.pack(anchor="w", pady=(10, 8))
+        self._rules_count_lbl = summary_label
         ttk.Button(body, text="规则设置…", command=self.app.show_rules, state=state).pack(anchor="w", pady=(0, 4))
 
     def _scan_actions(self, parent, fonts, running: bool) -> None:
         app = self.app
         inner, actions = action_footer(parent)
+        self._scan_inner = inner
         if running:
             n = len(app.files) or 1
             done = sum(1 for state in app.file_status if state in {"scanned", "fail"})
             current = min(done + 1, n)
-            tk.Label(inner, text=f"正在扫描 {current} / {n} 个", bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(
-                side="left"
+            self._scan_status_lbl = tk.Label(
+                inner, text=f"正在扫描 {current} / {n} 个", bg=BG_SURFACE, fg=INK2, font=fonts["small"]
             )
+            self._scan_status_lbl.pack(side="left")
             ttk.Button(actions, text="取消", command=app.cancel_scan).pack(side="right", fill="y")
-            ttk.Progressbar(inner, mode="determinate", maximum=n, value=done).pack(
-                side="left", fill="x", expand=True, padx=10
-            )
+            self._scan_progress_bar = ttk.Progressbar(inner, mode="determinate", maximum=n, value=done)
+            self._scan_progress_bar.pack(side="left", fill="x", expand=True, padx=10)
+            self._scan_btn = None
+            self._scan_row = None
+            self._back_files_lbl = None
+            self._no_rules_hint_lbl = None
+            self._rescan_hint_lbl = None
             return
+        self._scan_status_lbl = None
+        self._scan_progress_bar = None
         hint = rescan_hint(
             from_result=app.from_result,
             cancelled=app.cancelled,
@@ -671,26 +1183,59 @@ class MainView:
         )
         row = tk.Frame(inner, bg=BG_SURFACE)
         row.pack(fill="x")
+        self._scan_row = row
         can_go = bool(app.files) and bool(app.ruleset.enabled_rules()) and not app.output_error
         label = "重新扫描" if (app.cancelled or app.from_result) else "开始扫描"
-        ttk.Button(
+        scan_btn = ttk.Button(
             actions,
             text=label,
             style="Primary.TButton",
             command=app.start_scan,
             state=("normal" if can_go else "disabled"),
-        ).pack(side="right", fill="y")
+        )
+        scan_btn.pack(side="right", fill="y")
+        self._scan_btn = scan_btn
         if not app.ruleset.enabled_rules():
-            tk.Label(row, text="至少选一类规则", bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(side="left", padx=8)
+            self._no_rules_hint_lbl = tk.Label(
+                row, text="至少选一类规则", bg=BG_SURFACE, fg=INK2, font=fonts["small"]
+            )
+            self._no_rules_hint_lbl.pack(side="left", padx=8)
+        else:
+            self._no_rules_hint_lbl = None
         ttk.Button(actions, text="‹ 返回选文件", command=app.back_to_files).pack(side="right", padx=(0, 8))
-        tk.Label(row, text=MSG_BACK_FILES, bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(side="left", padx=8)
+        self._back_files_lbl = tk.Label(row, text=MSG_BACK_FILES, bg=BG_SURFACE, fg=INK2, font=fonts["small"])
+        self._back_files_lbl.pack(side="left", padx=8)
         if app.cancelled:
-            tk.Label(row, text=MSG_CANCEL, bg=BG_SURFACE, fg="#c04700", font=fonts["small"]).pack(side="left", padx=(4, 0))
+            tk.Label(row, text=MSG_CANCEL, bg=BG_SURFACE, fg=WARN, font=fonts["small"]).pack(side="left", padx=(4, 0))
             tk.Label(row, text=MSG_CANCEL_EXTRA, bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(side="left", padx=8)
+        if app.output_error:
+            err_row = tk.Frame(inner, bg=BG_SURFACE)
+            err_row.pack(fill="x", pady=(4, 0))
+            fix_btn = ttk.Button(err_row, text="返回改输出目录", width=0, command=app.back_to_files)
+            fix_btn.pack(side="right", padx=(8, 0))
+            err_lbl = tk.Label(
+                err_row,
+                text=app.output_error,
+                bg=BG_SURFACE,
+                fg=BAD,
+                font=fonts["small"],
+                anchor="w",
+                justify="left",
+                wraplength=520,
+            )
+            err_lbl.logical_text = app.output_error
+            err_lbl.pack(side="left", fill="x", expand=True)
+
+            def sync_err_wrap(event, lbl=err_lbl, btn=fix_btn) -> None:
+                avail = max(160, event.width - btn.winfo_reqwidth() - 16)
+                if int(float(lbl.cget("wraplength") or 0)) != avail:
+                    lbl.configure(wraplength=avail)
+
+            err_row.bind("<Configure>", sync_err_wrap)
         if hint:
-            color = "#c04700" if hint.startswith("规则改过了") else INK2
+            color = WARN if hint.startswith("规则改过了") else INK2
             prefix = "⚠ " if hint.startswith("规则改过了") else ""
-            tk.Label(
+            self._rescan_hint_lbl = tk.Label(
                 inner,
                 text=prefix + hint,
                 bg=BG_SURFACE,
@@ -698,7 +1243,28 @@ class MainView:
                 font=fonts["small"],
                 anchor="w",
                 justify="left",
-            ).pack(fill="x", pady=(4, 0))
+            )
+            self._rescan_hint_lbl.pack(fill="x", pady=(4, 0))
+        else:
+            self._rescan_hint_lbl = None
+
+
+def _restore_tree_yview(tree: ttk.Treeview, pos: float) -> None:
+    try:
+        if tree.winfo_exists():
+            tree.yview_moveto(pos)
+    except tk.TclError:
+        pass
+
+
+def _wordlist_badge_colors(readiness_state: str, enabled: bool) -> tuple[str, str]:
+    if not enabled:
+        return BG_INSET, INK2
+    if readiness_state in {READY_EMPTY, READY_SAMPLE}:
+        return BADGE_WARN_BG, BADGE_WARN_FG
+    if readiness_state == READY_OK:
+        return BADGE_WORDLIST_BG, BADGE_WORDLIST_FG
+    return BG_INSET, INK2
 
 
 def _ellipsize(text: str, max_px: int, measure) -> str:
