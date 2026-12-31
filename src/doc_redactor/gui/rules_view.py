@@ -42,7 +42,9 @@ from doc_redactor.persist import (
     MSG_SAVE_FAIL,
 )
 from doc_redactor.ruleset import (
+    CAP_BUILTIN_LOCKED,
     CAP_DETECTOR,
+    CAP_WORDLIST,
     DETECTOR_REPLACEMENT_TEXT,
     DUP_OVERWRITE,
     DUP_RENAME,
@@ -59,6 +61,44 @@ from doc_redactor.ruleset import (
     library_main_items,
     rule_capability,
     rule_readiness,
+)
+
+try:
+    from doc_redactor.gui.theme import save_failed_banner
+except ImportError:  # Fallback before theme.save_failed_banner merges
+
+    def save_failed_banner(parent, app):
+        if not getattr(app, "save_failed", False):
+            return None
+        fail = tk.Frame(parent, bg=WARN_BG)
+        fail.pack(fill="x")
+        row = tk.Frame(fail, bg=WARN_BG)
+        row.pack(fill="x", padx=12, pady=6)
+        tk.Label(
+            row,
+            text="⚠ " + MSG_SAVE_FAIL,
+            bg=WARN_BG,
+            fg=WARN,
+            font=app.fonts["small"],
+            anchor="w",
+            wraplength=560,
+            justify="left",
+        ).pack(side="left", fill="x", expand=True)
+        export_cmd = getattr(app, "export_rules_dialog", None)
+        if callable(export_cmd):
+            ttk.Button(row, text="导出…", command=export_cmd).pack(side="right")
+        open_cmd = getattr(app, "open_settings_location", None)
+        if callable(open_cmd):
+            ttk.Button(row, text=MSG_OPEN_DIR, command=open_cmd).pack(side="right", padx=6)
+        return fail
+
+
+_LIST_FILTERS: tuple[tuple[str, str], ...] = (
+    ("all", "全部"),
+    ("enabled", "已启用"),
+    ("attention", "待完善"),
+    ("wordlist", "业务词表"),
+    ("builtin", "系统内置"),
 )
 
 _LIST_LEGEND = (
@@ -318,6 +358,7 @@ class RulesView:
         self.app = app
         self.frame = ttk.Frame(app.container)
         self._eval_job = None
+        self._pending_eval = None
         self._test = None
         self._msg = None
         self._more_menu = None
@@ -325,7 +366,14 @@ class RulesView:
         self._rules_tree = None
         self._lib_tree = None
         self._words_tree = None
+        self._import_tree = None
         self._list_summary_lbl = None
+        self._list_filter: str = "all"
+        self._list_query: str = ""
+        self._list_search_var = None
+        self._list_search_entry = None
+        self._words_search_var = None
+        self._words_search_entry = None
         self._menu_gap = None
         self._menu_pane = None
         self._placing_menu = False
@@ -339,12 +387,57 @@ class RulesView:
     def register_flush(self, callback) -> None:
         self._flush_callbacks.append(callback)
 
+    def schedule_eval(self, callback, delay_ms: int = 150) -> None:
+        """Debounce live editor evaluation by ``delay_ms`` milliseconds."""
+        self._cancel_eval_job()
+        self._pending_eval = callback
+
+        def _fire() -> None:
+            self._eval_job = None
+            cb = self._pending_eval
+            self._pending_eval = None
+            if callable(cb):
+                try:
+                    cb()
+                except tk.TclError:
+                    pass
+
+        self._eval_job = self.app.root.after(delay_ms, _fire)
+
+    def _cancel_eval_job(self) -> None:
+        if self._eval_job is not None:
+            try:
+                self.app.root.after_cancel(self._eval_job)
+            except tk.TclError:
+                pass
+            self._eval_job = None
+        self._pending_eval = None
+
+    def flush_eval(self) -> bool:
+        """Execute any pending debounced editor evaluation immediately."""
+        cb = self._pending_eval
+        if self._eval_job is not None:
+            try:
+                self.app.root.after_cancel(self._eval_job)
+            except tk.TclError:
+                pass
+            self._eval_job = None
+        self._pending_eval = None
+        if callable(cb):
+            try:
+                cb()
+            except tk.TclError:
+                pass
+            return True
+        return False
+
     def flush_pending_edits(self) -> None:
         for cb in list(self._flush_callbacks):
             try:
                 cb()
             except tk.TclError:
                 pass
+        self.flush_eval()
 
     def _capture_scroll(self) -> None:
         for key, tree in (
@@ -410,12 +503,7 @@ class RulesView:
         self.frame.pack_forget()
 
     def _cancel_jobs(self) -> None:
-        if self._eval_job is not None:
-            try:
-                self.app.root.after_cancel(self._eval_job)
-            except tk.TclError:
-                pass
-            self._eval_job = None
+        self._cancel_eval_job()
 
     def refresh(self) -> None:
         self.flush_pending_edits()
@@ -427,7 +515,12 @@ class RulesView:
         self._rules_tree = None
         self._lib_tree = None
         self._words_tree = None
+        self._import_tree = None
         self._list_summary_lbl = None
+        self._list_search_var = None
+        self._list_search_entry = None
+        self._words_search_var = None
+        self._words_search_entry = None
         self._more_btn = None
         self._menu_gap = None
         self._menu_pane = None
@@ -460,23 +553,7 @@ class RulesView:
         inner = tk.Frame(head, bg=BG_SURFACE)
         inner.pack(fill="x", padx=12, pady=8)
         tk.Label(inner, text=title, bg=BG_SURFACE, fg=INK, font=fonts["title"]).pack(side="left", padx=12)
-        if self.app.save_failed and self.app.rules_page == "list":
-            fail = tk.Frame(self.frame, bg=WARN_BG)
-            fail.pack(fill="x")
-            row = tk.Frame(fail, bg=WARN_BG)
-            row.pack(fill="x", padx=12, pady=6)
-            tk.Label(
-                row,
-                text="⚠ " + MSG_SAVE_FAIL,
-                bg=WARN_BG,
-                fg=WARN,
-                font=fonts["small"],
-                anchor="w",
-                wraplength=560,
-                justify="left",
-            ).pack(side="left", fill="x", expand=True)
-            ttk.Button(row, text="导出…", command=self.app.export_rules_dialog).pack(side="right")
-            ttk.Button(row, text=MSG_OPEN_DIR, command=self.app.open_settings_location).pack(side="right", padx=6)
+        save_failed_banner(self.frame, self.app)
         label = self.app.ruleset.undo_label()
         if label and self.app.rules_page == "list":
             ttk.Button(inner, text="撤销", command=self.app.undo_rules).pack(side="right")
@@ -561,6 +638,19 @@ class RulesView:
         pane_wrap.pack(fill="both", expand=True)
         self._menu_pane = pane_wrap
 
+        prev_ctx = self._tree_context.get("list")
+        if prev_ctx is not None and prev_ctx != id(self.app.ruleset):
+            self._list_filter = "all"
+            self._list_query = ""
+
+        # Compact filter pills + search box (UX-11)
+        filter_bar = tk.Frame(pane_wrap, bg=BG_PAGE)
+        filter_bar.pack(fill="x", pady=(0, 6))
+        pill_buttons: dict[str, ttk.Button] = {}
+        search_var = tk.StringVar(value=self._list_query)
+        self._vars.append(search_var)
+        self._list_search_var = search_var
+
         # Compact 1-line mutability legend strip (moves down with the table when menu opens)
         legend_bar = tk.Frame(pane_wrap, bg=BG_INSET, highlightthickness=1, highlightbackground=LINE)
         legend_bar.pack(fill="x", pady=(0, 6))
@@ -576,6 +666,7 @@ class RulesView:
         pane.pack(fill="both", expand=True)
 
         if not self.app.ruleset.rules:
+            filter_bar.pack_forget()
             wrap = tk.Frame(pane, bg=BG_SURFACE)
             wrap.place(relx=0.5, rely=0.5, anchor="center")
             tk.Label(wrap, text="＋", bg=BG_SURFACE, fg=MUTED, font=fonts["title"]).pack()
@@ -594,8 +685,21 @@ class RulesView:
             )
             ttk.Button(row_btns, text="从常用规则库添加", command=self.app.show_library).pack(side="left", padx=4)
         else:
+            tree_holder = tk.Frame(pane, bg=BG_SURFACE)
+            tree_holder.pack(fill="both", expand=True)
+            empty_filter = tk.Frame(pane, bg=BG_SURFACE)
+            empty_inner = tk.Frame(empty_filter, bg=BG_SURFACE)
+            empty_inner.place(relx=0.5, rely=0.5, anchor="center")
+            tk.Label(
+                empty_inner,
+                text="没有符合条件的规则",
+                bg=BG_SURFACE,
+                fg=INK,
+                font=fonts["bold"],
+            ).pack(pady=(0, 8))
+
             tree = ttk.Treeview(
-                pane,
+                tree_holder,
                 columns=("on", "name", "kind", "ex", "repl", "act"),
                 show="headings",
                 selectmode="browse",
@@ -619,20 +723,86 @@ class RulesView:
             tree.tag_configure("warn", foreground=WARN, background=WARN_BG)
             tree.tag_configure("off", foreground=MUTED)
 
-            for i, rule in enumerate(self.app.ruleset.rules):
-                values, row_tag = self._rule_row_data(i, rule)
-                tree.insert(
-                    "",
-                    "end",
-                    iid=str(i),
-                    values=values,
-                    tags=(row_tag,),
-                )
-
-            vsb = ttk.Scrollbar(pane, orient="vertical", command=tree.yview)
+            vsb = ttk.Scrollbar(tree_holder, orient="vertical", command=tree.yview)
             tree.configure(yscrollcommand=vsb.set)
             vsb.pack(side="right", fill="y")
             tree.pack(side="left", fill="both", expand=True)
+
+            def _sync_filter_pills() -> None:
+                for key, btn in pill_buttons.items():
+                    btn.configure(style=("Primary.TButton" if key == self._list_filter else "TButton"))
+
+            def _populate_rules_tree() -> None:
+                if not tree.winfo_exists():
+                    return
+                self._list_query = search_var.get()
+                matched = [
+                    (i, rule)
+                    for i, rule in enumerate(self.app.ruleset.rules)
+                    if self._rule_matches_filter(rule)
+                ]
+                tree.delete(*tree.get_children())
+                if not matched:
+                    if tree_holder.winfo_manager():
+                        tree_holder.pack_forget()
+                    if not empty_filter.winfo_manager():
+                        empty_filter.pack(fill="both", expand=True)
+                else:
+                    if empty_filter.winfo_manager():
+                        empty_filter.pack_forget()
+                    if not tree_holder.winfo_manager():
+                        tree_holder.pack(fill="both", expand=True)
+                    for i, rule in matched:
+                        values, row_tag = self._rule_row_data(i, rule)
+                        tree.insert(
+                            "",
+                            "end",
+                            iid=str(i),
+                            values=values,
+                            tags=(row_tag,),
+                        )
+                self._update_list_summary(shown=len(matched))
+
+            def _select_filter(key: str) -> None:
+                if self._list_filter == key:
+                    return
+                self._list_filter = key
+                _sync_filter_pills()
+                _populate_rules_tree()
+
+            def _clear_filters() -> None:
+                self._list_filter = "all"
+                self._list_query = ""
+                if search_var.get() != "":
+                    search_var.set("")
+                _sync_filter_pills()
+                _populate_rules_tree()
+
+            ttk.Button(empty_inner, text="清空筛选", command=_clear_filters).pack()
+
+            for key, label in _LIST_FILTERS:
+                btn = ttk.Button(
+                    filter_bar,
+                    text=label,
+                    style=("Primary.TButton" if key == self._list_filter else "TButton"),
+                    command=lambda k=key: _select_filter(k),
+                )
+                btn.pack(side="left", padx=(0, 4))
+                pill_buttons[key] = btn
+
+            search_entry = ttk.Entry(filter_bar, textvariable=search_var, width=18)
+            search_entry.pack(side="right")
+            self._list_search_entry = search_entry
+            tk.Label(
+                filter_bar,
+                text="搜规则名…",
+                bg=BG_PAGE,
+                fg=INK2,
+                font=fonts["small"],
+            ).pack(side="right", padx=(8, 4))
+            search_var.trace_add("write", lambda *_: _populate_rules_tree())
+
+            _populate_rules_tree()
             self._restore_scroll("list", tree, context_id=id(self.app.ruleset))
 
             def on_click(event):
@@ -657,14 +827,26 @@ class RulesView:
                         return
                     primary_w = fonts["small"].measure(cap.action_primary)
                     gap_w = fonts["small"].measure("   ")
-                    split_offset = max(18, min(6 + primary_w + gap_w // 2, max(18, bbox[2] - 24)))
+                    del_w = fonts["small"].measure("删除")
+                    cell_pad = 4
+                    split_offset = min(cell_pad + primary_w + gap_w // 2, max(12, bbox[2] - del_w - 2))
                     if event.x < bbox[0] + split_offset:
                         self.app.edit_rule(index)
                     else:
                         self.app.delete_rule(index)
 
+            def on_double_click(event):
+                col = tree.identify_column(event.x)
+                if col in ("#1", "#6"):
+                    return "break"
+                row_id = tree.identify_row(event.y)
+                if not row_id:
+                    return None
+                self._edit_selected(tree)
+                return None
+
             tree.bind("<Button-1>", on_click)
-            tree.bind("<Double-1>", lambda _e: self._edit_selected(tree))
+            tree.bind("<Double-1>", on_double_click)
 
         tk.Label(
             body,
@@ -674,6 +856,39 @@ class RulesView:
             font=fonts["small"],
             anchor="w",
         ).pack(fill="x", anchor="w", pady=(6, 0))
+
+    def _rule_matches_filter(self, rule: Rule) -> bool:
+        flt = self._list_filter
+        if flt == "enabled" and not rule.enabled:
+            return False
+        if flt == "attention" and not rule_readiness(rule).needs_attention:
+            return False
+        if flt == "wordlist" and rule_capability(rule).tier != CAP_WORDLIST:
+            return False
+        if flt == "builtin" and rule_capability(rule).tier not in (CAP_BUILTIN_LOCKED, CAP_DETECTOR):
+            return False
+        query = (self._list_query or "").strip().casefold()
+        if query and query not in rule.name.casefold():
+            return False
+        return True
+
+    def _update_list_summary(self, *, shown: int | None = None) -> None:
+        summary = self._list_summary_lbl
+        if summary is None:
+            return
+        try:
+            if not summary.winfo_exists():
+                return
+            rules = self.app.ruleset.rules
+            n = len(rules)
+            on = len(self.app.ruleset.enabled_rules())
+            is_filtered = self._list_filter != "all" or bool((self._list_query or "").strip())
+            if is_filtered and shown is not None:
+                summary.configure(text=f"显示 {shown} / 共 {n} 条 · 启用 {on}")
+            else:
+                summary.configure(text=f"共 {n} 条 · 启用 {on}")
+        except tk.TclError:
+            pass
 
     def _rule_row_data(self, index: int, rule: Rule) -> tuple[tuple[str, str, str, str, str, str], str]:
         cap = rule_capability(rule)
@@ -734,15 +949,7 @@ class RulesView:
             tree.yview_moveto(top)
         except tk.TclError:
             return False
-        summary = self._list_summary_lbl
-        if summary is not None:
-            try:
-                if summary.winfo_exists():
-                    n = len(rules)
-                    on = len(self.app.ruleset.enabled_rules())
-                    summary.configure(text=f"共 {n} 条 · 启用 {on}")
-            except tk.TclError:
-                pass
+        self._update_list_summary(shown=len(tree.get_children()))
         return True
 
     def _edit_selected(self, tree) -> None:
@@ -931,20 +1138,22 @@ class RulesView:
 
         n = preview.will_import_count()
         inner, actions = action_footer(self.frame)
-        tk.Label(
+        foot_lbl = tk.Label(
             inner,
             text=MSG_IMPORT_FOOT.format(n=n),
             bg=BG_SURFACE,
             fg=INK2,
             font=fonts["small"],
-        ).pack(side="left")
-        ttk.Button(
+        )
+        foot_lbl.pack(side="left")
+        confirm_btn = ttk.Button(
             actions,
             text=f"确认导入（{n} 条）",
             style="Primary.TButton",
             command=self.app.confirm_import,
             state=("normal" if n else "disabled"),
-        ).pack(side="right", fill="y")
+        )
+        confirm_btn.pack(side="right", fill="y")
         ttk.Button(actions, text="取消", command=lambda: self.app.show_rules_page("list")).pack(
             side="right", padx=(0, 8)
         )
@@ -971,24 +1180,52 @@ class RulesView:
         )
         pane = tk.Frame(body, bg=BG_SURFACE, highlightthickness=1, highlightbackground=LINE2)
         pane.pack(fill="both", expand=True)
-        tree = ttk.Treeview(pane, columns=("st", "name", "ex", "how"), show="headings")
+        tree = ttk.Treeview(
+            pane,
+            columns=("st", "name", "ex", "how", "note"),
+            show="headings",
+            selectmode="extended",
+        )
+        self._import_tree = tree
         tree.heading("st", text="状态")
         tree.heading("name", text="规则名")
         tree.heading("ex", text="例子")
         tree.heading("how", text="怎么处理")
-        tree.column("st", width=90, stretch=False)
-        tree.column("name", width=140, stretch=False)
-        tree.column("ex", width=200, stretch=True)
-        tree.column("how", width=140, stretch=False)
-        for i, item in enumerate(preview.items):
+        tree.heading("note", text="原因 / 备注")
+        tree.column("st", width=82, minwidth=72, stretch=False)
+        tree.column("name", width=130, minwidth=105, stretch=False)
+        tree.column("ex", width=180, minwidth=140, stretch=True)
+        tree.column("how", width=116, minwidth=100, stretch=False)
+        tree.column("note", width=210, minwidth=160, stretch=True)
+        tree.tag_configure("new", foreground=OK)
+        tree.tag_configure("dup", foreground=WARN)
+        tree.tag_configure("bad", foreground=BAD)
+
+        def _row_cells(item) -> tuple[str, str, str]:
             if item.status == "new":
-                st, how_text = "＋ 新增", "直接导入"
-            elif item.status == "dup":
-                st, how_text = "⚠ 重名", item.action
-            else:
-                st, how_text = "✕ 无效", "无法导入，已跳过"
-            tree.insert("", "end", iid=str(i), values=(st, item.name, item.example, how_text))
-        tree.pack(fill="both", expand=True)
+                return "＋ 新增", "直接导入", ""
+            if item.status == "dup":
+                target = item.rename_to or f"{item.name} (2)"
+                note_text = f"改名为「{target}」" if item.action == DUP_RENAME else ""
+                return "⚠ 重名", item.action, note_text
+            return "✕ 无效", "无法导入，已跳过", (item.error or "规则内容无效")
+
+        for i, item in enumerate(preview.items):
+            st, how_text, note_text = _row_cells(item)
+            row_tag = item.status if item.status in ("new", "dup", "bad") else "bad"
+            tree.insert(
+                "",
+                "end",
+                iid=str(i),
+                values=(st, item.name, item.example, how_text, note_text),
+                tags=(row_tag,),
+            )
+
+        vsb = ttk.Scrollbar(pane, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+
         action_row = tk.Frame(body, bg=BG_PAGE)
         action_row.pack(fill="x", pady=6)
         tk.Label(action_row, text="选中重名行后选择怎么处理：", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
@@ -1000,23 +1237,80 @@ class RulesView:
             action_row,
             values=[DUP_SKIP, DUP_RENAME, DUP_OVERWRITE],
             textvariable=how,
-            state="readonly",
+            state="disabled",
             width=12,
         )
         box.pack(side="left", padx=8)
 
-        def apply_how(_e=None):
-            sel = tree.selection()
-            if not sel:
-                return
-            i = int(sel[0])
-            item = preview.items[i]
-            if item.status != "dup":
-                return
-            item.action = how.get()
-            self.refresh()
+        def _sync_footer() -> None:
+            cnt = preview.will_import_count()
+            foot_lbl.configure(text=MSG_IMPORT_FOOT.format(n=cnt))
+            confirm_btn.configure(
+                text=f"确认导入（{cnt} 条）",
+                state=("normal" if cnt else "disabled"),
+            )
 
+        def _selected_dup_indices() -> list[int]:
+            indices: list[int] = []
+            for row_id in tree.selection():
+                try:
+                    idx = int(row_id)
+                except ValueError:
+                    continue
+                if 0 <= idx < len(preview.items) and preview.items[idx].status == "dup":
+                    indices.append(idx)
+            return indices
+
+        def _sync_selection(_e=None) -> None:
+            dups = _selected_dup_indices()
+            if not dups:
+                box.configure(state="disabled")
+                return
+            box.configure(state="readonly")
+            first_action = preview.items[dups[0]].action
+            if how.get() != first_action:
+                how.set(first_action)
+
+        def _apply_item_action(index: int, action: str) -> None:
+            item = preview.items[index]
+            item.action = action
+            _st, how_text, note_text = _row_cells(item)
+            iid = str(index)
+            if tree.exists(iid):
+                tree.set(iid, "how", how_text)
+                tree.set(iid, "note", note_text)
+
+        def apply_how(_e=None) -> None:
+            dups = _selected_dup_indices()
+            if not dups:
+                return
+            chosen = how.get()
+            for idx in dups:
+                _apply_item_action(idx, chosen)
+            _sync_footer()
+
+        def apply_batch(action: str) -> None:
+            for idx, item in enumerate(preview.items):
+                if item.status == "dup":
+                    _apply_item_action(idx, action)
+            _sync_selection()
+            _sync_footer()
+
+        tree.bind("<<TreeviewSelect>>", _sync_selection)
         box.bind("<<ComboboxSelected>>", apply_how)
+
+        if preview.dup_count > 1:
+            batch_box = tk.Frame(action_row, bg=BG_PAGE)
+            batch_box.pack(side="right")
+            ttk.Button(batch_box, text="重名全部跳过", command=lambda: apply_batch(DUP_SKIP)).pack(
+                side="left", padx=(0, 4)
+            )
+            ttk.Button(batch_box, text="重名全部改名", command=lambda: apply_batch(DUP_RENAME)).pack(
+                side="left", padx=(0, 4)
+            )
+            ttk.Button(batch_box, text="重名全部覆盖", command=lambda: apply_batch(DUP_OVERWRITE)).pack(
+                side="left"
+            )
 
     def heading_rects(self) -> list[tuple[int, int, int, int]]:
         """Root boxes of each rules-table heading, from the column's left to its right.
