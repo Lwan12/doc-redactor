@@ -3,6 +3,7 @@ content controls, revisions, alt text, link targets, bookmarks, embedded objects
 
 from __future__ import annotations
 
+import hashlib
 import io
 import re
 import zipfile
@@ -715,19 +716,48 @@ _ATTRIBUTES = (
 )
 
 
+_ATTR_BY_LOCAL: dict[str, tuple[tuple[str | None, tuple[str, ...], str], ...]] = {}
+_ATTR_WILDCARD_LIST: list[tuple[str | None, tuple[str, ...], str]] = []
+for _attr_name, _attr_ns, _attr_fields, _attr_where in _ATTRIBUTES:
+    if _attr_name is None:
+        _ATTR_WILDCARD_LIST.append((_attr_ns, _attr_fields, _attr_where))
+    else:
+        _ATTR_BY_LOCAL[_attr_name] = _ATTR_BY_LOCAL.get(_attr_name, ()) + ((_attr_ns, _attr_fields, _attr_where),)
+_ATTR_WILDCARD = tuple(_ATTR_WILDCARD_LIST)
+
+
 def _iter_attribute_units(root):
     """One unit per attribute value a parser shows as text: image alt text,
     VML titles, link tooltips, content control names."""
+    by_local = _ATTR_BY_LOCAL
+    wildcards = _ATTR_WILDCARD
     for element in root.iter():
         tag = element.tag
         if not isinstance(tag, str):
             continue
-        namespace, _, local = tag[1:].partition("}") if tag.startswith("{") else ("", "", tag)
-        for name, ns, attributes, where in _ATTRIBUTES:
-            if (name is not None and local != name) or (ns is not None and "{" + namespace + "}" != ns):
+        attrib = element.attrib
+        if not attrib:
+            continue
+        if tag and tag[0] == "{":
+            close = tag.find("}")
+            ns = tag[: close + 1]
+            local = tag[close + 1 :]
+        else:
+            ns = ""
+            local = tag
+        entries = by_local.get(local)
+        if entries is not None:
+            for entry_ns, attributes, where in entries:
+                if entry_ns is not None and ns != entry_ns:
+                    continue
+                for attribute in attributes:
+                    if attrib.get(attribute):
+                        yield TextUnit(KIND_TEXT, [[_AttrSegment(element, attribute)]], where)
+        for entry_ns, attributes, where in wildcards:
+            if entry_ns is not None and ns != entry_ns:
                 continue
             for attribute in attributes:
-                if element.get(attribute):
+                if attrib.get(attribute):
                     yield TextUnit(KIND_TEXT, [[_AttrSegment(element, attribute)]], where)
 
 
@@ -1131,14 +1161,21 @@ def _redact_media(path: Path, engine: RedactionEngine) -> dict[str, int]:
 
     counts: dict[str, int] = {}
     replaced: dict[str, bytes] = {}
+    media_cache: dict[tuple[str, bytes], tuple[bytes, dict[str, int]]] = {}
     for name, payload in payloads.items():
         suffix = Path(name).suffix
-        try:
-            new_bytes, image_counts = redact_image_bytes(payload, suffix, engine)
-        except WriteBlocked:
-            raise
-        except Exception as exc:
-            raise WriteBlocked(blocked_message(exc, ocr=True)) from exc
+        key = (suffix.lower(), hashlib.blake2b(payload, digest_size=16).digest())
+        cached = media_cache.get(key)
+        if cached is not None:
+            new_bytes, image_counts = cached
+        else:
+            try:
+                new_bytes, image_counts = redact_image_bytes(payload, suffix, engine)
+            except WriteBlocked:
+                raise
+            except Exception as exc:
+                raise WriteBlocked(blocked_message(exc, ocr=True)) from exc
+            media_cache[key] = (new_bytes, image_counts)
         replaced[name] = new_bytes
         merge_counts(counts, image_counts)
 

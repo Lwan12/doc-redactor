@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from xml.sax.saxutils import unescape
 
-from openpyxl import load_workbook
+from lxml import etree
 
 from doc_redactor.engine import RedactionEngine
 from doc_redactor.scan import (
@@ -37,6 +37,17 @@ _ILLEGAL_TITLE = str.maketrans("", "", "\\/?*[]:")
 _CELL_RE = re.compile(r"<c\b([^>/]*?)(?:/>|>(.*?)</c>)", re.DOTALL)
 _REL_RE = re.compile(r"<Relationship\b[^>]*/?>", re.IGNORECASE)
 _SHEET_TAG_RE = re.compile(r"<sheet\b[^>]*/?>", re.IGNORECASE)
+_XML_PARSER = etree.XMLParser(resolve_entities=False, no_network=True, huge_tree=True)
+_COL_CACHE: dict[str, int] = {}
+_HEADER_TAG_TO_SLOT = (
+    ("oddHeader", "h:odd"),
+    ("evenHeader", "h:even"),
+    ("firstHeader", "h:first"),
+    ("oddFooter", "f:odd"),
+    ("evenFooter", "f:even"),
+    ("firstFooter", "f:first"),
+)
+_SLOT_TO_HEADER_TAG = {slot: tag for tag, slot in _HEADER_TAG_TO_SLOT}
 
 BIFF_FORMULA = 0x0006
 BIFF_EOF = 0x000A
@@ -140,6 +151,7 @@ def fill_scan(path: Path, engine: RedactionEngine, ids: IdGen, base: FileScan) -
     book = _load(Path(path), refuse=True)
     hits: list[LocatedHit] = []
     views: list[SheetView] = []
+    hit_cache: dict[str, list] = {}
     for index, sheet in enumerate(book.sheets):
         by_cell: dict[tuple[int, int], list[int]] = {}
         for cell in sheet.cells:
@@ -154,8 +166,10 @@ def fill_scan(path: Path, engine: RedactionEngine, ids: IdGen, base: FileScan) -
                 CellPlace(index, cell.column, cell.row, cell.hidden_row, cell.hidden_col),
                 _cell_location(cell),
                 f"s:{index}:c:{cell.column}:{cell.row}",
+                hit_cache=hit_cache,
             )
-            by_cell[(cell.column, cell.row)] = [hit.hit_id for hit in hits[before:]]
+            if len(hits) > before:
+                by_cell[(cell.column, cell.row)] = [hit.hit_id for hit in hits[before:]]
         for comment in sheet.comments:
             where = f"{_column_letter(comment.column)}{comment.row + 1}"
             _collect(
@@ -166,6 +180,7 @@ def fill_scan(path: Path, engine: RedactionEngine, ids: IdGen, base: FileScan) -
                 CommentPlace(index, comment.column, comment.row, "text"),
                 f"{where} 批注",
                 f"s:{index}:note:{comment.column}:{comment.row}:text",
+                hit_cache=hit_cache,
             )
             _collect(
                 hits,
@@ -175,6 +190,7 @@ def fill_scan(path: Path, engine: RedactionEngine, ids: IdGen, base: FileScan) -
                 CommentPlace(index, comment.column, comment.row, "author"),
                 f"{where} 批注作者",
                 f"s:{index}:note:{comment.column}:{comment.row}:author",
+                hit_cache=hit_cache,
             )
         for header in sheet.headers:
             kind = "页眉" if header.slot.startswith("h:") else "页脚"
@@ -187,6 +203,7 @@ def fill_scan(path: Path, engine: RedactionEngine, ids: IdGen, base: FileScan) -
                     HeaderFooterPlace(index, header.slot, literal_index),
                     kind,
                     f"s:{index}:{header.slot}:{literal_index}",
+                    hit_cache=hit_cache,
                 )
         if sheet.name_is_hit:
             _collect(
@@ -197,6 +214,7 @@ def fill_scan(path: Path, engine: RedactionEngine, ids: IdGen, base: FileScan) -
                 SheetNamePlace(index),
                 "工作表名",
                 f"s:{index}:name",
+                hit_cache=hit_cache,
             )
         views.append(
             SheetView(
@@ -265,8 +283,26 @@ def _load(path: Path, *, refuse: bool) -> _Book:
     raise ValueError(MSG_OPEN_FAIL)
 
 
-def _collect(hits, ids, engine, text: str, place, location: str, unit: str) -> None:
-    for found in engine.find_hits(text or ""):
+def _collect(
+    hits,
+    ids,
+    engine,
+    text: str,
+    place,
+    location: str,
+    unit: str,
+    *,
+    hit_cache: dict[str, list] | None = None,
+) -> None:
+    key = text or ""
+    if hit_cache is not None and len(key) <= 512:
+        found_list = hit_cache.get(key)
+        if found_list is None:
+            found_list = engine.find_hits(key)
+            hit_cache[key] = found_list
+    else:
+        found_list = engine.find_hits(key)
+    for found in found_list:
         hits.append(
             LocatedHit(
                 hit_id=ids.next(),
@@ -309,13 +345,27 @@ def _coord(column: int, row: int) -> str:
 
 
 def _split_ref(ref: str) -> tuple[int, int]:
-    match = re.match(r"([A-Z]+)(\d+)$", ref or "")
-    if match is None:
+    if not ref:
         raise ValueError(MSG_OPEN_FAIL)
-    col = 0
-    for char in match.group(1):
-        col = col * 26 + (ord(char) - 64)
-    return col - 1, int(match.group(2)) - 1
+    i = 0
+    n = len(ref)
+    while i < n and "A" <= ref[i] <= "Z":
+        i += 1
+    if i == 0 or i == n:
+        raise ValueError(MSG_OPEN_FAIL)
+    row_str = ref[i:]
+    if not row_str.isascii() or not row_str.isdigit():
+        raise ValueError(MSG_OPEN_FAIL)
+    col_str = ref[:i]
+    col_idx = _COL_CACHE.get(col_str)
+    if col_idx is None:
+        col = 0
+        for char in col_str:
+            col = col * 26 + (ord(char) - 64)
+        col_idx = col - 1
+        if len(_COL_CACHE) < 16384:
+            _COL_CACHE[col_str] = col_idx
+    return col_idx, int(row_str) - 1
 
 
 def _apply(text: str, hits: list[LocatedHit], label) -> str:
@@ -326,6 +376,55 @@ def _apply(text: str, hits: list[LocatedHit], label) -> str:
             raise ValueError(MSG_OPEN_FAIL)
         out = out[: hit.start] + label(hit.category) + out[hit.end :]
     return out
+
+
+@dataclass
+class _SheetHitIndex:
+    by_cell: dict[tuple[int, int, int], list[LocatedHit]]
+    by_comment: dict[tuple[int, int, str], list[LocatedHit]]
+    by_hf: dict[tuple[int, str, int], list[LocatedHit]]
+    by_title: dict[int, list[LocatedHit]]
+    enabled_cell_sheets: set[int]
+
+
+def _index_sheet_hits(scan: FileScan) -> _SheetHitIndex:
+    by_cell: dict[tuple[int, int, int], list[LocatedHit]] = {}
+    by_comment: dict[tuple[int, int, str], list[LocatedHit]] = {}
+    by_hf: dict[tuple[int, str, int], list[LocatedHit]] = {}
+    by_title: dict[int, list[LocatedHit]] = {}
+    enabled_cell_sheets: set[int] = set()
+    for hit in scan.hits:
+        place = hit.place
+        if isinstance(place, CellPlace):
+            key = (place.sheet, place.column, place.row)
+            bucket = by_cell.get(key)
+            if bucket is None:
+                by_cell[key] = [hit]
+            else:
+                bucket.append(hit)
+            if hit.enabled:
+                enabled_cell_sheets.add(place.sheet)
+        elif isinstance(place, CommentPlace):
+            key_c = (place.column, place.row, place.part)
+            bucket = by_comment.get(key_c)
+            if bucket is None:
+                by_comment[key_c] = [hit]
+            else:
+                bucket.append(hit)
+        elif isinstance(place, HeaderFooterPlace):
+            key_h = (place.sheet, place.slot, place.literal)
+            bucket = by_hf.get(key_h)
+            if bucket is None:
+                by_hf[key_h] = [hit]
+            else:
+                bucket.append(hit)
+        elif isinstance(place, SheetNamePlace):
+            bucket = by_title.get(place.sheet)
+            if bucket is None:
+                by_title[place.sheet] = [hit]
+            else:
+                bucket.append(hit)
+    return _SheetHitIndex(by_cell, by_comment, by_hf, by_title, enabled_cell_sheets)
 
 
 def _hits_at(scan: FileScan, predicate) -> list[LocatedHit]:
@@ -463,41 +562,65 @@ def _zip_names(path: Path) -> list[str]:
         raise ValueError(MSG_OPEN_FAIL) from exc
 
 
-def _refuse_xlsx(path: Path) -> None:
+def _read_head(path: Path) -> bytes:
     try:
-        head = path.read_bytes()[:8]
+        with path.open("rb") as handle:
+            return handle.read(8)
     except OSError as exc:
         raise ValueError(MSG_OPEN_FAIL) from exc
-    if head == OLE_MAGIC:
-        raise SheetRefused(MSG_ENCRYPTED_SHEET)
-    names = _zip_names(path)
-    if "xl/cellimages.xml" in names:
+
+
+def _refuse_rels_bytes(data: bytes) -> None:
+    if b"/image" not in data:
+        return
+    try:
+        xml = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return
+    for tag in _REL_RE.findall(xml):
+        kind = _attr(tag, "Type") or ""
+        if kind.endswith("/image"):
+            raise SheetRefused(MSG_PICTURE_SHEET)
+
+
+def _refuse_sheet_hf_bytes(data: bytes) -> None:
+    if b"headerFooter" not in data:
+        return
+    xml = data.decode("utf-8")
+    for match in re.finditer(r"<headerFooter\b[^>]*>(.*?)</headerFooter>", xml, re.DOTALL):
+        _literals(unescape(match.group(1)), refuse=True)
+
+
+def _refuse_xlsx_from_map(files: dict[str, bytes]) -> None:
+    if "xl/cellimages.xml" in files:
         raise SheetRefused(MSG_PICTURE_SHEET)
-    with zipfile.ZipFile(path) as package:
-        for name in names:
-            if not name.endswith(".rels"):
-                continue
-            if name.startswith("xl/charts/") or name.startswith("docProps/"):
-                continue
-            try:
-                xml = package.read(name).decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-            for tag in _REL_RE.findall(xml):
-                kind = _attr(tag, "Type") or ""
-                if kind.endswith("/image"):
-                    raise SheetRefused(MSG_PICTURE_SHEET)
-        for name in names:
-            if not name.startswith("xl/worksheets/sheet") or not name.endswith(".xml"):
-                continue
-            xml = package.read(name).decode("utf-8")
-            for match in re.finditer(r"<headerFooter\b[^>]*>(.*?)</headerFooter>", xml, re.DOTALL):
-                _literals(unescape(match.group(1)), refuse=True)
+    for name, data in files.items():
+        if name.endswith(".rels") and not (name.startswith("xl/charts/") or name.startswith("docProps/")):
+            _refuse_rels_bytes(data)
+    for name, data in files.items():
+        if name.startswith("xl/worksheets/sheet") and name.endswith(".xml"):
+            _refuse_sheet_hf_bytes(data)
 
 
-def _worksheet_paths(package: zipfile.ZipFile) -> list[str]:
-    workbook = package.read("xl/workbook.xml").decode("utf-8")
-    rels = package.read("xl/_rels/workbook.xml.rels").decode("utf-8")
+def _refuse_xlsx(path: Path) -> None:
+    if _read_head(path) == OLE_MAGIC:
+        raise SheetRefused(MSG_ENCRYPTED_SHEET)
+    try:
+        with zipfile.ZipFile(path) as package:
+            names = package.namelist()
+            if "xl/cellimages.xml" in names:
+                raise SheetRefused(MSG_PICTURE_SHEET)
+            for name in names:
+                if name.endswith(".rels") and not (name.startswith("xl/charts/") or name.startswith("docProps/")):
+                    _refuse_rels_bytes(package.read(name))
+            for name in names:
+                if name.startswith("xl/worksheets/sheet") and name.endswith(".xml"):
+                    _refuse_sheet_hf_bytes(package.read(name))
+    except zipfile.BadZipFile as exc:
+        raise ValueError(MSG_OPEN_FAIL) from exc
+
+
+def _worksheet_paths_from_xml(workbook: str, rels: str) -> list[str]:
     targets: dict[str, str] = {}
     for tag in _REL_RE.findall(rels):
         ident = _attr(tag, "Id")
@@ -515,6 +638,23 @@ def _worksheet_paths(package: zipfile.ZipFile) -> list[str]:
             raise ValueError(MSG_OPEN_FAIL)
         paths.append(targets[match.group(1)])
     return paths
+
+
+def _worksheet_paths_from_map(files: dict[str, bytes]) -> list[str]:
+    if "xl/workbook.xml" not in files or "xl/_rels/workbook.xml.rels" not in files:
+        raise ValueError(MSG_OPEN_FAIL)
+    workbook = files["xl/workbook.xml"].decode("utf-8")
+    rels = files["xl/_rels/workbook.xml.rels"].decode("utf-8")
+    return _worksheet_paths_from_xml(workbook, rels)
+
+
+def _worksheet_paths(package: zipfile.ZipFile) -> list[str]:
+    try:
+        workbook = package.read("xl/workbook.xml").decode("utf-8")
+        rels = package.read("xl/_rels/workbook.xml.rels").decode("utf-8")
+    except KeyError as exc:
+        raise ValueError(MSG_OPEN_FAIL) from exc
+    return _worksheet_paths_from_xml(workbook, rels)
 
 
 def _hidden_maps(xml: str) -> tuple[set[int], set[int]]:
@@ -535,15 +675,7 @@ def _hidden_maps(xml: str) -> tuple[set[int], set[int]]:
 
 def _header_slots(xml: str, *, refuse: bool) -> list[_Header]:
     found = []
-    pairs = (
-        ("oddHeader", "h:odd"),
-        ("evenHeader", "h:even"),
-        ("firstHeader", "h:first"),
-        ("oddFooter", "f:odd"),
-        ("evenFooter", "f:even"),
-        ("firstFooter", "f:first"),
-    )
-    for tag, slot in pairs:
+    for tag, slot in _HEADER_TAG_TO_SLOT:
         match = re.search(rf"<{tag}\b[^>]*>(.*?)</{tag}>", xml, re.DOTALL)
         if match is None:
             continue
@@ -552,6 +684,53 @@ def _header_slots(xml: str, *, refuse: bool) -> list[_Header]:
         if raw:
             found.append(_Header(slot=slot, raw=raw, literals=literals))
     return found
+
+
+def _header_slots_from_root(root, ns: str, *, refuse: bool) -> list[_Header]:
+    hf = root.find(ns + "headerFooter")
+    if hf is None:
+        return []
+    found: list[_Header] = []
+    for tag, slot in _HEADER_TAG_TO_SLOT:
+        el = hf.find(ns + tag)
+        if el is None:
+            continue
+        raw = el.text or ""
+        literals = _literals(raw, refuse=refuse)
+        if raw:
+            found.append(_Header(slot=slot, raw=raw, literals=literals))
+    return found
+
+
+def _xml_ns(root) -> str:
+    tag = root.tag
+    if isinstance(tag, str) and tag and tag[0] == "{":
+        close = tag.find("}")
+        if close >= 0:
+            return tag[: close + 1]
+    return ""
+
+
+def _parse_shared_strings(data: bytes) -> list[str]:
+    root = etree.fromstring(data, parser=_XML_PARSER)
+    ns = _xml_ns(root)
+    si_tag = ns + "si"
+    t_tag = ns + "t"
+    rph_tag = ns + "rPh"
+    out: list[str] = []
+    for si in root.iterchildren(si_tag):
+        parts: list[str] = []
+        for child in si:
+            ctag = child.tag
+            if ctag == t_tag:
+                if child.text:
+                    parts.append(child.text)
+            elif ctag != rph_tag:
+                for t in child.iter(t_tag):
+                    if t.text:
+                        parts.append(t.text)
+        out.append("".join(parts))
+    return out
 
 
 def _comments_in(xml: str) -> list[_Comment]:
@@ -569,32 +748,9 @@ def _comments_in(xml: str) -> list[_Comment]:
     return found
 
 
-def _load_xlsx(path: Path, *, refuse: bool) -> _Book:
-    if refuse:
-        _refuse_xlsx(path)
-    elif path.read_bytes()[:8] == OLE_MAGIC:
-        raise SheetRefused(MSG_ENCRYPTED_SHEET)
-    try:
-        package = zipfile.ZipFile(path)
-    except zipfile.BadZipFile as exc:
-        raise ValueError(MSG_OPEN_FAIL) from exc
-    try:
-        paths = _worksheet_paths(package)
-        sheet_xml = [package.read(name).decode("utf-8") for name in paths]
-        comments: list[list[_Comment]] = [[] for _ in paths]
-        for name in package.namelist():
-            if not name.endswith(".xml") or "comment" not in name.lower():
-                continue
-            xml = package.read(name).decode("utf-8")
-            target = 0
-            for index, sheet_name in enumerate(paths):
-                rel_name = sheet_name.replace("xl/worksheets/", "xl/worksheets/_rels/") + ".rels"
-                if rel_name in package.namelist() and name.split("/")[-1] in package.read(rel_name).decode("utf-8"):
-                    target = index
-                    break
-            comments[target].extend(_comments_in(xml))
-    finally:
-        package.close()
+def _load_xlsx_openpyxl_fallback(path: Path, sheet_xml: list[bytes], comments: list[list[_Comment]], *, refuse: bool) -> _Book:
+    from openpyxl import load_workbook
+
     try:
         workbook = load_workbook(path, data_only=False)
     except Exception as exc:
@@ -603,7 +759,7 @@ def _load_xlsx(path: Path, *, refuse: bool) -> _Book:
         sheets: list[_Sheet] = []
         formulas: list[str] = []
         for index, worksheet in enumerate(workbook.worksheets):
-            xml = sheet_xml[index] if index < len(sheet_xml) else ""
+            xml = sheet_xml[index].decode("utf-8") if index < len(sheet_xml) else ""
             hidden_rows, hidden_cols = _hidden_maps(xml)
             cells: list[_Cell] = []
             for row in worksheet.iter_rows():
@@ -641,17 +797,198 @@ def _load_xlsx(path: Path, *, refuse: bool) -> _Book:
     return _Book(sheets, formulas)
 
 
+def _load_xlsx(path: Path, *, refuse: bool) -> _Book:
+    if _read_head(path) == OLE_MAGIC:
+        raise SheetRefused(MSG_ENCRYPTED_SHEET)
+    try:
+        with zipfile.ZipFile(path) as package:
+            names = package.namelist()
+            name_set = set(names)
+            if refuse:
+                if "xl/cellimages.xml" in name_set:
+                    raise SheetRefused(MSG_PICTURE_SHEET)
+                for name in names:
+                    if name.endswith(".rels") and not (name.startswith("xl/charts/") or name.startswith("docProps/")):
+                        _refuse_rels_bytes(package.read(name))
+                for name in names:
+                    if name.startswith("xl/worksheets/sheet") and name.endswith(".xml"):
+                        _refuse_sheet_hf_bytes(package.read(name))
+
+            if "xl/workbook.xml" not in name_set or "xl/_rels/workbook.xml.rels" not in name_set:
+                raise ValueError(MSG_OPEN_FAIL)
+            workbook_xml = package.read("xl/workbook.xml").decode("utf-8")
+            rels_xml = package.read("xl/_rels/workbook.xml.rels").decode("utf-8")
+            paths = _worksheet_paths_from_xml(workbook_xml, rels_xml)
+            titles = [_sheet_title(workbook_xml, index) for index in range(len(paths))]
+
+            sst_data = package.read("xl/sharedStrings.xml") if "xl/sharedStrings.xml" in name_set else None
+            sheet_bytes = [package.read(name) for name in paths]
+
+            comments: list[list[_Comment]] = [[] for _ in paths]
+            comment_names = [n for n in names if n.endswith(".xml") and "comment" in n.lower()]
+            if comment_names:
+                rel_texts: list[str] = []
+                for sheet_name in paths:
+                    rel_name = sheet_name.replace("xl/worksheets/", "xl/worksheets/_rels/") + ".rels"
+                    rel_texts.append(package.read(rel_name).decode("utf-8") if rel_name in name_set else "")
+                for name in comment_names:
+                    xml = package.read(name).decode("utf-8")
+                    base_name = name.rsplit("/", 1)[-1]
+                    target = 0
+                    for index, rel_text in enumerate(rel_texts):
+                        if rel_text and base_name in rel_text:
+                            target = index
+                            break
+                    comments[target].extend(_comments_in(xml))
+    except zipfile.BadZipFile as exc:
+        raise ValueError(MSG_OPEN_FAIL) from exc
+    except KeyError as exc:
+        raise ValueError(MSG_OPEN_FAIL) from exc
+
+    try:
+        shared_strings = _parse_shared_strings(sst_data) if sst_data is not None else []
+        sheets: list[_Sheet] = []
+        formulas: list[str] = []
+        for index, data in enumerate(sheet_bytes):
+            root = etree.fromstring(data, parser=_XML_PARSER)
+            ns = _xml_ns(root)
+            cols_tag = ns + "cols"
+            col_tag = ns + "col"
+            sheet_data_tag = ns + "sheetData"
+            row_tag = ns + "row"
+            c_tag = ns + "c"
+            f_tag = ns + "f"
+            v_tag = ns + "v"
+            is_tag = ns + "is"
+            t_tag = ns + "t"
+            rph_tag = ns + "rPh"
+
+            hidden_cols: set[int] = set()
+            cols_el = root.find(cols_tag)
+            if cols_el is not None:
+                for col_el in cols_el.iterchildren(col_tag):
+                    if col_el.get("hidden") in ("1", "true", "True"):
+                        first = int(col_el.get("min") or "1")
+                        last = int(col_el.get("max") or str(first))
+                        hidden_cols.update(range(first - 1, last))
+
+            headers = _header_slots_from_root(root, ns, refuse=refuse)
+            cells: list[_Cell] = []
+            sheet_data = root.find(sheet_data_tag)
+            if sheet_data is not None:
+                hidden_rows: set[int] = set()
+                shared_masters: dict[str, tuple[str, str]] = {}
+                next_row = 0
+                for row_el in sheet_data.iterchildren(row_tag):
+                    r_attr = row_el.get("r")
+                    if r_attr:
+                        row_idx = int(r_attr) - 1
+                    else:
+                        row_idx = next_row
+                    next_row = row_idx + 1
+                    row_hidden = row_el.get("hidden") in ("1", "true", "True")
+                    if row_hidden:
+                        hidden_rows.add(row_idx)
+                    next_col = 0
+                    for c_el in row_el.iterchildren(c_tag):
+                        ref = c_el.get("r")
+                        if ref:
+                            col_idx, cell_row_idx = _split_ref(ref)
+                        else:
+                            col_idx, cell_row_idx = next_col, row_idx
+                        next_col = col_idx + 1
+                        is_hidden_row = row_hidden if cell_row_idx == row_idx else (cell_row_idx in hidden_rows)
+                        is_hidden_col = col_idx in hidden_cols
+
+                        f_el = c_el.find(f_tag)
+                        if f_el is not None:
+                            f_text = f_el.text or ""
+                            if f_el.get("t") == "shared":
+                                si = f_el.get("si")
+                                if f_text and si is not None:
+                                    origin = ref or _coord(col_idx, cell_row_idx)
+                                    text = f_text if f_text.startswith("=") else "=" + f_text
+                                    shared_masters[si] = (text, origin)
+                                elif not f_text and si is not None and si in shared_masters:
+                                    from openpyxl.formula.translate import Translator
+
+                                    master_text, origin = shared_masters[si]
+                                    dest_ref = ref or _coord(col_idx, cell_row_idx)
+                                    text = Translator(master_text, origin=origin).translate_formula(dest_ref)
+                                else:
+                                    text = f_text if f_text.startswith("=") else "=" + f_text
+                            else:
+                                text = f_text if f_text.startswith("=") else "=" + f_text
+                            formulas.append(text)
+                            cells.append(_Cell(col_idx, cell_row_idx, text, True, is_hidden_row, is_hidden_col))
+                            continue
+
+                        t_attr = c_el.get("t")
+                        if t_attr == "s":
+                            v_el = c_el.find(v_tag)
+                            if v_el is None or not v_el.text:
+                                continue
+                            sst_idx = int(v_el.text)
+                            if not (0 <= sst_idx < len(shared_strings)):
+                                raise ValueError(MSG_OPEN_FAIL)
+                            cells.append(_Cell(col_idx, cell_row_idx, shared_strings[sst_idx], False, is_hidden_row, is_hidden_col))
+                        elif t_attr == "inlineStr":
+                            is_el = c_el.find(is_tag)
+                            if is_el is None:
+                                continue
+                            parts: list[str] = []
+                            for child in is_el:
+                                ctag = child.tag
+                                if ctag == t_tag:
+                                    if child.text:
+                                        parts.append(child.text)
+                                elif ctag != rph_tag:
+                                    for t in child.iter(t_tag):
+                                        if t.text:
+                                            parts.append(t.text)
+                            cells.append(_Cell(col_idx, cell_row_idx, "".join(parts), False, is_hidden_row, is_hidden_col))
+                        elif t_attr == "str" or t_attr == "e":
+                            v_el = c_el.find(v_tag)
+                            if v_el is None:
+                                continue
+                            cells.append(_Cell(col_idx, cell_row_idx, v_el.text or "", False, is_hidden_row, is_hidden_col))
+
+            sheets.append(
+                _Sheet(
+                    title=titles[index],
+                    cells=cells,
+                    comments=comments[index] if index < len(comments) else [],
+                    headers=headers,
+                    name_is_hit=True,
+                )
+            )
+    except (SheetRefused, ValueError):
+        raise
+    except (etree.XMLSyntaxError, Exception):
+        return _load_xlsx_openpyxl_fallback(path, sheet_bytes, comments, refuse=refuse)
+    return _Book(sheets, formulas)
+
+
 def _write_xlsx(scan: FileScan, label) -> bytes:
     path = Path(scan.path)
-    _refuse_xlsx(path)
-    with zipfile.ZipFile(path) as package:
-        names = package.namelist()
-        files = {name: package.read(name) for name in names}
-    paths = _worksheet_paths(zipfile.ZipFile(io.BytesIO(_pack_zip(files))))
+    if _read_head(path) == OLE_MAGIC:
+        raise SheetRefused(MSG_ENCRYPTED_SHEET)
+    try:
+        with zipfile.ZipFile(path) as package:
+            names = package.namelist()
+            files = {name: package.read(name) for name in names}
+    except zipfile.BadZipFile as exc:
+        raise ValueError(MSG_OPEN_FAIL) from exc
+    _refuse_xlsx_from_map(files)
+    paths = _worksheet_paths_from_map(files)
+    hit_index = _index_sheet_hits(scan)
     strings: list[str] = []
+    string_index: dict[str, int] = {}
     sst_name = "xl/sharedStrings.xml" if "xl/sharedStrings.xml" in files else None
     if sst_name:
         strings = _sst_texts(files[sst_name].decode("utf-8"))
+        for i, existing in enumerate(strings):
+            string_index.setdefault(existing, i)
     appended: list[str] = []
     departed: set[int] = set()
     workbook_xml = files["xl/workbook.xml"].decode("utf-8")
@@ -659,10 +996,19 @@ def _write_xlsx(scan: FileScan, label) -> bytes:
     sheet_tags = list(_SHEET_TAG_RE.finditer(workbook_xml))
     for index, sheet_path in enumerate(paths):
         xml = files[sheet_path].decode("utf-8")
-        xml = _rewrite_sheet_xml(xml, scan, index, strings, appended, departed, label)
+        xml = _rewrite_sheet_xml(
+            xml,
+            hit_index,
+            index,
+            strings,
+            string_index,
+            appended,
+            departed,
+            label,
+        )
         files[sheet_path] = xml.encode("utf-8")
         title = _sheet_title(workbook_xml, index)
-        hits = _hits_at(scan, lambda place, i=index: isinstance(place, SheetNamePlace) and place.sheet == i)
+        hits = hit_index.by_title.get(index, [])
         new_title = _final_title(title, hits, label, used)
         if new_title != title and index < len(sheet_tags):
             tag = sheet_tags[index].group(0)
@@ -672,14 +1018,14 @@ def _write_xlsx(scan: FileScan, label) -> bytes:
     if sst_name and (appended or departed):
         text = files[sst_name].decode("utf-8")
         if appended:
-            text = _append_sst(text, appended)
+            text = _append_sst(text, appended, unique_count=len(strings))
         sheet_xml = [files[path].decode("utf-8") for path in paths]
         text = _blank_departed_strings(text, departed, _shared_string_refs(sheet_xml))
         files[sst_name] = text.encode("utf-8")
     for name in list(files):
         if not name.endswith(".xml") or "comment" not in name.lower():
             continue
-        files[name] = _rewrite_comments(files[name].decode("utf-8"), scan, label).encode("utf-8")
+        files[name] = _rewrite_comments(files[name].decode("utf-8"), hit_index, label).encode("utf-8")
     return _pack_zip(files)
 
 
@@ -712,20 +1058,34 @@ def _sst_texts(xml: str) -> list[str]:
     return texts
 
 
-def _append_sst(xml: str, extra: list[str]) -> str:
+def _append_sst(xml: str, extra: list[str], *, unique_count: int | None = None) -> str:
     pieces = []
     for text in extra:
         pieces.append(f"<si><t>{_xml_text(text)}</t></si>")
     if "</sst>" not in xml:
         raise ValueError(MSG_OPEN_FAIL)
     xml = xml.replace("</sst>", "".join(pieces) + "</sst>", 1)
-    unique = len(_sst_texts(xml))
     if "uniqueCount=" in xml:
+        unique = len(_sst_texts(xml)) if unique_count is None else unique_count
         xml = re.sub(r'uniqueCount="\d+"', f'uniqueCount="{unique}"', xml, count=1)
     return xml
 
 
-def _intern(strings: list[str], appended: list[str], text: str) -> int:
+def _intern(
+    strings: list[str],
+    appended: list[str],
+    text: str,
+    index_map: dict[str, int] | None = None,
+) -> int:
+    if index_map is not None:
+        existing = index_map.get(text)
+        if existing is not None:
+            return existing
+        new_index = len(strings)
+        strings.append(text)
+        appended.append(text)
+        index_map[text] = new_index
+        return new_index
     for index, existing in enumerate(strings):
         if existing == text:
             return index
@@ -766,30 +1126,22 @@ def _blank_departed_strings(xml: str, departed: set[int], referenced: set[int]) 
 
 def _rewrite_sheet_xml(
     xml: str,
-    scan: FileScan,
+    hit_index: _SheetHitIndex,
     index: int,
     strings: list[str],
+    string_index: dict[str, int],
     appended: list[str],
     departed: set[int],
     label,
 ) -> str:
     headers = _header_slots(xml, refuse=True)
 
-    def header_hits(slot: str, literal: int) -> list[LocatedHit]:
-        return _hits_at(
-            scan,
-            lambda place, s=slot, n=literal: isinstance(place, HeaderFooterPlace)
-            and place.sheet == index
-            and place.slot == s
-            and place.literal == n,
-        )
-
     for header in headers:
-        grouped = {n: header_hits(header.slot, n) for n in range(len(header.literals))}
+        grouped = {n: hit_index.by_hf.get((index, header.slot, n), []) for n in range(len(header.literals))}
         if not any(grouped.values()):
             continue
         updated = _rewrite_header(header.raw, grouped, label)
-        tag = {"h:odd": "oddHeader", "h:even": "evenHeader", "h:first": "firstHeader", "f:odd": "oddFooter", "f:even": "evenFooter", "f:first": "firstFooter"}[header.slot]
+        tag = _SLOT_TO_HEADER_TAG[header.slot]
         xml = re.sub(
             rf"(<{tag}\b[^>]*>)(.*?)(</{tag}>)",
             lambda match, text=updated: match.group(1) + _xml_text(text) + match.group(3),
@@ -798,10 +1150,15 @@ def _rewrite_sheet_xml(
             flags=re.DOTALL,
         )
 
+    if index not in hit_index.enabled_cell_sheets:
+        return xml
+
+    by_cell = hit_index.by_cell
+
     def rewrite_cell(match: re.Match[str]) -> str:
         attrs = match.group(1)
         inner = match.group(2)
-        if inner is None or "<f" in inner or "<f " in inner or "<f>" in inner:
+        if inner is None or "<f" in inner:
             return match.group(0)
         ref = _attr("<c" + attrs + ">", "r")
         if not ref:
@@ -810,14 +1167,8 @@ def _rewrite_sheet_xml(
             column, row = _split_ref(ref)
         except ValueError:
             return match.group(0)
-        hits = _hits_at(
-            scan,
-            lambda place, c=column, r=row: isinstance(place, CellPlace)
-            and place.sheet == index
-            and place.column == c
-            and place.row == r,
-        )
-        if not any(hit.enabled for hit in hits):
+        hits = by_cell.get((index, column, row))
+        if not hits or not any(hit.enabled for hit in hits):
             return match.group(0)
         kind = _attr("<c" + attrs + ">", "t")
         if kind == "s":
@@ -829,7 +1180,7 @@ def _rewrite_sheet_xml(
             updated = _apply(current, hits, label)
             if updated == current:
                 return match.group(0)
-            new_index = _intern(strings, appended, updated)
+            new_index = _intern(strings, appended, updated, string_index)
             if new_index != old_index:
                 departed.add(old_index)
             inner = re.sub(r"(<v\b[^>]*>)(.*?)(</v>)", lambda m: m.group(1) + str(new_index) + m.group(3), inner, count=1, flags=re.DOTALL)
@@ -853,12 +1204,13 @@ def _rewrite_sheet_xml(
     return _CELL_RE.sub(rewrite_cell, xml)
 
 
-def _rewrite_comments(xml: str, scan: FileScan, label) -> str:
+def _rewrite_comments(xml: str, hit_index: _SheetHitIndex, label) -> str:
     if "<comment" not in xml:
         return xml
     authors = [unescape(text) for text in re.findall(r"<author>(.*?)</author>", xml, re.DOTALL)]
     extra: list[str] = []
     spent: set[int] = set()
+    by_comment = hit_index.by_comment
 
     def one(match: re.Match[str]) -> str:
         block = match.group(0)
@@ -868,20 +1220,8 @@ def _rewrite_comments(xml: str, scan: FileScan, label) -> str:
             return block
         column, row = _split_ref(ref)
         author_id = int(_attr(head, "authorId") or "0")
-        text_hits = _hits_at(
-            scan,
-            lambda place, c=column, r=row: isinstance(place, CommentPlace)
-            and place.column == c
-            and place.row == r
-            and place.part == "text",
-        )
-        author_hits = _hits_at(
-            scan,
-            lambda place, c=column, r=row: isinstance(place, CommentPlace)
-            and place.column == c
-            and place.row == r
-            and place.part == "author",
-        )
+        text_hits = by_comment.get((column, row, "text"), [])
+        author_hits = by_comment.get((column, row, "author"), [])
         parts = [unescape(text) for text in re.findall(r"<t\b[^>]*>(.*?)</t>", block, re.DOTALL)]
         current = "".join(parts)
         if any(hit.enabled for hit in text_hits):
@@ -966,19 +1306,16 @@ def _write_csv(scan: FileScan, label) -> bytes:
     dialect = _csv_dialect(text)
     rows = list(csv.reader(io.StringIO(text), dialect))
     delimiter = dialect.delimiter
-    for row_index, row in enumerate(rows):
-        for column, value in enumerate(row):
-            if value.lstrip().startswith("="):
-                continue
-            hits = _hits_at(
-                scan,
-                lambda place, c=column, r=row_index: isinstance(place, CellPlace)
-                and place.sheet == 0
-                and place.column == c
-                and place.row == r,
-            )
-            if any(hit.enabled for hit in hits):
-                row[column] = _apply(value, hits, label)
+    hit_index = _index_sheet_hits(scan)
+    if 0 in hit_index.enabled_cell_sheets:
+        by_cell = hit_index.by_cell
+        for row_index, row in enumerate(rows):
+            for column, value in enumerate(row):
+                if value.lstrip().startswith("="):
+                    continue
+                hits = by_cell.get((0, column, row_index))
+                if hits and any(hit.enabled for hit in hits):
+                    row[column] = _apply(value, hits, label)
     rendered = newline.join(_csv_line(row, delimiter) for row in rows)
     if text.endswith(("\n", "\r")):
         rendered += newline
@@ -1089,6 +1426,9 @@ def _guard_biff(records: list[_Rec], *, refuse: bool) -> None:
 def _redact_records(records: list[_Rec], scan: FileScan, label) -> None:
     groups = _groups(records)
     strings = _sst_of(groups[0])
+    hit_index = _index_sheet_hits(scan)
+    by_cell = hit_index.by_cell
+    by_hf = hit_index.by_hf
     uses: list[tuple[_Rec, int, int, int, int]] = []
     for index, group in enumerate(groups[1:]):
         for rec in group:
@@ -1098,8 +1438,8 @@ def _redact_records(records: list[_Rec], scan: FileScan, label) -> None:
             elif rec.typ == BIFF_LABEL and len(rec.payload) >= 6:
                 row, col = struct.unpack_from("<HH", rec.payload, 0)
                 text, _pos = _read_biff_string(rec.payload, 6, short=False)
-                hits = _cell_hit_list(scan, index, col, row)
-                if any(hit.enabled for hit in hits):
+                hits = by_cell.get((index, col, row))
+                if hits and any(hit.enabled for hit in hits):
                     updated = _apply(text, hits, label)
                     rec.payload = rec.payload[:6] + _encode_biff_string(updated, short=False)
                     rec.dirty = True
@@ -1108,15 +1448,10 @@ def _redact_records(records: list[_Rec], scan: FileScan, label) -> None:
                 raw, _pos = _read_biff_string(rec.payload, 0, short=False)
                 slot = "h:odd" if rec.typ == BIFF_HEADER else "f:odd"
                 literals = _literals(raw, refuse=True)
-                grouped = {}
-                for literal_index in range(len(literals)):
-                    grouped[literal_index] = _hits_at(
-                        scan,
-                        lambda place, i=index, s=slot, n=literal_index: isinstance(place, HeaderFooterPlace)
-                        and place.sheet == i
-                        and place.slot == s
-                        and place.literal == n,
-                    )
+                grouped = {
+                    literal_index: by_hf.get((index, slot, literal_index), [])
+                    for literal_index in range(len(literals))
+                }
                 if any(grouped.values()):
                     updated = _rewrite_header(raw, grouped, label)
                     rec.payload = _encode_biff_string(updated, short=False)
@@ -1126,13 +1461,14 @@ def _redact_records(records: list[_Rec], scan: FileScan, label) -> None:
     plans: list[tuple[int, int, int, int, str | None]] = []
     for _rec, index, row, col, sst_index in uses:
         text = original[sst_index] if 0 <= sst_index < len(original) else ""
-        hits = _cell_hit_list(scan, index, col, row)
-        updated = _apply(text, hits, label) if any(hit.enabled for hit in hits) else None
+        hits = by_cell.get((index, col, row))
+        updated = _apply(text, hits, label) if (hits and any(hit.enabled for hit in hits)) else None
         plans.append((index, row, col, sst_index, updated))
     by_index: dict[int, list[tuple[int, int, int, str | None]]] = {}
     for index, row, col, sst_index, updated in plans:
         by_index.setdefault(sst_index, []).append((index, row, col, updated))
     assigned: dict[tuple[int, int, int], int] = {}
+    string_index: dict[str, int] | None = None
     for sst_index, group in by_index.items():
         current = original[sst_index] if 0 <= sst_index < len(original) else ""
         targets = {updated for _i, _r, _c, updated in group if updated is not None}
@@ -1143,6 +1479,7 @@ def _redact_records(records: list[_Rec], scan: FileScan, label) -> None:
             continue
         if not keeps_original and len(targets) == 1:
             strings[sst_index] = next(iter(targets))
+            string_index = None
             for index, row, col, _updated in group:
                 assigned[(index, row, col)] = sst_index
             continue
@@ -1150,11 +1487,18 @@ def _redact_records(records: list[_Rec], scan: FileScan, label) -> None:
             if updated is None or updated == current:
                 assigned[(index, row, col)] = sst_index
                 continue
-            if updated in strings:
-                assigned[(index, row, col)] = strings.index(updated)
+            if string_index is None:
+                string_index = {}
+                for i, existing in enumerate(strings):
+                    string_index.setdefault(existing, i)
+            found_index = string_index.get(updated)
+            if found_index is not None:
+                assigned[(index, row, col)] = found_index
                 continue
+            new_index = len(strings)
             strings.append(updated)
-            assigned[(index, row, col)] = len(strings) - 1
+            string_index[updated] = new_index
+            assigned[(index, row, col)] = new_index
     for rec, index, row, col, sst_index in uses:
         new_index = assigned.get((index, row, col), sst_index)
         if new_index != sst_index:
@@ -1163,7 +1507,7 @@ def _redact_records(records: list[_Rec], scan: FileScan, label) -> None:
             rec.dirty = True
             rec.raw = None
     _write_sst(groups[0], strings, len(uses))
-    _rename_sheets(groups, scan, label)
+    _rename_sheets(groups, hit_index, label)
     _retarget_positions(groups)
 
 
@@ -1177,12 +1521,12 @@ def _cell_hit_list(scan: FileScan, sheet: int, column: int, row: int) -> list[Lo
     )
 
 
-def _rename_sheets(groups: list[list[_Rec]], scan: FileScan, label) -> None:
+def _rename_sheets(groups: list[list[_Rec]], hit_index: _SheetHitIndex, label) -> None:
     bounds = [rec for rec in groups[0] if rec.typ == BIFF_BOUNDSHEET]
     used: set[str] = set()
     for index, rec in enumerate(bounds):
         pos, vis, kind, name = _parse_boundsheet(rec.payload)
-        hits = _hits_at(scan, lambda place, i=index: isinstance(place, SheetNamePlace) and place.sheet == i)
+        hits = hit_index.by_title.get(index, [])
         title = _final_title(name, hits, label, used)
         rec.payload = _encode_boundsheet(pos, vis, kind, title)
         rec.dirty = True
