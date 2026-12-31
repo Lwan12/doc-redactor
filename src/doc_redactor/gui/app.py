@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import subprocess
 import sys
 import time
@@ -102,6 +103,7 @@ from doc_redactor.ruleset import (
 )
 from doc_redactor.scan import (
     KIND_BY_SUFFIX,
+    KIND_PDF,
     LocatedHit,
     MSG_ALREADY_WRITTEN,
     CellPlace,
@@ -117,6 +119,16 @@ from doc_redactor.scan import (
 )
 
 _EXPORT_CHOICES = (("全部规则", "all"), ("只导出勾选的几条", "enabled"))
+_SHOOT_OUTPUT_DIR = r"D:\脱敏输出"
+_SUPPORTED_FILES_HINT = "支持 Word（.docx）、PDF、图片（.png/.jpg/.jpeg）和表格（.xlsx/.xls/.csv）。"
+
+
+def _norm_path_key(path: Path) -> str:
+    try:
+        resolved = str(path.resolve())
+    except OSError:
+        resolved = str(path)
+    return os.path.normcase(resolved)
 
 
 def create_root():
@@ -146,6 +158,21 @@ def _windows_client_area():
     return area.right - area.left - 2 * frame_x, area.bottom - area.top - 2 * frame_y - caption, area.left, area.top
 
 
+def _desktop_client_area(root: tk.Tk):
+    if sys.platform == "win32":
+        return _windows_client_area()
+    try:
+        screen_w = int(root.winfo_screenwidth())
+        screen_h = int(root.winfo_screenheight())
+    except Exception:
+        return None
+    if screen_w <= 0 or screen_h <= 0:
+        return None
+    if sys.platform == "darwin":
+        return max(1, screen_w), max(1, screen_h - 80), 0, 25
+    return max(1, screen_w), max(1, screen_h - 80), 0, 0
+
+
 class App:
     def __init__(self, root: tk.Tk, dnd_type=None, *, shoot: bool = False) -> None:
         self.root = root
@@ -156,14 +183,13 @@ class App:
         root.title("文档脱敏工具")
         width, height = 1440, 900
         position = ""
-        if sys.platform == "win32":
-            client_area = _windows_client_area()
-            if client_area:
-                available_width, available_height, left, top = client_area
-                width = min(width, available_width)
-                height = min(height, available_height)
-                position = f"+{left}+{top}"
-        root.minsize(width, height)
+        client_area = _desktop_client_area(root)
+        if client_area:
+            available_width, available_height, left, top = client_area
+            width = max(1, min(1440, int(available_width)))
+            height = max(1, min(900, int(available_height)))
+            position = f"+{int(left)}+{int(top)}"
+        root.minsize(min(960, width), min(640, height))
         root.geometry(f"{width}x{height}{position}")
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.bind("<Configure>", self._on_configure)
@@ -202,7 +228,6 @@ class App:
         self.save_failed = False
         self.corrupt_name = None
         self.settings_open_msg = None
-        self._reset_lib_snap = None
         self.ruleset = RuleSet()
         self.lib_checked = default_library_checked()
         # Screenshots use a fictional drive letter so the picture does not show this machine.
@@ -229,6 +254,9 @@ class App:
         self.add_watermark_var = tk.BooleanVar(value=self.add_watermark)
         self.output_error: str | None = None
         self.running = False
+        self.writing: bool = False
+        self.write_progress: tuple[int, int, str] = (0, 0, "")
+        self.file_add_notice: tuple[str, str] | None = None
         self.cancelled = False
         self.written = False
         self.scans: list[FileScan] = []
@@ -255,6 +283,13 @@ class App:
         self.import_preview = None
         self.cancel_event: Event | None = None
         self.scan_generation = 0
+        self.write_generation: int = 0
+        self._scan_queue: queue.Queue | None = None
+        self._write_queue: queue.Queue | None = None
+        self._write_cancel: Event | None = None
+        self._scan_poll_job = None
+        self._write_poll_job = None
+        self._output_check_job = None
         self.toast = None
         self._undo_job = None
         self._word_undo_job = None
@@ -323,19 +358,64 @@ class App:
         except Exception:
             self.dnd_ok = False
 
+    def _cancel_job(self, attr: str) -> None:
+        job = getattr(self, attr, None)
+        if job is not None:
+            try:
+                self.root.after_cancel(job)
+            except tk.TclError:
+                pass
+            setattr(self, attr, None)
+
     def add_files(self, paths) -> None:
+        existing = {_norm_path_key(p) for p in self.files}
+        added = 0
+        skipped_unsupported = 0
+        skipped_dup = 0
+        skipped_missing = 0
+        unsupported_exts: set[str] = set()
         for raw in paths:
             path = Path(str(raw).strip("{}"))
             if not path.is_file():
+                skipped_missing += 1
                 continue
-            if path.suffix.lower() not in KIND_BY_SUFFIX:
+            suffix = path.suffix.lower()
+            if suffix not in KIND_BY_SUFFIX:
+                skipped_unsupported += 1
+                unsupported_exts.add(suffix or "无扩展名")
                 continue
-            if path in self.files:
+            key = _norm_path_key(path)
+            if key in existing:
+                skipped_dup += 1
                 continue
+            existing.add(key)
             self.files.append(path)
             self.file_sizes.append(size_label(path))
             self.file_status.append("pending")
-        self.cancelled = False
+            added += 1
+        if added > 0:
+            self.cancelled = False
+        exts = "、".join(sorted(unsupported_exts))
+        if skipped_unsupported and added == 0:
+            self.file_add_notice = (
+                "warn",
+                f"未添加：{skipped_unsupported} 个文件格式暂不支持（{exts}）。{_SUPPORTED_FILES_HINT}",
+            )
+        elif skipped_unsupported and added > 0:
+            self.file_add_notice = (
+                "warn",
+                f"已添加 {added} 个文件，忽略 {skipped_unsupported} 个不支持的文件（{exts}）。",
+            )
+        elif skipped_dup and added == 0:
+            self.file_add_notice = ("info", f"所选 {skipped_dup} 个文件已在列表中，未重复添加。")
+        elif added == 0:
+            self.file_add_notice = ("info", f"没有找到支持的文件。{_SUPPORTED_FILES_HINT}")
+        else:
+            self.file_add_notice = None
+        self.refresh()
+
+    def dismiss_file_add_notice(self) -> None:
+        self.file_add_notice = None
         self.refresh()
 
     def toggle_file_selected(self, path: Path) -> None:
@@ -344,7 +424,9 @@ class App:
             self.file_selected.remove(key)
         else:
             self.file_selected.add(key)
-        self.refresh()
+        updater = getattr(self.main_view, "update_file_selection", None)
+        if not (callable(updater) and updater()):
+            self.refresh()
 
     def remove_paths(self, drop: set[str]) -> None:
         self.files, self.file_sizes, self.file_status = without_paths(
@@ -358,6 +440,7 @@ class App:
             self.remove_paths(set(self.file_selected))
 
     def go_rules_step(self) -> None:
+        self.validate_output_now()
         if not self.files or self.output_error:
             return
         self.apply_prefix_input()
@@ -379,7 +462,7 @@ class App:
 
     def on_step(self, index: int) -> None:
         if not step_clickable(
-            target=index, current=self.current_step(), reached=self.reached, running=self.running
+            target=index, current=self.current_step(), reached=self.reached, running=self.running or self.writing
         ):
             return
         self.request_leave(index)
@@ -404,6 +487,8 @@ class App:
 
     def request_leave(self, target) -> bool:
         """Step bar and back buttons share this. Stay leaves the preview alone."""
+        if self.writing:
+            return False
         decision = decide_leave(
             on_result=self.screen == "result",
             written=self.written,
@@ -480,6 +565,13 @@ class App:
         for path in sorted(folder.rglob("*")):
             if path.suffix.lower() in KIND_BY_SUFFIX and path.is_file():
                 found.append(path)
+        if not found:
+            self.file_add_notice = (
+                "info",
+                f"这个文件夹里没有找到支持的文件。{_SUPPORTED_FILES_HINT}",
+            )
+            self.refresh()
+            return
         self.add_files(found)
 
     def clear_files(self) -> None:
@@ -491,12 +583,33 @@ class App:
         chosen = filedialog.askdirectory(title="选择输出目录")
         if chosen:
             self.output_var.set(chosen)
+            self._cancel_job("_output_check_job")
             self._check_output()
             self.persist_now()
             self.refresh()
 
     def _check_output(self) -> None:
-        self.output_error = check_output_dir(self.output_var.get()).error
+        raw = self.output_var.get()
+        if self.shoot and raw == _SHOOT_OUTPUT_DIR:
+            return
+        self.output_error = check_output_dir(raw).error
+
+    def schedule_output_check(self) -> None:
+        self._cancel_job("_output_check_job")
+        try:
+            self._output_check_job = self.root.after(300, self.validate_output_now)
+        except tk.TclError:
+            self._output_check_job = None
+
+    def validate_output_now(self) -> None:
+        self._cancel_job("_output_check_job")
+        prev_error = self.output_error
+        self._check_output()
+        updater = getattr(self.main_view, "update_output_error", None)
+        if callable(updater) and updater():
+            return
+        if self.output_error != prev_error:
+            self.refresh()
 
     def set_remove_hf(self, value: bool) -> None:
         self.remove_hf = bool(value)
@@ -510,7 +623,7 @@ class App:
 
     def toggle_file_hf(self, scan) -> None:  # noqa: D401
         """Per-file box on the result page. Not remembered, and not a rule change."""
-        if self.written or not scan.hf_found:
+        if self.written or self.writing or not scan.hf_found:
             return
         scan.hf_keep = not scan.hf_keep
         self.refresh()
@@ -518,6 +631,8 @@ class App:
     def toggle_file_hf_confirm(self, scan) -> None:
         """「确认删除 / 撤销确认」 for one file's blocks found by repetition.
         Not remembered, not a rule change; nothing changes once written."""
+        if self.writing:
+            return
         set_file_hf_confirmed(scan, not scan.hf_confirmed, written=self.written)
         self.refresh()
 
@@ -603,9 +718,8 @@ class App:
         )
         if choice != "reset":
             return
-        self._reset_lib_snap = list(self.lib_checked)
-        self._reset_hf_snap = self.remove_hf
-        self.ruleset.restore_defaults(label=MSG_RESET_DONE, desktop=True)
+        meta = {"lib_checked": list(self.lib_checked), "remove_hf": self.remove_hf}
+        self.ruleset.restore_defaults(label=MSG_RESET_DONE, desktop=True, meta=meta)
         self.lib_checked = default_library_checked()
         self.remove_hf = True
         self.remove_hf_var.set(True)
@@ -617,6 +731,14 @@ class App:
         if 0 <= index < len(self.ruleset.rules):
             self.ruleset.set_enabled(index, enabled)
             self.persist_now()
+            if self.screen == "rules" and self.rules_page == "list":
+                updater = getattr(self.rules_view, "update_list_row", None)
+                if callable(updater) and updater(index):
+                    return
+            if self.screen == "main" and self.main_step == 1:
+                updater = getattr(self.main_view, "update_rule_toggles", None)
+                if callable(updater) and updater():
+                    return
             self.refresh()
 
     def show_rules(self) -> None:
@@ -730,7 +852,6 @@ class App:
         if index is None or not (0 <= index < len(self.ruleset.rules)):
             return
         replacement = (self.builtin_form.get("replacement") or "").strip()
-        self._reset_lib_snap = None
         self.ruleset.update_replacement(index, replacement)
         self.persist_now()
         self._arm_undo_expiry()
@@ -747,7 +868,6 @@ class App:
     def reset_single_rule(self, index: int) -> None:
         if not self.ruleset.reset_rule(index, desktop=True):
             return
-        self._reset_lib_snap = None
         self.persist_now()
         self._arm_undo_expiry()
         reloaded = (
@@ -819,7 +939,6 @@ class App:
             reason = cap.delete_lock_reason or "这条规则为系统必选，不能删除；如需暂不使用请在列表取消勾选。"
             self._show_toast(reason)
             return
-        self._reset_lib_snap = None
         rule = self.ruleset.delete(index)
         self.persist_now()
         self.refresh()
@@ -850,14 +969,13 @@ class App:
             self.refresh()
 
     def undo_rules(self) -> None:
-        self.ruleset.undo()
-        if self._reset_lib_snap is not None:
-            self.lib_checked = self._reset_lib_snap
-            self._reset_lib_snap = None
-        if getattr(self, "_reset_hf_snap", None) is not None:
-            self.remove_hf = self._reset_hf_snap
-            self.remove_hf_var.set(self.remove_hf)
-            self._reset_hf_snap = None
+        ok, meta = self.ruleset.undo_with_meta()
+        if ok and isinstance(meta, dict):
+            if "lib_checked" in meta:
+                self.lib_checked = list(meta["lib_checked"])
+            if "remove_hf" in meta:
+                self.remove_hf = bool(meta["remove_hf"])
+                self.remove_hf_var.set(self.remove_hf)
         self.persist_now()
         if self._undo_job is not None:
             try:
@@ -952,7 +1070,6 @@ class App:
             extra_flags=extra_flags,
             replacement=form.get("replacement") or "",
         )
-        self._reset_lib_snap = None
         if index is not None:
             self.ruleset.replace(index, rule)
         else:
@@ -1051,7 +1168,6 @@ class App:
             case_sensitive=bool(form.get("case_sensitive")),
             replacement=form.get("replacement") or "",
         )
-        self._reset_lib_snap = None
         if form.get("index") is None:
             self.ruleset.add(rule)
         else:
@@ -1073,11 +1189,16 @@ class App:
         self.refresh()
 
     def add_library(self) -> None:
-        self._reset_lib_snap = None
-        self.ruleset.add_from_library(common_library(), self.lib_checked)
-        self.persist_now()
+        added = self.ruleset.add_from_library(common_library(), self.lib_checked)
+        if added > 0:
+            self.persist_now()
+            self._arm_undo_expiry()
         self.rules_page = "list"
         self.refresh()
+        if added == 0:
+            self._show_toast("所选规则都已在「我的规则」里，没有重复添加。")
+        else:
+            self._show_toast(f"已添加 {added} 条规则到「我的规则」。", self.undo_rules)
 
     def browse_import(self) -> None:
         path = filedialog.askopenfilename(title="导入规则", filetypes=[("YAML", "*.yaml *.yml"), ("所有文件", "*.*")])
@@ -1090,7 +1211,6 @@ class App:
     def confirm_import(self) -> None:
         if self.import_preview is None:
             return
-        self._reset_lib_snap = None
         self.ruleset.apply_import(self.import_preview)
         self.persist_now()
         self.rules_page = "list"
@@ -1118,14 +1238,19 @@ class App:
         self.ruleset.save(path, only_enabled=(choice == "enabled"))
 
     def start_scan(self) -> None:
-        if not self.files or not self.ruleset.enabled_rules() or self.output_error:
+        if self.running or self.writing or not self.files or not self.ruleset.enabled_rules():
             return
         self._check_output()
         if self.output_error:
             self.refresh()
             return
+        self._cancel_job("_scan_poll_job")
         self.scan_generation = bump_generation(self.scan_generation)
         ticket = ScanTicket(self.scan_generation)
+        cancel_event = Event()
+        scan_queue: queue.Queue = queue.Queue()
+        self.cancel_event = cancel_event
+        self._scan_queue = scan_queue
         self.running = True
         self.cancelled = False
         self.written = False
@@ -1135,38 +1260,95 @@ class App:
         self.main_step = 1
         self.file_status = ["pending"] * len(self.files)
         self.show("main")
-        self.cancel_event = Event()
         engine = self.ruleset.to_engine()
         paths = list(self.files)
+        remove_hf = self.remove_hf
 
-        def worker():
+        def worker(
+            cancel_event: Event = cancel_event,
+            scan_queue: queue.Queue = scan_queue,
+            ticket: ScanTicket = ticket,
+        ) -> None:
             def progress(index, _path, status):
                 mapped = {"running": "running", "ok": "scanned", "nohit": "scanned", "fail": "fail"}.get(status, status)
+                scan_queue.put(("progress", ticket, index, mapped))
 
-                def apply(index=index, mapped=mapped, ticket=ticket):
-                    if not is_current(ticket, self.scan_generation):
-                        return
-                    if index < len(self.file_status):
-                        self.file_status[index] = mapped
-                    self.refresh()
+            try:
+                results = scan_paths(paths, engine, cancel=cancel_event, progress=progress, remove_hf=remove_hf)
+            except Exception as exc:
+                scan_queue.put(("error", ticket, str(exc)))
+            else:
+                scan_queue.put(("done", ticket, results))
 
-                self.root.after(0, apply)
-
-            results = scan_paths(paths, engine, cancel=self.cancel_event, progress=progress, remove_hf=self.remove_hf)
-            self.root.after(0, lambda results=results, ticket=ticket: self._scan_done(results, ticket))
-
+        try:
+            self._scan_poll_job = self.root.after(30, self._poll_scan_queue)
+        except tk.TclError:
+            self._scan_poll_job = None
         Thread(target=worker, daemon=True).start()
+
+    def _poll_scan_queue(self) -> None:
+        self._scan_poll_job = None
+        q = self._scan_queue
+        if q is None:
+            return
+        progressed = False
+        finished = False
+        while True:
+            try:
+                item = q.get_nowait()
+            except queue.Empty:
+                break
+            kind = item[0]
+            ticket = item[1]
+            if not is_current(ticket, self.scan_generation):
+                continue
+            if kind == "progress":
+                index, mapped = item[2], item[3]
+                if 0 <= index < len(self.file_status):
+                    self.file_status[index] = mapped
+                    progressed = True
+            elif kind == "done":
+                results = item[2]
+                finished = True
+                self._scan_queue = None
+                self._scan_done(results, ticket)
+                return
+            elif kind == "error":
+                finished = True
+                self._scan_queue = None
+                self._scan_error(ticket)
+                return
+        if progressed:
+            updater = getattr(self.main_view, "update_scan_progress", None)
+            if not (callable(updater) and updater()):
+                self.refresh()
+        if self.running and not finished and self._scan_queue is q:
+            try:
+                self._scan_poll_job = self.root.after(30, self._poll_scan_queue)
+            except tk.TclError:
+                pass
+
+    def _scan_error(self, ticket: ScanTicket) -> None:
+        if not is_current(ticket, self.scan_generation):
+            return
+        self.running = False
+        self.cancelled = True
+        self.scans = discard_scan_results(self.scans)
+        self.file_status = ["cancelled" for _ in self.file_status]
+        self.main_step = 1
+        self.refresh()
+        self._show_toast("扫描过程出错，已停止扫描。请检查文件后重试。")
 
     def cancel_scan(self) -> None:
         self.scan_generation = bump_generation(self.scan_generation)
         if self.cancel_event is not None:
             self.cancel_event.set()
+        self._cancel_job("_scan_poll_job")
+        self._scan_queue = None
         self.running = False
         self.cancelled = True
         self.scans = discard_scan_results(self.scans)
-        self.file_status = [
-            "cancelled" if s in {"pending", "running"} else s for s in self.file_status
-        ]
+        self.file_status = ["cancelled" for _ in self.file_status]
         self.main_step = 1
         self.refresh()
 
@@ -1239,7 +1421,7 @@ class App:
 
     def toggle_hit(self, hit_id: int) -> None:
         hit = self.hit_by_id(hit_id)
-        if hit is None or self.written:
+        if hit is None or self.written or self.writing:
             return
         place = hit.place
         if isinstance(place, CellPlace):
@@ -1256,8 +1438,10 @@ class App:
                 if hit.hit_id == hit_id:
                     self.selected = i
                     self.current_hit = hit_id
-                    if hit.unit.startswith("page:"):
-                        self.pdf_page = hit.page
+                    if (
+                        scan.kind == KIND_PDF and isinstance(hit.page, int) and hit.page >= 0
+                    ) or hit.unit.startswith("page:"):
+                        self.pdf_page = int(hit.page)
                     if hit.place is not None:
                         self.sheet_tab = hit.place.sheet
                     return
@@ -1322,7 +1506,7 @@ class App:
             self.refresh()
 
     def toggle_draw_mode(self) -> None:
-        if self.written:
+        if self.written or self.writing:
             return
         self.draw_mode = not self.draw_mode
         self.refresh()
@@ -1346,7 +1530,7 @@ class App:
         return max(used, default=0) + 1
 
     def add_manual_hit(self, scan, *, page: int, boxes, rects, unit: str) -> None:
-        if self.written:
+        if self.written or self.writing:
             return
         from doc_redactor.ruleset import MANUAL_NAME
 
@@ -1370,7 +1554,7 @@ class App:
         self.refresh()
 
     def delete_current_manual(self) -> None:
-        if self.written or self.current_hit is None:
+        if self.written or self.writing or self.current_hit is None:
             return
         from doc_redactor.ruleset import MANUAL_NAME
 
@@ -1385,7 +1569,7 @@ class App:
                     return
 
     def clear_page_manual(self, scan, page: int) -> None:
-        if self.written:
+        if self.written or self.writing:
             return
         from doc_redactor.ruleset import MANUAL_NAME
 
@@ -1398,7 +1582,7 @@ class App:
         self.refresh()
 
     def undo_manual(self) -> None:
-        if self.written or not self._manual_undo:
+        if self.written or self.writing or not self._manual_undo:
             return
         scan, before, after = self._manual_undo.pop()
         self._manual_redo.append((scan, before, after))
@@ -1406,7 +1590,7 @@ class App:
         self.refresh()
 
     def redo_manual(self) -> None:
-        if self.written or not self._manual_redo:
+        if self.written or self.writing or not self._manual_redo:
             return
         scan, before, after = self._manual_redo.pop()
         self._manual_undo.append((scan, before, after))
@@ -1453,21 +1637,17 @@ class App:
         return rows
 
     def restore_all_hits(self) -> None:
-        if self.written:
+        if self.written or self.writing:
             return
         for scan in self.scans:
             for hit in scan.hits:
                 hit.enabled = True
         self.refresh()
 
-    @certificate_export()
-    def write_files(self, *, retry: bool = False) -> None:
-        """Each write gets a new timestamp folder. Retry stays in that folder and skips successes."""
-        if not write_allowed(has_fresh_scans=bool(self.scans)) or self.running:
-            return
+    def _prepare_write_targets(self, *, retry: bool) -> tuple[Path, list[FileScan]] | None:
         if retry:
             if not self.write_errors or self.batch_dir is None:
-                return
+                return None
             batch = self.batch_dir
             # A leftover or a failed check would only fail again (and a file
             # that could not be deleted must not pass as "already written").
@@ -1483,28 +1663,10 @@ class App:
             batch = allocate_batch_dir(parent, datetime.now())
             targets = list(self.scans)
         if not targets:
-            return
-        # A fresh write always gets a new timestamp folder, so it never meets an
-        # existing file. Retry stays in that folder and still does not overwrite.
-        try:
-            results = write_scans(
-                targets,
-                batch,
-                replacements=self.ruleset.replacements(),
-                overwrite=False,
-                sequence=False,
-                engine=self.ruleset.to_engine(),
-                add_watermark=self.add_watermark,
-                classify=True,
-                prefix=self.apply_prefix_input() if hasattr(self, "output_prefix_var") else "",
-            )
-        except OSError as exc:
-            results = blocked_write_results(targets, output_dir_unwritable(exc))
-        except ValueError as exc:
-            message = str(exc)
-            if not message.startswith("输出文件夹不能写入"):
-                message = "输出文件夹不能写入：无法创建"
-            results = blocked_write_results(targets, message)
+            return None
+        return batch, targets
+
+    def _apply_write_results(self, batch: Path, targets: list[FileScan], results: list) -> None:
         new_paths = []
         for scan, item in zip(targets, results):
             key = str(scan.path)
@@ -1535,7 +1697,155 @@ class App:
         self.written = decide_written(self.written, results)
         if self.written:
             self.clear_manual_history()
+
+    @certificate_export()
+    def write_files(self, *, retry: bool = False) -> None:
+        """Each write gets a new timestamp folder. Retry stays in that folder and skips successes."""
+        if self.writing or self.running or not write_allowed(has_fresh_scans=bool(self.scans)):
+            return
+        prepared = self._prepare_write_targets(retry=retry)
+        if prepared is None:
+            return
+        batch, targets = prepared
+        # A fresh write always gets a new timestamp folder, so it never meets an
+        # existing file. Retry stays in that folder and still does not overwrite.
+        try:
+            results = write_scans(
+                targets,
+                batch,
+                replacements=self.ruleset.replacements(),
+                overwrite=False,
+                sequence=False,
+                engine=self.ruleset.to_engine(),
+                add_watermark=self.add_watermark,
+                classify=True,
+                prefix=self.apply_prefix_input() if hasattr(self, "output_prefix_var") else "",
+            )
+        except OSError as exc:
+            results = blocked_write_results(targets, output_dir_unwritable(exc))
+        except ValueError as exc:
+            message = str(exc)
+            if not message.startswith("输出文件夹不能写入"):
+                message = "输出文件夹不能写入：无法创建"
+            results = blocked_write_results(targets, message)
+        self._apply_write_results(batch, targets, results)
         self.refresh()
+
+    def start_write(self, *, retry: bool = False) -> None:
+        if self.writing or self.running or not write_allowed(has_fresh_scans=bool(self.scans)):
+            return
+        if not retry and self.written:
+            return
+        prepared = self._prepare_write_targets(retry=retry)
+        if prepared is None:
+            return
+        batch, targets = prepared
+        self._cancel_job("_write_poll_job")
+        self.write_generation += 1
+        gen = self.write_generation
+        cancel_event = Event()
+        write_queue: queue.Queue = queue.Queue()
+        self.writing = True
+        self.write_progress = (0, len(targets), targets[0].path.name)
+        self._write_cancel = cancel_event
+        self._write_queue = write_queue
+        replacements = self.ruleset.replacements()
+        engine = self.ruleset.to_engine()
+        add_watermark = self.add_watermark
+        prefix = self.apply_prefix_input() if hasattr(self, "output_prefix_var") else ""
+        self.refresh()
+
+        done_count = 0
+
+        def worker(
+            gen: int = gen,
+            cancel_event: Event = cancel_event,
+            write_queue: queue.Queue = write_queue,
+        ) -> None:
+            nonlocal done_count
+
+            def progress(index, path, status):
+                nonlocal done_count
+                name = Path(path).name if path else ""
+                if status in {"done", "fail", "skipped"}:
+                    done_count = max(done_count, int(index) + 1)
+                write_queue.put(("progress", gen, done_count, name))
+
+            try:
+                with certificate_export():
+                    results = write_scans(
+                        targets,
+                        batch,
+                        replacements=replacements,
+                        overwrite=False,
+                        sequence=False,
+                        engine=engine,
+                        add_watermark=add_watermark,
+                        classify=True,
+                        prefix=prefix,
+                        cancel=cancel_event,
+                        progress=progress,
+                    )
+            except OSError as exc:
+                results = blocked_write_results(targets, output_dir_unwritable(exc))
+            except ValueError as exc:
+                message = str(exc)
+                if not message.startswith("输出文件夹不能写入"):
+                    message = "输出文件夹不能写入：无法创建"
+                results = blocked_write_results(targets, message)
+            except Exception:
+                results = blocked_write_results(targets, "写出过程出现意外错误，未能完成。")
+            write_queue.put(("done", gen, batch, targets, results))
+
+        try:
+            self._write_poll_job = self.root.after(30, self._poll_write_queue)
+        except tk.TclError:
+            self._write_poll_job = None
+        Thread(target=worker, daemon=True).start()
+
+    def _poll_write_queue(self) -> None:
+        self._write_poll_job = None
+        q = self._write_queue
+        if q is None:
+            return
+        progressed = False
+        finished = False
+        while True:
+            try:
+                item = q.get_nowait()
+            except queue.Empty:
+                break
+            kind = item[0]
+            gen = item[1]
+            if gen != self.write_generation:
+                continue
+            if kind == "progress":
+                done_count, filename = item[2], item[3]
+                total = self.write_progress[1]
+                self.write_progress = (done_count, total, filename)
+                progressed = True
+            elif kind == "done":
+                batch, targets, results = item[2], item[3], item[4]
+                finished = True
+                self.writing = False
+                self._write_cancel = None
+                self._write_queue = None
+                self._apply_write_results(batch, targets, results)
+                self.refresh()
+                return
+        if progressed:
+            updater = getattr(self.result_view, "update_write_progress", None)
+            if not (callable(updater) and updater()):
+                self.refresh()
+        if self.writing and not finished and self._write_queue is q:
+            try:
+                self._write_poll_job = self.root.after(30, self._poll_write_queue)
+            except tk.TclError:
+                pass
+
+    def cancel_write(self) -> None:
+        if self._write_cancel is not None:
+            self._write_cancel.set()
 
     def export_hit_list(self) -> None:
         path = filedialog.asksaveasfilename(
@@ -1572,6 +1882,18 @@ class App:
             )
             if choice != "close":
                 return
+        self.scan_generation = bump_generation(self.scan_generation)
+        self.write_generation += 1
+        if self.cancel_event is not None:
+            self.cancel_event.set()
+        if self._write_cancel is not None:
+            self._write_cancel.set()
+        for attr in ("_scan_poll_job", "_write_poll_job", "_output_check_job", "_undo_job", "_word_undo_job"):
+            self._cancel_job(attr)
+        self._scan_queue = None
+        self._write_queue = None
+        self.running = False
+        self.writing = False
         self.scans = []
         self.root.destroy()
 
@@ -1602,6 +1924,9 @@ class App:
                 pass
         self.cancelled = False
         self.running = False
+        self.writing = False
+        self.write_progress = (0, 0, "")
+        self.file_add_notice = None
         self.written = False
         self.hide_text = False
         self.preview_mode = "orig"
@@ -1619,7 +1944,6 @@ class App:
         self.save_failed = False
         self.corrupt_name = None
         self.settings_open_msg = None
-        self._reset_lib_snap = None
         self.rules_page = "list"
         self.rule_form = _empty_rule_form()
         self.word_form = _empty_word_form()
@@ -1639,7 +1963,10 @@ class App:
         self.pin_step_tip = None
         self.output_display = None
         self.file_selected = set()
-        self.output_var.set(r"D:\脱敏输出")
+        self.output_var.set(_SHOOT_OUTPUT_DIR)
+        self._cancel_job("_output_check_job")
+        self._cancel_job("_scan_poll_job")
+        self._cancel_job("_write_poll_job")
         self.output_prefix_var.set("")
         self.prefix_notice = None
         self.drop_step_tip()
@@ -1857,6 +2184,10 @@ class App:
             elif key == "res-written":
                 self.selected = 0
                 self.written = True
+            elif key == "res-writing":
+                self.selected = 0
+                self.writing = True
+                self.write_progress = (1, 3, "入组统计报告_V2.pdf")
             elif key == "res-backhint":
                 self.selected = 0
                 if self.scans[0].hits:
