@@ -1159,17 +1159,24 @@ class MainView:
             rendered.append(state)
         sb = ttk.Scrollbar(tree_host, orient="vertical", command=tree.yview)
 
+        shown = [False]
+
         def on_rule_files_yscroll(first: str, last: str) -> None:
             sb.set(first, last)
             try:
                 needs = float(first) > 0.0 or float(last) < 1.0
             except (TypeError, ValueError):
                 needs = False
-            mapped = bool(sb.winfo_manager())
-            if needs and not mapped:
-                sb.pack(side="right", fill="y", before=tree)
-            elif not needs and mapped:
-                sb.pack_forget()
+            if needs == shown[0]:
+                return
+            shown[0] = needs
+            try:
+                if needs:
+                    sb.pack(side="right", fill="y", before=tree)
+                else:
+                    sb.pack_forget()
+            except tk.TclError:
+                pass
 
         tree.configure(yscrollcommand=on_rule_files_yscroll)
         tree.pack(side="left", fill="both", expand=True)

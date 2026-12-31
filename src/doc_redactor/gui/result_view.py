@@ -786,21 +786,26 @@ class ResultView:
         )
         file_scroll.configure(command=tree.yview)
 
+        scroll_shown = [False]
+
         def on_file_yscroll(first, last) -> None:
             file_scroll.set(first, last)
             try:
                 f, l = float(first), float(last)
             except (TypeError, ValueError):
                 return
+            needs = not (f <= 0.0 and l >= 1.0)
+            if needs == scroll_shown[0]:
+                return
+            scroll_shown[0] = needs
             try:
-                if f <= 0.0 and l >= 1.0:
-                    if file_scroll.winfo_ismapped():
-                        file_scroll.pack_forget()
-                elif not file_scroll.winfo_ismapped():
+                if needs:
                     if tree.winfo_manager() == "pack":
                         file_scroll.pack(side="right", fill="y", before=tree)
                     else:
                         file_scroll.pack(side="right", fill="y")
+                else:
+                    file_scroll.pack_forget()
             except tk.TclError:
                 pass
 
@@ -1026,7 +1031,7 @@ class ResultView:
                 cell(len(cats) + 1, file_index + 1, "—")
         cell(len(cats) + 1, ncols - 1, str(grand))
 
-        state = {"busy": False}
+        state = {"busy": False, "x_shown": False, "y_shown": False, "last_key": None}
 
         def sync(_event=None) -> None:
             if state["busy"] or not (canvas.winfo_exists() and table.winfo_exists()):
@@ -1038,22 +1043,30 @@ class ResultView:
                 if cw <= 1 or ch <= 1:
                     return
                 target_w = max(cw, min_table_w)
-                canvas.itemconfigure(win_id, width=target_w)
                 req_w = max(min_table_w, table.winfo_reqwidth())
                 req_h = table.winfo_reqheight()
                 sr_w = max(target_w, req_w)
                 sr_h = max(ch, req_h)
+                key = (cw, ch, sr_w, req_h)
+                if key == state["last_key"]:
+                    return
+                state["last_key"] = key
+                canvas.itemconfigure(win_id, width=target_w)
                 canvas.configure(scrollregion=(0, 0, max(1, sr_w), max(1, sr_h)))
-                if sr_w > cw + 1:
-                    if not xscroll.winfo_ismapped():
+                need_x = sr_w > cw + 1
+                if need_x != state["x_shown"]:
+                    state["x_shown"] = need_x
+                    if need_x:
                         xscroll.grid(row=1, column=0, sticky="ew")
-                elif xscroll.winfo_ismapped():
-                    xscroll.grid_remove()
-                if req_h > ch + 1:
-                    if not yscroll.winfo_ismapped():
+                    else:
+                        xscroll.grid_remove()
+                need_y = req_h > ch + 1
+                if need_y != state["y_shown"]:
+                    state["y_shown"] = need_y
+                    if need_y:
                         yscroll.grid(row=0, column=1, sticky="ns")
-                elif yscroll.winfo_ismapped():
-                    yscroll.grid_remove()
+                    else:
+                        yscroll.grid_remove()
                 bbox = table.grid_bbox(0, 0)
                 if bbox and bbox[2] >= 40:
                     # Wrap inside the name cell. Wider than the cell clips the last glyph.
@@ -1068,14 +1081,14 @@ class ResultView:
 
         def on_ywheel(event) -> str:
             units = _wheel_units(getattr(event, "delta", 0))
-            if units and yscroll.winfo_ismapped():
+            if units and state["y_shown"]:
                 canvas.yview_scroll(units, "units")
                 return "break"
             return ""
 
         def on_xwheel(event) -> str:
             units = _wheel_units(getattr(event, "delta", 0))
-            if units and xscroll.winfo_ismapped():
+            if units and state["x_shown"]:
                 canvas.xview_scroll(units, "units")
                 return "break"
             return ""
@@ -1083,8 +1096,8 @@ class ResultView:
         for widget in (canvas, table):
             widget.bind("<MouseWheel>", on_ywheel, add="+")
             widget.bind("<Shift-MouseWheel>", on_xwheel, add="+")
-            widget.bind("<Button-4>", lambda _e: (canvas.yview_scroll(-1, "units"), "break")[1] if yscroll.winfo_ismapped() else "", add="+")
-            widget.bind("<Button-5>", lambda _e: (canvas.yview_scroll(1, "units"), "break")[1] if yscroll.winfo_ismapped() else "", add="+")
+            widget.bind("<Button-4>", lambda _e: (canvas.yview_scroll(-1, "units"), "break")[1] if state["y_shown"] else "", add="+")
+            widget.bind("<Button-5>", lambda _e: (canvas.yview_scroll(1, "units"), "break")[1] if state["y_shown"] else "", add="+")
 
         # Grid works out column widths at idle time, after <Configure>; read
         # the cell width then, or the names wrap to the previous width.
@@ -3019,15 +3032,16 @@ class ResultView:
         """
         wanted = int(tree.cget("height"))
         total_rows = len(tree.get_children())
-        state = {"busy": False, "hf": HF_FULL}
+        state = {"busy": False, "hf": HF_FULL, "cat_scroll_shown": False, "last_avail": None}
         hf_frames = {r.frame for r in hf_rows}
 
         def fit(_event=None) -> None:
             if state["busy"] or not (parent.winfo_exists() and tree.winfo_exists()):
                 return
             avail = parent.winfo_height()
-            if avail < 50:
+            if avail < 50 or avail == state["last_avail"]:
                 return
+            state["last_avail"] = avail
             state["busy"] = True
             try:
                 row_h = _tree_row_height(tree)
@@ -3059,14 +3073,17 @@ class ResultView:
                 )
                 if rows != shown:
                     tree.configure(height=rows)
-                if rows < total_rows:
-                    if not cat_scroll.winfo_ismapped():
+                need_scroll = rows < total_rows
+                if need_scroll != state["cat_scroll_shown"]:
+                    state["cat_scroll_shown"] = need_scroll
+                    if need_scroll:
                         cat_scroll.pack(side="right", fill="y", before=tree)
+                    else:
+                        cat_scroll.pack_forget()
+                if need_scroll:
                     sel = tree.selection()
                     if sel:
                         tree.see(sel[0])
-                elif cat_scroll.winfo_ismapped():
-                    cat_scroll.pack_forget()
             except tk.TclError:
                 pass
             finally:
