@@ -19,6 +19,13 @@ from doc_redactor.backpath import (
     MSG_KEPT,
     MSG_STALE,
     MSG_STALE_DROP,
+    MSG_STEP_TIP_KEEP,
+    MSG_STEP_TIP_LOSE,
+    MSG_STEP_TIP_RESCAN_LOSE,
+    MSG_STEP_TIP_RESCAN_WRITTEN,
+    STEP_NAMES,
+    STEP_RULES,
+    STEP_SCAN,
     ScanTicket,
     UncheckMemory,
     allocate_batch_dir,
@@ -44,6 +51,7 @@ from doc_redactor.backpath import (
     rules_signature,
     session_signature,
     step_clickable,
+    step_tip,
     without_paths,
     write_allowed,
 )
@@ -556,3 +564,87 @@ def test_failed_write_leaves_no_half_file_for_retry_to_skip(tmp_path: Path, monk
     monkeypatch.undo()
     retry = write_scans([scan], batch, overwrite=False, sequence=False)
     assert retry[0].note is None and retry[0].dest is not None and retry[0].dest.stat().st_size > 4
+
+
+def test_step_names_and_rescan_tip():
+    assert STEP_NAMES == ("选文件", "选规则", "扫描文件", "查看结果")
+    assert STEP_NAMES[2] == "扫描文件"
+    assert step_tip(on_result=True, written=False, target=STEP_SCAN) == MSG_STEP_TIP_RESCAN_LOSE
+    assert step_tip(on_result=True, written=True, target=STEP_SCAN) == MSG_STEP_TIP_RESCAN_WRITTEN
+    assert step_tip(on_result=True, written=False, target=STEP_RULES) == MSG_STEP_TIP_LOSE
+    assert step_tip(on_result=True, written=True, target=STEP_RULES) == MSG_STEP_TIP_KEEP
+    assert step_tip(on_result=True, written=False) == MSG_STEP_TIP_LOSE
+    assert step_tip(on_result=False, written=False, target=STEP_SCAN) == MSG_STEP_TIP_KEEP
+
+
+def test_write_scans_progress_and_cancel(tmp_path: Path):
+    from threading import Event
+
+    one = tmp_path / "one.docx"
+    two = tmp_path / "two.docx"
+    _docx(one, "ABC-2026-001")
+    _docx(two, "ABC-2026-002")
+    engine = _engine()
+    scans = [scan_path(one, engine), scan_path(two, engine)]
+
+    events: list[tuple[int, str, str]] = []
+    cancel = Event()
+
+    def on_progress(index: int, path: Path, state: str) -> None:
+        events.append((index, path.name, state))
+        if index == 0 and state == "done":
+            cancel.set()
+
+    out = allocate_batch_dir(tmp_path / "out", datetime(2026, 12, 31, 9, 0))
+    results = write_scans(scans, out, cancel=cancel, progress=on_progress)
+    assert len(results) == 1
+    assert results[0].dest is not None and results[0].dest.exists()
+    assert events == [(0, "one.docx", "writing"), (0, "one.docx", "done")]
+
+
+def test_write_scans_progress_reports_fail(tmp_path: Path, monkeypatch):
+    import doc_redactor.scan as scan_mod
+
+    one = tmp_path / "one.docx"
+    _docx(one, "ABC-2026-001")
+    scan = scan_path(one, _engine())
+    events: list[tuple[int, str, str]] = []
+
+    def boom(scan_obj, dest, **kwargs):
+        raise RuntimeError("disk hiccup")
+
+    monkeypatch.setattr(scan_mod, "write_scan", boom)
+    out = allocate_batch_dir(tmp_path / "out-fail", datetime(2026, 12, 31, 9, 1))
+    results = write_scans([scan], out, progress=lambda i, p, s: events.append((i, p.name, s)))
+    assert len(results) == 1 and results[0].error == "disk hiccup"
+    assert events == [(0, "one.docx", "writing"), (0, "one.docx", "fail")]
+
+
+def test_scan_path_cancels_mid_pdf(tmp_path: Path, monkeypatch):
+    from threading import Event
+    import doc_redactor.scan as scan_mod
+
+    pdf_path = tmp_path / "multi.pdf"
+    doc = pymupdf.open()
+    for i in range(4):
+        page = doc.new_page()
+        page.insert_text((72, 72), f"ABC-2026-00{i}")
+    doc.save(pdf_path)
+    doc.close()
+
+    cancel = Event()
+    pages_seen = 0
+    orig_find = scan_mod.find_page_hits
+
+    def counting_find(engine, text):
+        nonlocal pages_seen
+        pages_seen += 1
+        if pages_seen == 1:
+            cancel.set()
+        return orig_find(engine, text)
+
+    monkeypatch.setattr(scan_mod, "find_page_hits", counting_find)
+    result = scan_path(pdf_path, _engine(), cancel=cancel)
+    assert result.status == "cancelled"
+    assert result.hits == []
+    assert pages_seen == 1

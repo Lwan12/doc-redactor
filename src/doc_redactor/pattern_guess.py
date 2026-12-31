@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 import regex as re
 
 TEST_HIT_WARN = 20
+REGEX_PREVIEW_TIMEOUT = 0.05
+REGEX_SCAN_TIMEOUT = 0.5
 
 MODE_EXAMPLES = "examples"
 MODE_PLACEHOLDER = "placeholder"
@@ -26,6 +28,7 @@ MSG_TOO_MANY = (
     "命中了 {n} 处，比平时多很多，可能把不该遮的也遮了。请看高亮；不影响保存，可直接点「确定」。"
 )
 MSG_INVALID = "这条规则暂时用不了：{reason}。请改例子，或改用模板。"
+MSG_TIMEOUT = "这条匹配写法计算过慢，已停止试匹配。请简化写法，或改用例子或模板。"
 MSG_DUP = "已经有一条叫「{name}」的规则了。请换个名字，或选择「覆盖旧的」。"
 
 TEMPLATE_LETTER_DIGIT = "字母+数字编号"
@@ -285,21 +288,60 @@ def preview_replacement(text: str, hits: list[TestHit], replacement: str) -> str
     return out
 
 
-def find_rule_test_hits(rule, text: str) -> list[TestHit]:
+def find_rule_test_hits(
+    rule,
+    text: str,
+    *,
+    timeout: float | None = REGEX_PREVIEW_TIMEOUT,
+) -> list[TestHit]:
     if not text:
         return []
-    from doc_redactor.ruleset import KIND_DETECTOR, RuleSet
+    from doc_redactor.engine import Hit, _wordlist_regex, ascii_word_boundaries
+    from doc_redactor.idcard import ID18_NAME, filter_id_hits, merge_missing_id18
+    from doc_redactor.ruleset import KIND_DETECTOR, KIND_WORDLIST
 
     if rule.kind == KIND_DETECTOR:
         return []
-    probe = copy.deepcopy(rule)
-    probe.enabled = True
-    engine = RuleSet([probe]).to_engine()
-    return [
-        TestHit(start=hit.start, end=hit.end, text=hit.text)
-        for hit in engine.find_hits(text)
-        if hit.category == rule.name
-    ]
+    if rule.kind == KIND_WORDLIST:
+        pattern = _wordlist_regex(list(rule.terms))
+        if not pattern:
+            return []
+        flags = re.DOTALL | re.MULTILINE
+        if not rule.case_sensitive:
+            flags |= re.IGNORECASE
+    else:
+        raw_pattern = rule.pattern
+        if not raw_pattern:
+            if rule.placeholder:
+                guessed = guess_from_placeholder(rule.placeholder)
+                raw_pattern = wrap_pattern(guessed.inner_pattern) if guessed.ok else ""
+            elif rule.examples:
+                guessed = guess_from_examples(rule.examples)
+                raw_pattern = wrap_pattern(guessed.inner_pattern) if guessed.ok else ""
+        if not raw_pattern:
+            return []
+        pattern = ascii_word_boundaries(raw_pattern)
+        flags = rule.compile_flags()
+    try:
+        compiled = re.compile(pattern, flags)
+        raw_hits = [
+            Hit(start=match.start(), end=match.end(), category=rule.name, text=match.group(0))
+            for match in compiled.finditer(text, timeout=timeout)
+            if match.start() != match.end()
+        ]
+    except (TimeoutError, re.error):
+        return []
+    ordered = sorted(raw_hits, key=lambda item: (-(item.end - item.start), item.start))
+    chosen: list[Hit] = []
+    for item in ordered:
+        if any(item.start < kept.end and kept.start < item.end for kept in chosen):
+            continue
+        chosen.append(item)
+    chosen.sort(key=lambda item: item.start)
+    chosen = filter_id_hits(chosen, text)
+    if rule.name == ID18_NAME:
+        chosen = merge_missing_id18(chosen, text)
+    return [TestHit(start=hit.start, end=hit.end, text=hit.text) for hit in chosen]
 
 
 def compile_pattern(inner: str, *, case_sensitive: bool) -> re.Pattern:
@@ -307,12 +349,18 @@ def compile_pattern(inner: str, *, case_sensitive: bool) -> re.Pattern:
     return re.compile(wrap_pattern(inner), flags)
 
 
-def find_test_hits(inner: str, text: str, *, case_sensitive: bool) -> list[TestHit]:
+def find_test_hits(
+    inner: str,
+    text: str,
+    *,
+    case_sensitive: bool,
+    timeout: float | None = REGEX_PREVIEW_TIMEOUT,
+) -> list[TestHit]:
     if not text:
         return []
     compiled = compile_pattern(inner, case_sensitive=case_sensitive)
     hits: list[TestHit] = []
-    for match in compiled.finditer(text):
+    for match in compiled.finditer(text, timeout=timeout):
         if match.start() == match.end():
             continue
         hits.append(TestHit(start=match.start(), end=match.end(), text=match.group(0)))
@@ -457,6 +505,17 @@ def evaluate_rule_form(
     if inner and test_text:
         try:
             hits = find_test_hits(inner, test_text, case_sensitive=case_sensitive)
+        except TimeoutError:
+            return FormEval(
+                status="invalid",
+                message=MSG_TIMEOUT,
+                icon="✕",
+                tone="err",
+                guess=guess,
+                invalid=True,
+                can_save=False,
+                pattern=pattern,
+            )
         except re.error as exc:
             reason = invalid_reason(exc)
             return FormEval(

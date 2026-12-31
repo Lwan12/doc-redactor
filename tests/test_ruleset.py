@@ -599,3 +599,26 @@ def test_default_rules_preserved():
     terms = [t for r in defaults for t in r.terms]
     assert "Acme Pharma" in terms
     assert "Fictizumab" in terms
+
+
+def test_restore_defaults_undo_with_meta_and_wipe_on_mutation():
+    clock = FakeClock()
+    rules = RuleSet(default_rules(), clock=clock)
+    orig_meta = {"lib_checked": [True, False], "remove_hf": False}
+    rules.restore_defaults(label="已恢复默认。", desktop=True, meta=orig_meta)
+    # Mutating caller dict must not corrupt saved undo metadata.
+    orig_meta["lib_checked"].append(True)
+    ok, meta = rules.undo_with_meta()
+    assert ok is True
+    assert meta == {"lib_checked": [True, False], "remove_hf": False}
+    assert rules.undo_with_meta() == (False, None)
+
+    # Subsequent mutation overwrites UndoRecord with meta=None.
+    rules.restore_defaults(label="已恢复默认。", desktop=True, meta={"lib_checked": [True], "remove_hf": True})
+    rules.delete(0)
+    assert rules.undo_with_meta() == (True, None)
+
+    # Expired undo record also clears metadata cleanly.
+    rules.restore_defaults(label="已恢复默认。", desktop=True, meta={"lib_checked": [True], "remove_hf": False})
+    clock.value = UNDO_TTL_SECONDS + 1
+    assert rules.undo_with_meta() == (False, None)
