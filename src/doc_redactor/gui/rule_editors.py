@@ -137,7 +137,6 @@ def _apply_name_to_eval(base_ev, *, name: str, existing_names: list[str], editin
             message=MSG_DUP.format(name=trimmed),
             icon="✕",
             tone="err",
-            hits=[],
             can_save=False,
             duplicate=True,
         )
@@ -222,6 +221,7 @@ def _bind_text_sync(view, widget: tk.Text, sync_fn, *, initial: str):
     def _mark_synced(value: str) -> None:
         state["last"] = value
 
+    _mark_synced.flush = _sync_if_changed
     return _mark_synced
 
 
@@ -857,29 +857,6 @@ def build_custom_edit_page(view) -> None:
     mode_row_cell._radio_var = radio_var
     is_adv_active = active_mode == MODE_ADVANCED
 
-    def switch_basic_mode(chosen: str, *, save_adv: bool = False) -> None:
-        prev_adv = form.get("advanced")
-        if save_adv and prev_adv is not None and str(prev_adv).strip():
-            form["_saved_advanced"] = str(prev_adv)
-        form["input_mode"] = chosen
-        form["_base_mode"] = chosen
-        form["_mode_explicit"] = True
-        form["template"] = chosen == MODE_TEMPLATE
-        form["advanced"] = None
-        form["guessing"] = False
-        view.refresh()
-
-    def restore_saved_advanced() -> None:
-        saved = form.pop("_saved_advanced", None)
-        if saved is None:
-            return
-        form["advanced"] = saved
-        form["input_mode"] = MODE_ADVANCED
-        form["_mode_explicit"] = True
-        form["adv_open"] = True
-        form["guessing"] = False
-        view.refresh()
-
     mode_radios: list[ttk.Radiobutton] = []
     for label_text, value in (
         ("贴几个例子", MODE_EXAMPLES),
@@ -898,118 +875,13 @@ def build_custom_edit_page(view) -> None:
         rb.pack(side="left", padx=(0, 10))
         mode_radios.append(rb)
 
-    # Advanced override banner slot (packed/unpacked in place without losing focus)
+    # Slots rebuilt in place (created here to preserve natural tab order above desc_row)
     adv_banner_slot = tk.Frame(left, bg=BG_PAGE)
-    adv_banner_slot.pack(fill="x")
-    adv_banner = tk.Frame(adv_banner_slot, bg=WARN_BG, highlightthickness=1, highlightbackground=LINE2)
-    adv_banner_in = tk.Frame(adv_banner, bg=WARN_BG)
-    adv_banner_in.pack(fill="x", padx=10, pady=6)
-    ttk.Button(
-        adv_banner_in,
-        text="切回基础方式",
-        command=lambda: switch_basic_mode(_base_mode_for_form(form), save_adv=True),
-    ).pack(side="right", padx=(8, 0))
-    fit_label(
-        adv_banner_in,
-        "ⓘ 当前按高级匹配写法生效（基础方式已暂锁）",
-        bg=WARN_BG,
-        fg=WARN,
-        font=fonts["small"],
-    ).pack(side="left", fill="x", expand=True)
-
-    # Basic mode inputs container (only the active basic mode's controls exist)
     basic_inputs_slot = tk.Frame(left, bg=BG_PAGE)
-    basic_inputs_slot.pack(fill="x")
-    basic_inputs = tk.Frame(basic_inputs_slot, bg=BG_PAGE)
-
-    ex_widget: tk.Text | None = None
-    ph_var: tk.StringVar | None = None
-    letters_var: tk.StringVar | None = None
-    sep_var: tk.StringVar | None = None
-    digits_var: tk.StringVar | None = None
-    digits2_var: tk.StringVar | None = None
-
-    if base_mode == MODE_TEMPLATE:
-        tpl_cell = row(basic_inputs, "模板")
-        tpl_kind_var = _keep_var(view, tk.StringVar(value=form.get("template_kind", TEMPLATES[0])))
-        tpl_box = ttk.Combobox(tpl_cell, values=list(TEMPLATES), textvariable=tpl_kind_var, state="readonly")
-        tpl_box.pack(side="left")
-
-        def on_tpl_kind(_event=None) -> None:
-            chosen = tpl_kind_var.get()
-            if form.get("template_kind") != chosen:
-                form["template_kind"] = chosen
-                form["advanced"] = None
-                form["guessing"] = False
-                view.refresh()
-
-        tpl_box.bind("<<ComboboxSelected>>", on_tpl_kind)
-        cur_tpl = tpl_kind_var.get()
-        if cur_tpl == TEMPLATE_DIGITS:
-            c4 = row(basic_inputs, "数字几位")
-            digits_var = _keep_var(view, tk.StringVar(value=str(form.get("digits", 4))))
-            ttk.Entry(c4, textvariable=digits_var, width=6).pack(side="left")
-            tk.Label(c4, text="位", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(side="left", padx=4)
-        elif cur_tpl == TEMPLATE_DATE:
-            c3 = row(basic_inputs, "分隔符")
-            sep_var = _keep_var(view, tk.StringVar(value=form.get("sep", "-")))
-            ttk.Entry(c3, textvariable=sep_var, width=6).pack(side="left")
-            fit_label(c3, "如 -、/ 或 .（如 2026-09-12）", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
-                side="left", fill="x", expand=True, padx=(6, 0)
-            )
-        else:
-            c2 = row(basic_inputs, "字母几位")
-            letters_var = _keep_var(view, tk.StringVar(value=str(form.get("letters", 3))))
-            ttk.Entry(c2, textvariable=letters_var, width=6).pack(side="left")
-            tk.Label(c2, text="位", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(side="left", padx=4)
-
-            c3 = row(basic_inputs, "分隔符")
-            sep_var = _keep_var(view, tk.StringVar(value=form.get("sep", "-")))
-            ttk.Entry(c3, textvariable=sep_var, width=6).pack(side="left")
-            fit_label(c3, "横线填 -，没有就留空", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
-                side="left", fill="x", expand=True, padx=(6, 0)
-            )
-
-            c4 = row(basic_inputs, "数字几位")
-            digits_var = _keep_var(view, tk.StringVar(value=str(form.get("digits", 4))))
-            digits2_var = _keep_var(view, tk.StringVar(value=str(form.get("digits2", 3))))
-            ttk.Entry(c4, textvariable=digits_var, width=5).pack(side="left")
-            tk.Label(c4, text="位，再接：", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(side="left")
-            ttk.Entry(c4, textvariable=digits2_var, width=5).pack(side="left")
-            fit_label(c4, "位（没有留空）", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
-                side="left", fill="x", expand=True, padx=(4, 0)
-            )
-    elif base_mode == MODE_PLACEHOLDER:
-        ph_cell = row(basic_inputs, "格式写法")
-        ph_var = _keep_var(view, tk.StringVar(value=form.get("placeholder", "")))
-        ttk.Entry(ph_cell, textvariable=ph_var, font=fonts["mono_font"]).pack(fill="x")
-        fit_label(
-            ph_cell,
-            "照样写格式，如 PROJ-####（# 代表一位数字，@ 代表一位字母，其他字符按原样匹配）。",
-            bg=BG_PAGE,
-            fg=INK2,
-            font=fonts["small"],
-        ).pack(fill="x", anchor="w", pady=(3, 0))
-    else:
-        ex_cell = row(basic_inputs, "例子")
-        ex_widget = tk.Text(ex_cell, width=20, height=3, font=fonts["mono_font"], **_EDIT_TEXT_STYLE)
-        ex_widget.insert("1.0", form.get("examples", ""))
-        ex_widget.pack(fill="x")
-        fit_label(
-            ex_cell,
-            "每行贴一个真实例子（1～3 个即可），只在本机用。",
-            bg=BG_PAGE,
-            fg=INK2,
-            font=fonts["small"],
-        ).pack(fill="x", anchor="w", pady=(3, 0))
-
-    if is_adv_active:
-        adv_banner.pack(fill="x", pady=(4, 4))
-    else:
-        basic_inputs.pack(fill="x")
 
     # Tool-guessed description
     desc_cell = row(left, "工具猜到的")
+    desc_row = desc_cell.master
     desc_lbl = fit_label(desc_cell, "", bg=BG_PAGE, fg=INK, font=fonts["small"])
     desc_lbl.pack(fill="x", anchor="w")
 
@@ -1024,10 +896,16 @@ def build_custom_edit_page(view) -> None:
 
     # Replacement
     repl_cell = row(left, "替换成")
-    user_edited_repl = {"flag": bool((form.get("replacement") or "").strip())}
-    repl_init = form.get("replacement") or redaction_label(form.get("name") or "规则名")
+    if "_user_edited_repl" not in form:
+        form["_user_edited_repl"] = bool((form.get("replacement") or "").strip())
+    repl_init = (
+        form.get("replacement") or ""
+        if form["_user_edited_repl"]
+        else (form.get("replacement") or redaction_label((form.get("name") or "").strip() or "规则名"))
+    )
     repl_var = _keep_var(view, tk.StringVar(value=repl_init))
-    ttk.Entry(repl_cell, textvariable=repl_var, font=fonts["mono_font"]).pack(fill="x")
+    repl_entry = ttk.Entry(repl_cell, textvariable=repl_var, font=fonts["mono_font"])
+    repl_entry.pack(fill="x")
     fit_label(repl_cell, MSG_REPL_HINT, bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
         fill="x", anchor="w", pady=(2, 0)
     )
@@ -1045,59 +923,10 @@ def build_custom_edit_page(view) -> None:
     )
     ov_chk.pack(side="left", padx=8)
 
-    # Advanced drawer (UX-13: decoupled from MODE_ADVANCED so collapse works cleanly)
-    adv_open = bool(form.get("adv_open", False))
-
-    def toggle_adv() -> None:
-        form["adv_open"] = not adv_open
-        view.refresh()
-
-    adv_toggle_row = tk.Frame(left, bg=BG_PAGE)
-    adv_toggle_row.pack(fill="x", pady=(8, 3))
-    has_saved_adv = bool(form.get("_saved_advanced")) and not is_adv_active
-    show_collapsed_badge = (not adv_open) and is_adv_active
-    compact_toggle = show_collapsed_badge or has_saved_adv
-    toggle_label = (
-        ("▼" if adv_open else "▶") + " 高级设置"
-        if compact_toggle
-        else ("▼" if adv_open else "▶") + " 高级设置（会写匹配写法的同事才需要）"
-    )
-    ttk.Button(
-        adv_toggle_row,
-        text=toggle_label,
-        command=toggle_adv,
-    ).pack(side="left")
-
-    if show_collapsed_badge:
-        tk.Label(
-            adv_toggle_row,
-            text="ⓘ 当前仍按高级匹配写法生效",
-            bg=WARN_BG,
-            fg=WARN,
-            font=fonts["small"],
-            padx=6,
-            pady=2,
-        ).pack(side="left", padx=(8, 0))
-    elif has_saved_adv:
-        ttk.Button(
-            adv_toggle_row,
-            text="恢复高级写法",
-            style="Link.TButton",
-            command=restore_saved_advanced,
-        ).pack(side="left", padx=(8, 0))
-
-    adv_var: tk.StringVar | None = None
-    if adv_open:
-        fit_label(
-            left,
-            "直接改匹配写法，右边的高亮会跟着变。不会写就别动，用上面的基础方式就行。",
-            bg=BG_PAGE,
-            fg=INK2,
-            font=fonts["small"],
-        ).pack(fill="x", anchor="w")
-        adv_init = form.get("advanced") if form.get("advanced") is not None else (ev.guess.inner_pattern or "")
-        adv_var = _keep_var(view, tk.StringVar(value=adv_init))
-        ttk.Entry(left, textvariable=adv_var, font=fonts["mono_font"]).pack(fill="x", pady=3)
+    # Advanced drawer slots (rebuilt in place on toggle/mode change without full refresh)
+    adv_toggle_slot = tk.Frame(left, bg=BG_PAGE)
+    adv_toggle_slot.pack(fill="x", pady=(8, 3))
+    adv_drawer_slot = tk.Frame(left, bg=BG_PAGE)
 
     # Right pane: Test box + orig/after toggle
     rhead = tk.Frame(right, bg=BG_PAGE)
@@ -1194,13 +1023,332 @@ def build_custom_edit_page(view) -> None:
         "painted_sig": None,
         "after_key": None,
     }
+    refs: dict[str, object] = {
+        "ex_widget": None,
+        "flush_ex": None,
+        "flush_test": None,
+        "ph_var": None,
+        "tpl_kind_var": None,
+        "letters_var": None,
+        "sep_var": None,
+        "digits_var": None,
+        "digits2_var": None,
+        "adv_var": None,
+        "basic_traces": [],
+        "adv_traces": [],
+        "toggle_sig": None,
+    }
     syncing = {"busy": False}
     pending_sources: set[str] = set()
 
+    def _clear_traces(bucket_key: str) -> None:
+        items = refs.get(bucket_key) or []
+        for var, trace_id in items:
+            try:
+                var.trace_remove("write", trace_id)
+            except tk.TclError:
+                pass
+        refs[bucket_key] = []
+
+    def _clear_slot(slot: tk.Frame) -> None:
+        for child in list(slot.winfo_children()):
+            try:
+                child.destroy()
+            except tk.TclError:
+                pass
+
+    def _flush_text_widgets() -> None:
+        flush_ex = refs.get("flush_ex")
+        if callable(flush_ex):
+            flush_ex()
+        flush_test = refs.get("flush_test")
+        if callable(flush_test):
+            flush_test()
+
+    def _rebuild_adv_banner_slot(adv_now: bool) -> None:
+        _clear_slot(adv_banner_slot)
+        if not adv_now:
+            if adv_banner_slot.winfo_manager():
+                adv_banner_slot.pack_forget()
+            return
+        adv_banner = tk.Frame(adv_banner_slot, bg=WARN_BG, highlightthickness=1, highlightbackground=LINE2)
+        adv_banner.pack(fill="x", pady=(4, 4))
+        adv_banner_in = tk.Frame(adv_banner, bg=WARN_BG)
+        adv_banner_in.pack(fill="x", padx=10, pady=6)
+        ttk.Button(
+            adv_banner_in,
+            text="切回基础方式",
+            command=lambda: switch_basic_mode(_base_mode_for_form(form), save_adv=True),
+        ).pack(side="right", padx=(8, 0))
+        fit_label(
+            adv_banner_in,
+            "ⓘ 当前按高级匹配写法生效（基础方式已暂锁）",
+            bg=WARN_BG,
+            fg=WARN,
+            font=fonts["small"],
+        ).pack(side="left", fill="x", expand=True)
+        if not adv_banner_slot.winfo_manager():
+            adv_banner_slot.pack(fill="x", before=desc_row)
+
+    def _rebuild_basic_inputs_slot() -> None:
+        _clear_traces("basic_traces")
+        refs["ex_widget"] = None
+        refs["flush_ex"] = None
+        refs["ph_var"] = None
+        refs["tpl_kind_var"] = None
+        refs["letters_var"] = None
+        refs["sep_var"] = None
+        refs["digits_var"] = None
+        refs["digits2_var"] = None
+        _clear_slot(basic_inputs_slot)
+
+        def _track_basic_var(var: tk.Variable, cb) -> None:
+            tid = var.trace_add("write", cb)
+            refs["basic_traces"].append((var, tid))
+
+        base = _base_mode_for_form(form)
+        if base == MODE_TEMPLATE:
+            tpl_cell = row(basic_inputs_slot, "模板")
+            tpl_kind_var = tk.StringVar(value=form.get("template_kind", TEMPLATES[0]))
+            refs["tpl_kind_var"] = tpl_kind_var
+            tpl_box = ttk.Combobox(tpl_cell, values=list(TEMPLATES), textvariable=tpl_kind_var, state="readonly")
+            tpl_box.pack(side="left")
+            tpl_box.bind("<<ComboboxSelected>>", on_tpl_kind)
+            cur_tpl = tpl_kind_var.get()
+            if cur_tpl == TEMPLATE_DIGITS:
+                c4 = row(basic_inputs_slot, "数字几位")
+                digits_var = tk.StringVar(value=str(form.get("digits", 4)))
+                refs["digits_var"] = digits_var
+                _track_basic_var(digits_var, lambda *_: schedule_live("template"))
+                ttk.Entry(c4, textvariable=digits_var, width=6).pack(side="left")
+                tk.Label(c4, text="位", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(side="left", padx=4)
+            elif cur_tpl == TEMPLATE_DATE:
+                c3 = row(basic_inputs_slot, "分隔符")
+                sep_var = tk.StringVar(value=form.get("sep", "-"))
+                refs["sep_var"] = sep_var
+                _track_basic_var(sep_var, lambda *_: schedule_live("template"))
+                ttk.Entry(c3, textvariable=sep_var, width=6).pack(side="left")
+                fit_label(c3, "如 -、/ 或 .（如 2026-09-12）", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
+                    side="left", fill="x", expand=True, padx=(6, 0)
+                )
+            else:
+                c2 = row(basic_inputs_slot, "字母几位")
+                letters_var = tk.StringVar(value=str(form.get("letters", 3)))
+                refs["letters_var"] = letters_var
+                _track_basic_var(letters_var, lambda *_: schedule_live("template"))
+                ttk.Entry(c2, textvariable=letters_var, width=6).pack(side="left")
+                tk.Label(c2, text="位", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(side="left", padx=4)
+
+                c3 = row(basic_inputs_slot, "分隔符")
+                sep_var = tk.StringVar(value=form.get("sep", "-"))
+                refs["sep_var"] = sep_var
+                _track_basic_var(sep_var, lambda *_: schedule_live("template"))
+                ttk.Entry(c3, textvariable=sep_var, width=6).pack(side="left")
+                fit_label(c3, "横线填 -，没有就留空", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
+                    side="left", fill="x", expand=True, padx=(6, 0)
+                )
+
+                c4 = row(basic_inputs_slot, "数字几位")
+                digits_var = tk.StringVar(value=str(form.get("digits", 4)))
+                digits2_var = tk.StringVar(value=str(form.get("digits2", 3)))
+                refs["digits_var"] = digits_var
+                refs["digits2_var"] = digits2_var
+                _track_basic_var(digits_var, lambda *_: schedule_live("template"))
+                _track_basic_var(digits2_var, lambda *_: schedule_live("template"))
+                ttk.Entry(c4, textvariable=digits_var, width=5).pack(side="left")
+                tk.Label(c4, text="位，再接：", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(side="left")
+                ttk.Entry(c4, textvariable=digits2_var, width=5).pack(side="left")
+                fit_label(c4, "位（没有留空）", bg=BG_PAGE, fg=INK2, font=fonts["small"]).pack(
+                    side="left", fill="x", expand=True, padx=(4, 0)
+                )
+        elif base == MODE_PLACEHOLDER:
+            ph_cell = row(basic_inputs_slot, "格式写法")
+            ph_var = tk.StringVar(value=form.get("placeholder", ""))
+            refs["ph_var"] = ph_var
+            _track_basic_var(ph_var, lambda *_: schedule_live("placeholder"))
+            ttk.Entry(ph_cell, textvariable=ph_var, font=fonts["mono_font"]).pack(fill="x")
+            fit_label(
+                ph_cell,
+                "照样写格式，如 PROJ-####（# 代表一位数字，@ 代表一位字母，其他字符按原样匹配）。",
+                bg=BG_PAGE,
+                fg=INK2,
+                font=fonts["small"],
+            ).pack(fill="x", anchor="w", pady=(3, 0))
+        else:
+            ex_cell = row(basic_inputs_slot, "例子")
+            ex_widget = tk.Text(
+                ex_cell, width=20, height=3, font=fonts["mono_font"], undo=True, **_EDIT_TEXT_STYLE
+            )
+            ex_widget.insert("1.0", form.get("examples", ""))
+            ex_widget.pack(fill="x")
+            mark_ex = _bind_text_sync(
+                None,
+                ex_widget,
+                lambda: schedule_live("examples"),
+                initial=form.get("examples", ""),
+            )
+            refs["ex_widget"] = ex_widget
+            refs["flush_ex"] = mark_ex.flush
+            fit_label(
+                ex_cell,
+                "每行贴一个真实例子（1～3 个即可），只在本机用。",
+                bg=BG_PAGE,
+                fg=INK2,
+                font=fonts["small"],
+            ).pack(fill="x", anchor="w", pady=(3, 0))
+
+    def _rebuild_adv_toggle_slot() -> None:
+        _clear_slot(adv_toggle_slot)
+        adv_open_now = bool(form.get("adv_open", False))
+        adv_now = resolve_edit_mode(form) == MODE_ADVANCED
+        has_saved_adv = bool(form.get("_saved_advanced")) and not adv_now
+        show_collapsed_badge = (not adv_open_now) and adv_now
+        compact_toggle = show_collapsed_badge or has_saved_adv
+        toggle_label = (
+            ("▼" if adv_open_now else "▶") + " 高级设置"
+            if compact_toggle
+            else ("▼" if adv_open_now else "▶") + " 高级设置（会写匹配写法的同事才需要）"
+        )
+        ttk.Button(
+            adv_toggle_slot,
+            text=toggle_label,
+            command=toggle_adv,
+        ).pack(side="left")
+
+        if show_collapsed_badge:
+            tk.Label(
+                adv_toggle_slot,
+                text="ⓘ 当前仍按高级匹配写法生效",
+                bg=WARN_BG,
+                fg=WARN,
+                font=fonts["small"],
+                padx=6,
+                pady=2,
+            ).pack(side="left", padx=(8, 0))
+        elif has_saved_adv:
+            ttk.Button(
+                adv_toggle_slot,
+                text="恢复高级写法",
+                style="Link.TButton",
+                command=restore_saved_advanced,
+            ).pack(side="left", padx=(8, 0))
+        refs["toggle_sig"] = (adv_open_now, adv_now, has_saved_adv)
+
+    def _rebuild_adv_drawer_slot() -> None:
+        _clear_traces("adv_traces")
+        refs["adv_var"] = None
+        _clear_slot(adv_drawer_slot)
+        if not bool(form.get("adv_open", False)):
+            if adv_drawer_slot.winfo_manager():
+                adv_drawer_slot.pack_forget()
+            return
+        fit_label(
+            adv_drawer_slot,
+            "直接改匹配写法，右边的高亮会跟着变。不会写就别动，用上面的基础方式就行。",
+            bg=BG_PAGE,
+            fg=INK2,
+            font=fonts["small"],
+        ).pack(fill="x", anchor="w")
+        cur_ev = cache["last_ev"]
+        adv_init = form.get("advanced") if form.get("advanced") is not None else (cur_ev.guess.inner_pattern or "")
+        adv_var = tk.StringVar(value=adv_init)
+        refs["adv_var"] = adv_var
+        tid = adv_var.trace_add("write", lambda *_: schedule_live("advanced"))
+        refs["adv_traces"].append((adv_var, tid))
+        ttk.Entry(adv_drawer_slot, textvariable=adv_var, font=fonts["mono_font"]).pack(fill="x", pady=3)
+        if not adv_drawer_slot.winfo_manager():
+            adv_drawer_slot.pack(fill="x", after=adv_toggle_slot)
+
+    def _rebuild_mode_slots() -> None:
+        cur_mode = resolve_edit_mode(form)
+        adv_now = cur_mode == MODE_ADVANCED
+        base = _base_mode_for_form(form)
+        prev_busy = syncing["busy"]
+        syncing["busy"] = True
+        try:
+            _rebuild_basic_inputs_slot()
+            _rebuild_adv_banner_slot(adv_now)
+            if adv_now:
+                if basic_inputs_slot.winfo_manager():
+                    basic_inputs_slot.pack_forget()
+            elif not basic_inputs_slot.winfo_manager():
+                basic_inputs_slot.pack(fill="x", before=desc_row)
+            _rebuild_adv_toggle_slot()
+            _rebuild_adv_drawer_slot()
+            for rb in mode_radios:
+                rb.configure(state=("disabled" if adv_now else "normal"))
+            radio_var.set(base)
+        finally:
+            syncing["busy"] = prev_busy
+        recompute()
+
+    def toggle_adv() -> None:
+        _flush_text_widgets()
+        _cancel_editor_eval(view)
+        form["adv_open"] = not bool(form.get("adv_open", False))
+        prev_busy = syncing["busy"]
+        syncing["busy"] = True
+        try:
+            _rebuild_adv_toggle_slot()
+            _rebuild_adv_drawer_slot()
+        finally:
+            syncing["busy"] = prev_busy
+        recompute()
+
+    def switch_basic_mode(chosen: str, *, save_adv: bool = False) -> None:
+        _flush_text_widgets()
+        _cancel_editor_eval(view)
+        pending_sources.clear()
+        prev_adv = form.get("advanced")
+        if save_adv and prev_adv is not None and str(prev_adv).strip():
+            form["_saved_advanced"] = str(prev_adv)
+        form["input_mode"] = chosen
+        form["_base_mode"] = chosen
+        form["_mode_explicit"] = True
+        form["template"] = chosen == MODE_TEMPLATE
+        form["advanced"] = None
+        form["guessing"] = False
+        _rebuild_mode_slots()
+
+    def restore_saved_advanced() -> None:
+        saved = form.pop("_saved_advanced", None)
+        if saved is None:
+            return
+        _flush_text_widgets()
+        _cancel_editor_eval(view)
+        pending_sources.clear()
+        form["advanced"] = saved
+        form["input_mode"] = MODE_ADVANCED
+        form["_mode_explicit"] = True
+        form["adv_open"] = True
+        form["guessing"] = False
+        _rebuild_mode_slots()
+
+    def on_tpl_kind(_event=None) -> None:
+        tpl_kind_var = refs.get("tpl_kind_var")
+        if tpl_kind_var is None:
+            return
+        chosen = tpl_kind_var.get()
+        if form.get("template_kind") != chosen:
+            _flush_text_widgets()
+            _cancel_editor_eval(view)
+            pending_sources.clear()
+            form["template_kind"] = chosen
+            form["advanced"] = None
+            form["guessing"] = False
+            _rebuild_mode_slots()
+
     def _sync_input_field(source: str) -> None:
+        ex_widget = refs.get("ex_widget")
+        ph_var = refs.get("ph_var")
+        letters_var = refs.get("letters_var")
+        sep_var = refs.get("sep_var")
+        digits_var = refs.get("digits_var")
+        digits2_var = refs.get("digits2_var")
+        adv_var = refs.get("adv_var")
         if source == "name":
             form["name"] = name_var.get()
-            if not user_edited_repl["flag"]:
+            if not form.get("_user_edited_repl"):
                 prev = syncing["busy"]
                 syncing["busy"] = True
                 try:
@@ -1208,7 +1356,7 @@ def build_custom_edit_page(view) -> None:
                 finally:
                     syncing["busy"] = prev
         elif source == "repl":
-            user_edited_repl["flag"] = True
+            form["_user_edited_repl"] = True
             form["replacement"] = repl_var.get()
         elif source == "examples" and ex_widget is not None:
             if ex_widget.winfo_exists():
@@ -1246,7 +1394,7 @@ def build_custom_edit_page(view) -> None:
         elif source == "pmode":
             form["preview_mode"] = pmode_var.get()
 
-    def update_live(*_args, source: str = "") -> None:
+    def recompute(*_args, source: str = "") -> None:
         if syncing["busy"] or not test_widget.winfo_exists():
             return
         syncing["busy"] = True
@@ -1256,6 +1404,14 @@ def build_custom_edit_page(view) -> None:
             if source:
                 sources.add(source)
 
+            ex_widget = refs.get("ex_widget")
+            ph_var = refs.get("ph_var")
+            letters_var = refs.get("letters_var")
+            sep_var = refs.get("sep_var")
+            digits_var = refs.get("digits_var")
+            digits2_var = refs.get("digits2_var")
+            adv_var = refs.get("adv_var")
+
             form["name"] = name_var.get()
             form["case_sensitive"] = bool(cs_var.get())
             form["overwrite"] = bool(ov_var.get())
@@ -1263,11 +1419,11 @@ def build_custom_edit_page(view) -> None:
             form["preview_mode"] = pmode_var.get()
 
             if "repl" in sources:
-                user_edited_repl["flag"] = True
+                form["_user_edited_repl"] = True
                 form["replacement"] = repl_var.get()
-            elif "name" in sources and not user_edited_repl["flag"]:
+            elif "name" in sources and not form.get("_user_edited_repl"):
                 repl_var.set(redaction_label(form.get("name", "").strip() or "规则名"))
-            if "examples" in sources and ex_widget is not None:
+            if "examples" in sources and ex_widget is not None and ex_widget.winfo_exists():
                 form["examples"] = ex_widget.get("1.0", "end-1c")
                 form["advanced"] = None
                 form["guessing"] = False
@@ -1291,25 +1447,31 @@ def build_custom_edit_page(view) -> None:
                 form["input_mode"] = MODE_ADVANCED
                 form["_mode_explicit"] = True
                 form["guessing"] = False
+                form.pop("_saved_advanced", None)
 
             cur_mode = resolve_edit_mode(form)
             form["input_mode"] = cur_mode
             adv_now = cur_mode == MODE_ADVANCED
 
             if adv_now:
-                if basic_inputs.winfo_manager():
-                    basic_inputs.pack_forget()
-                if not adv_banner.winfo_manager():
-                    adv_banner.pack(fill="x", pady=(4, 4))
+                if basic_inputs_slot.winfo_manager():
+                    basic_inputs_slot.pack_forget()
+                if not adv_banner_slot.winfo_children() or not adv_banner_slot.winfo_manager():
+                    _rebuild_adv_banner_slot(True)
                 for rb in mode_radios:
                     rb.configure(state="disabled")
             else:
-                if adv_banner.winfo_manager():
-                    adv_banner.pack_forget()
-                if not basic_inputs.winfo_manager():
-                    basic_inputs.pack(fill="x")
+                if adv_banner_slot.winfo_manager() or adv_banner_slot.winfo_children():
+                    _rebuild_adv_banner_slot(False)
+                if not basic_inputs_slot.winfo_manager():
+                    basic_inputs_slot.pack(fill="x", before=desc_row)
                 for rb in mode_radios:
                     rb.configure(state="normal")
+
+            adv_open_now = bool(form.get("adv_open", False))
+            has_saved_adv = bool(form.get("_saved_advanced")) and not adv_now
+            if refs["toggle_sig"] != (adv_open_now, adv_now, has_saved_adv):
+                _rebuild_adv_toggle_slot()
 
             sig = _current_match_sig(cur_mode)
             name_key = (form.get("name", ""), bool(form.get("overwrite")))
@@ -1426,33 +1588,26 @@ def build_custom_edit_page(view) -> None:
             return
         _sync_input_field(source)
         pending_sources.add(source)
-        _schedule_editor_eval(view, update_live)
+        _schedule_editor_eval(view, recompute)
 
     def run_sync(source: str) -> None:
         if syncing["busy"]:
             return
         _cancel_editor_eval(view)
         _sync_input_field(source)
-        update_live(source=source)
+        recompute(source=source)
 
     name_var.trace_add("write", lambda *_: schedule_live("name"))
     cs_var.trace_add("write", lambda *_: run_sync("cs"))
     ov_var.trace_add("write", lambda *_: run_sync("ov"))
     repl_var.trace_add("write", lambda *_: schedule_live("repl"))
     pmode_var.trace_add("write", lambda *_: run_sync("pmode"))
-    _bind_text_sync(view, test_widget, lambda: schedule_live("test"), initial=form.get("test", ""))
+    mark_test = _bind_text_sync(view, test_widget, lambda: schedule_live("test"), initial=form.get("test", ""))
+    refs["flush_test"] = mark_test.flush
+    if hasattr(view, "register_flush"):
+        view.register_flush(lambda: refs["flush_ex"]() if callable(refs.get("flush_ex")) else None)
 
-    if ex_widget is not None:
-        _bind_text_sync(view, ex_widget, lambda: schedule_live("examples"), initial=form.get("examples", ""))
-    if ph_var is not None:
-        ph_var.trace_add("write", lambda *_: schedule_live("placeholder"))
-    for v in (letters_var, sep_var, digits_var, digits2_var):
-        if v is not None:
-            v.trace_add("write", lambda *_: schedule_live("template"))
-    if adv_var is not None:
-        adv_var.trace_add("write", lambda *_: schedule_live("advanced"))
-
-    update_live()
+    _rebuild_mode_slots()
     body.pack(fill="both", expand=True)
 
 
@@ -1592,8 +1747,13 @@ def build_words_page(view) -> None:
     if cs_locked and cap.case_lock_reason:
         cs_lock_lbl.pack(fill="x", anchor="w", pady=(2, 0))
 
-    user_edited_repl = {"flag": bool((form.get("replacement") or "").strip())}
-    repl_init = form.get("replacement") or redaction_label(form.get("name") or "规则名")
+    if "_user_edited_repl" not in form:
+        form["_user_edited_repl"] = bool((form.get("replacement") or "").strip())
+    repl_init = (
+        form.get("replacement") or ""
+        if form["_user_edited_repl"]
+        else (form.get("replacement") or redaction_label((form.get("name") or "").strip() or "规则名"))
+    )
     repl_var = _keep_var(view, tk.StringVar(value=repl_init))
     repl_cell = labeled("替换成")
     ttk.Entry(repl_cell, textvariable=repl_var, font=fonts["mono_font"]).pack(fill="x")
@@ -1602,7 +1762,7 @@ def build_words_page(view) -> None:
     )
 
     add_cell = labeled("加词")
-    add_box = tk.Text(add_cell, width=20, height=3, font=fonts["ui"], **_EDIT_TEXT_STYLE)
+    add_box = tk.Text(add_cell, width=20, height=3, font=fonts["ui"], undo=True, **_EDIT_TEXT_STYLE)
     initial_incoming = form.get("incoming", "")
     add_box.insert("1.0", initial_incoming)
     add_box.pack(fill="x")
@@ -1680,7 +1840,7 @@ def build_words_page(view) -> None:
     preview_slot = tk.Frame(left, bg=BG_PAGE)
     preview_slot.pack(fill="both", expand=True, pady=(0, 2))
 
-    test_widget = tk.Text(preview_slot, width=20, height=3, font=fonts["ui"], **_EDIT_TEXT_STYLE)
+    test_widget = tk.Text(preview_slot, width=20, height=3, font=fonts["ui"], undo=True, **_EDIT_TEXT_STYLE)
     test_widget.insert("1.0", form.get("test", ""))
     test_widget.tag_configure("hit", background=HL, foreground=INK, underline=True)
 
@@ -1840,7 +2000,7 @@ def build_words_page(view) -> None:
         if source == "name":
             typed_name = name_var.get()
             form["name"] = typed_name
-            if not user_edited_repl["flag"]:
+            if not form.get("_user_edited_repl"):
                 prev = syncing["busy"]
                 syncing["busy"] = True
                 try:
@@ -1848,7 +2008,7 @@ def build_words_page(view) -> None:
                 finally:
                     syncing["busy"] = prev
         elif source == "repl":
-            user_edited_repl["flag"] = True
+            form["_user_edited_repl"] = True
             form["replacement"] = repl_var.get()
         elif source == "test":
             if test_widget.winfo_exists():
@@ -1872,9 +2032,9 @@ def build_words_page(view) -> None:
             form["name"] = typed_name
             trimmed = typed_name.strip()
             if "repl" in sources:
-                user_edited_repl["flag"] = True
+                form["_user_edited_repl"] = True
                 form["replacement"] = repl_var.get()
-            elif "name" in sources and not user_edited_repl["flag"]:
+            elif "name" in sources and not form.get("_user_edited_repl"):
                 repl_var.set(redaction_label(trimmed or "规则名"))
             form["test"] = test_widget.get("1.0", "end-1c")
             form["preview_mode"] = pmode_var.get()

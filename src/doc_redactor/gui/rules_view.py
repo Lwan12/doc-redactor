@@ -566,16 +566,46 @@ class RulesView:
                 wraplength=420,
                 justify="right",
             ).pack(side="right", padx=8)
-        elif self.app.rules_page == "words" and self.app.word_form.get("snap") is not None:
-            snap_at = self.app.word_form.get("snap_at") or 0
-            if snap_at and time.monotonic() - snap_at >= UNDO_TTL_SECONDS:
-                self.app.word_form["snap"] = None
-                self.app.word_form["snap_at"] = None
-            else:
+        elif self.app.rules_page == "words":
+            form = self.app.word_form
+            now = time.monotonic()
+            raw_stack = form.get("snap_stack")
+            valid_stack: list = []
+            if isinstance(raw_stack, list) and raw_stack:
+                for entry in raw_stack:
+                    if isinstance(entry, (tuple, list)) and len(entry) >= 2:
+                        ts = entry[1]
+                        if ts and now - ts >= UNDO_TTL_SECONDS:
+                            continue
+                    valid_stack.append(entry)
+                if len(valid_stack) != len(raw_stack):
+                    form["snap_stack"] = valid_stack
+                    if valid_stack:
+                        top = valid_stack[-1]
+                        form["snap"] = top[0] if isinstance(top, (tuple, list)) and len(top) >= 1 else top
+                        form["snap_at"] = top[1] if isinstance(top, (tuple, list)) and len(top) >= 2 else None
+                    else:
+                        form["snap"] = None
+                        form["snap_at"] = None
+            depth = len(valid_stack)
+            if depth == 0 and form.get("snap") is not None:
+                snap_at = form.get("snap_at") or 0
+                if snap_at and now - snap_at >= UNDO_TTL_SECONDS:
+                    form["snap"] = None
+                    form["snap_at"] = None
+                else:
+                    depth = 1
+            btn_text = f"撤销（{depth}）" if depth > 1 else "撤销"
+            ttk.Button(
+                inner,
+                text=btn_text,
+                command=self.app.undo_words,
+                state=("normal" if depth > 0 else "disabled"),
+            ).pack(side="right")
+            if depth > 0:
                 tk.Label(inner, text="上一步可撤销", bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(
                     side="right", padx=8
                 )
-                ttk.Button(inner, text="撤销", command=self.app.undo_words).pack(side="right")
         return head
 
     def _list(self) -> None:
@@ -845,8 +875,35 @@ class RulesView:
                 self._edit_selected(tree)
                 return None
 
+            def on_space(_event):
+                sel = tree.selection()
+                row_id = sel[0] if sel else tree.focus()
+                if not row_id:
+                    return "break"
+                try:
+                    index = int(row_id)
+                except ValueError:
+                    return "break"
+                if 0 <= index < len(self.app.ruleset.rules):
+                    rule = self.app.ruleset.rules[index]
+                    self.app.toggle_rule(index, not rule.enabled)
+                    try:
+                        if tree.winfo_exists() and tree.exists(row_id):
+                            tree.selection_set(row_id)
+                            tree.focus(row_id)
+                            tree.focus_set()
+                    except tk.TclError:
+                        pass
+                return "break"
+
+            def on_return(_event):
+                self._edit_selected(tree)
+                return "break"
+
             tree.bind("<Button-1>", on_click)
             tree.bind("<Double-1>", on_double_click)
+            tree.bind("<space>", on_space)
+            tree.bind("<Return>", on_return)
 
         tk.Label(
             body,
@@ -942,10 +999,13 @@ class RulesView:
                 return False
             top = tree.yview()[0]
             sel = tree.selection()
+            focus_item = tree.focus()
             values, row_tag = self._rule_row_data(index, rules[index])
             tree.item(iid, values=values, tags=(row_tag,))
             if sel:
                 tree.selection_set(sel)
+            if focus_item and tree.exists(focus_item):
+                tree.focus(focus_item)
             tree.yview_moveto(top)
         except tk.TclError:
             return False
