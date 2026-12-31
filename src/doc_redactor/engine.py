@@ -216,6 +216,129 @@ def _ocr_term_regex(term: str) -> str:
     return exact
 
 
+def _tokenize_term(term: str, *, case_sensitive: bool = True) -> list[tuple[str, str | None]]:
+    tokens: list[tuple[str, str | None]] = []
+    index = 0
+    length = len(term)
+    while index < length:
+        if term[index].isspace():
+            while index < length and term[index].isspace():
+                index += 1
+            tokens.append(("ws", None))
+            continue
+        ch = term[index]
+        if not case_sensitive:
+            if ch.isascii():
+                ch = ch.lower()
+            else:
+                lowered = ch.lower()
+                if len(lowered) == 1:
+                    ch = lowered
+        tokens.append(("ch", ch))
+        index += 1
+    return tokens
+
+
+class _TrieNode:
+    __slots__ = ("children", "end", "max_depth")
+
+    def __init__(self) -> None:
+        self.children: dict[tuple[str, str | None], _TrieNode] = {}
+        self.end: bool = False
+        self.max_depth: int = 0
+
+
+def _edge_fragment(prev_tok: tuple[str, str | None] | None, tok: tuple[str, str | None]) -> str:
+    kind, ch = tok
+    if kind == "ws":
+        return r"\s+"
+    assert ch is not None
+    if prev_tok is not None and prev_tok[0] == "ch":
+        prev_ch = prev_tok[1] or ""
+        if _is_cjk(prev_ch) or _is_cjk(ch):
+            return _CJK_GAP + re.escape(ch)
+    return re.escape(ch)
+
+
+def _compute_max_depth(root: _TrieNode) -> None:
+    order: list[_TrieNode] = []
+    stack: list[_TrieNode] = [root]
+    while stack:
+        node = stack.pop()
+        order.append(node)
+        if node.children:
+            stack.extend(node.children.values())
+    for node in reversed(order):
+        depth = 0
+        for child in node.children.values():
+            cand = 1 + child.max_depth
+            if cand > depth:
+                depth = cand
+        node.max_depth = depth
+
+
+def _render_trie(root: _TrieNode) -> str:
+    parts: list[str] = []
+    stack: list[tuple] = [("enter", root, None)]
+    while stack:
+        item = stack.pop()
+        if item[0] == "lit":
+            parts.append(item[1])
+            continue
+        _tag, node, prev_tok = item
+        while True:
+            children = node.children
+            if not children:
+                break
+            if len(children) == 1 and not node.end:
+                ((tok, child),) = children.items()
+                parts.append(_edge_fragment(prev_tok, tok))
+                node = child
+                prev_tok = tok
+                continue
+            ordered = sorted(
+                children.items(),
+                key=lambda kv: (-kv[1].max_depth, 0 if kv[0][0] == "ch" else 1, kv[0][1] or ""),
+            )
+            stack.append(("lit", ")?" if node.end else ")"))
+            for idx in range(len(ordered) - 1, -1, -1):
+                tok, child = ordered[idx]
+                stack.append(("enter", child, tok))
+                stack.append(("lit", _edge_fragment(prev_tok, tok)))
+                if idx > 0:
+                    stack.append(("lit", "|"))
+            parts.append("(?:")
+            break
+    return "".join(parts)
+
+
+def _wordlist_trie_patterns(terms: list[str], *, case_sensitive: bool) -> list[str]:
+    buckets: dict[tuple[bool, bool], list[str]] = {}
+    for term in terms:
+        key = (_is_ascii_alnum(term[0]), _is_ascii_alnum(term[-1]))
+        buckets.setdefault(key, []).append(term)
+    patterns: list[str] = []
+    for (has_prefix, has_suffix), bucket_terms in buckets.items():
+        root = _TrieNode()
+        for term in bucket_terms:
+            node = root
+            for tok in _tokenize_term(term, case_sensitive=case_sensitive):
+                nxt = node.children.get(tok)
+                if nxt is None:
+                    nxt = _TrieNode()
+                    node.children[tok] = nxt
+                node = nxt
+            node.end = True
+        _compute_max_depth(root)
+        body = _render_trie(root)
+        if not body:
+            continue
+        prefix = rf"(?<![{_ASCII_EDGE}])" if has_prefix else ""
+        suffix = rf"(?![{_ASCII_EDGE}])" if has_suffix else ""
+        patterns.append(prefix + body + suffix)
+    return patterns
+
+
 def _wordlist_regex(terms: list[str], ocr: bool = False) -> str | None:
     usable = [term for term in terms if term and not term.isspace()]
     if not usable:
@@ -267,17 +390,38 @@ def ascii_word_boundaries(pattern: str) -> str:
     return "".join(out)
 
 
+_IDCARD_API = None
+
+
+def _idcard():
+    global _IDCARD_API
+    if _IDCARD_API is None:
+        from doc_redactor.idcard import (
+            ID15_NAME,
+            ID18_NAME,
+            filter_id_hits,
+            merge_missing_id18,
+            valid_id18_spans,
+        )
+
+        _IDCARD_API = (ID18_NAME, ID15_NAME, filter_id_hits, merge_missing_id18, valid_id18_spans)
+    return _IDCARD_API
+
+
 def build_engine(
     regex_rules: list[RegexRule], wordlists: list[WordlistRule], ocr: bool = False
 ) -> "RedactionEngine":
     """``ocr=True`` lets long wordlist terms match with one misread character."""
     recognizers: list[PatternRecognizer] = []
+    compiled: list[tuple[str, re.Pattern]] = []
     for rule in regex_rules:
         pattern = ascii_word_boundaries(rule.pattern)
         try:
-            re.compile(pattern, flags=rule.flags)
+            pat = re.compile(pattern, flags=rule.flags)
         except re.error as exc:
             raise ValueError(f"匹配写法 {rule.name} 无法编译: {exc}") from exc
+        if rule.name != "NONE":
+            compiled.append((rule.name, pat))
         recognizers.append(
             PatternRecognizer(
                 supported_entity=rule.name,
@@ -287,17 +431,31 @@ def build_engine(
             )
         )
     for rule in wordlists:
-        pattern = _wordlist_regex(rule.terms, ocr=ocr)
-        if pattern is None:
+        usable = [term for term in rule.terms if term and not term.isspace()]
+        if not usable:
             continue
         flags = re.DOTALL | re.MULTILINE
         if not rule.case_sensitive:
             flags |= re.IGNORECASE
+        if not ocr and len(usable) >= 8:
+            raw_patterns = _wordlist_trie_patterns(usable, case_sensitive=rule.case_sensitive)
+        else:
+            single = _wordlist_regex(usable, ocr=ocr)
+            raw_patterns = [single] if single is not None else []
+        if not raw_patterns:
+            continue
+        rec_patterns: list[Pattern] = []
+        for idx, pat_str in enumerate(raw_patterns):
+            pat = re.compile(pat_str, flags=flags)
+            if rule.category != "NONE":
+                compiled.append((rule.category, pat))
+            rec_name = rule.category if len(raw_patterns) == 1 else f"{rule.category}#{idx}"
+            rec_patterns.append(Pattern(name=rec_name, regex=pat_str, score=1.0))
         recognizers.append(
             PatternRecognizer(
                 supported_entity=rule.category,
                 name=rule.category,
-                patterns=[Pattern(name=rule.category, regex=pattern, score=1.0)],
+                patterns=rec_patterns,
                 global_regex_flags=flags,
             )
         )
@@ -322,7 +480,12 @@ def build_engine(
         context_aware_enhancer=_PassthroughEnhancer(),
     )
     order = [rule.name for rule in regex_rules] + [rule.category for rule in wordlists]
-    engine = RedactionEngine(analyzer, _replacements_from_rules(regex_rules, wordlists), order)
+    engine = RedactionEngine(
+        analyzer,
+        _replacements_from_rules(regex_rules, wordlists),
+        order,
+        compiled=compiled,
+    )
     if ocr:
         engine._ocr = engine
     else:
@@ -336,6 +499,7 @@ class RedactionEngine:
         analyzer: AnalyzerEngine,
         replacements: dict[str, str] | None = None,
         category_order: list[str] | None = None,
+        compiled: list[tuple[str, re.Pattern]] | None = None,
     ) -> None:
         self.analyzer = analyzer
         self.replacements = dict(replacements or {})
@@ -344,6 +508,10 @@ class RedactionEngine:
         self.detectors: set[str] = set()
         self._ocr: RedactionEngine | None = None
         self._ocr_rules: tuple[list[RegexRule], list[WordlistRule]] | None = None
+        self._compiled: list[tuple[str, re.Pattern]] | None = compiled
+        id18_name, id15_name, _f, _m, _v = _idcard()
+        self._has_id18 = self.category_enabled(id18_name)
+        self._has_id15 = self.category_enabled(id15_name)
 
     def for_ocr(self) -> "RedactionEngine":
         """The engine used on OCR text: same rules, long terms forgive one misread character."""
@@ -378,35 +546,81 @@ class RedactionEngine:
     def find_hits(self, text: str) -> list[Hit]:
         if not text:
             return []
-        results = self.analyzer.analyze(text=text, language="en")
-        # Longer spans win so a short term inside a longer term is one hit.
-        ordered = sorted(
-            results,
-            key=lambda item: (-(item.end - item.start), item.start, item.entity_type),
-        )
-        chosen = []
-        for item in ordered:
-            if item.entity_type == "NONE":
-                continue
-            overlaps = any(item.start < kept.end and kept.start < item.end for kept in chosen)
-            if overlaps:
-                continue
-            chosen.append(item)
-        chosen.sort(key=lambda item: item.start)
-        hits = [
-            Hit(
-                start=item.start,
-                end=item.end,
-                category=item.entity_type,
-                text=text[item.start : item.end],
+        id18_name, id15_name, filter_id_hits, merge_missing_id18, valid_id18_spans = _idcard()
+        compiled = self._compiled
+        if compiled is not None:
+            raw: list[tuple[int, int, str]] = []
+            for category, pattern in compiled:
+                if category == "NONE":
+                    continue
+                for match in pattern.finditer(text):
+                    raw.append((match.start(), match.end(), category))
+            raw_len = len(raw)
+            if raw_len == 0:
+                if self._has_id18 and len(text) >= 18:
+                    return merge_missing_id18([], text)
+                return []
+            if raw_len == 1:
+                s, e, cat = raw[0]
+                hits = [Hit(start=s, end=e, category=cat, text=text[s:e])]
+            else:
+                # Longer spans win so a short term inside a longer term is one hit.
+                raw.sort(key=lambda item: (-(item[1] - item[0]), item[0], item[2]))
+                chosen: list[tuple[int, int, str]] = []
+                for item in raw:
+                    s, e, _cat = item
+                    if any(s < ke and ks < e for ks, ke, _kcat in chosen):
+                        continue
+                    chosen.append(item)
+                chosen.sort(key=lambda item: item[0])
+                hits = [Hit(start=s, end=e, category=cat, text=text[s:e]) for s, e, cat in chosen]
+        else:
+            results = self.analyzer.analyze(text=text, language="en")
+            if not results:
+                if self._has_id18 and len(text) >= 18:
+                    return merge_missing_id18([], text)
+                return []
+            # Longer spans win so a short term inside a longer term is one hit.
+            ordered = sorted(
+                results,
+                key=lambda item: (-(item.end - item.start), item.start, item.entity_type),
             )
-            for item in chosen
-        ]
-        from doc_redactor.idcard import ID18_NAME, filter_id_hits, merge_missing_id18
+            chosen_res = []
+            for item in ordered:
+                if item.entity_type == "NONE":
+                    continue
+                if any(item.start < kept.end and kept.start < item.end for kept in chosen_res):
+                    continue
+                chosen_res.append(item)
+            if not chosen_res:
+                if self._has_id18 and len(text) >= 18:
+                    return merge_missing_id18([], text)
+                return []
+            chosen_res.sort(key=lambda item: item.start)
+            hits = [
+                Hit(
+                    start=item.start,
+                    end=item.end,
+                    category=item.entity_type,
+                    text=text[item.start : item.end],
+                )
+                for item in chosen_res
+            ]
 
-        hits = filter_id_hits(hits, text)
-        if self.category_enabled(ID18_NAME):
-            hits = merge_missing_id18(hits, text)
+        has_id18_hit = False
+        has_id15_hit = False
+        for hit in hits:
+            if hit.category == id18_name:
+                has_id18_hit = True
+            elif hit.category == id15_name:
+                has_id15_hit = True
+        spans = None
+        if (self._has_id18 or has_id15_hit) and len(text) >= 18:
+            spans = valid_id18_spans(text)
+        if has_id18_hit or has_id15_hit:
+            hits = filter_id_hits(hits, text, spans=spans)
+        if self._has_id18 and spans:
+            hits = merge_missing_id18(hits, text, spans=spans)
         return hits
 
 

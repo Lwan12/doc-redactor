@@ -199,6 +199,27 @@ class _FixedHits:
         return list(self._hits)
 
 
+def _leftover_hits_in_unit_prepared(
+    unit,
+    *,
+    engine,
+    target_list: list[str],
+    label_list: list[str],
+    short_codes: bool | frozenset[str],
+    legend: bool,
+    known_set: set[str] | None,
+) -> list[str]:
+    spans = placeholder_spans(_unit_text(unit), labels=label_list, short_codes=short_codes, legend=legend)
+    kept = []
+    for start, end, text in _raw_hits(unit, engine, target_list):
+        if any(s <= start and end <= e for s, e in spans):
+            continue
+        if known_set is not None and is_invented(_squash(text), known_set):
+            continue
+        kept.append(text)
+    return kept
+
+
 def leftover_hits_in_unit(
     unit,
     *,
@@ -220,17 +241,18 @@ def leftover_hits_in_unit(
     placeholder to the end of the page), but a leftover always overlaps
     original hit text.
     """
-    spans = placeholder_spans(_unit_text(unit), labels=labels, short_codes=short_codes, legend=legend)
+    label_list = sorted({label for label in labels if label}, key=len, reverse=True)
     target_list = sorted({t for t in targets if t}, key=len, reverse=True)
     known_set = None if known is None else {_squash(text) for text in known}
-    kept = []
-    for start, end, text in _raw_hits(unit, engine, target_list):
-        if any(s <= start and end <= e for s, e in spans):
-            continue
-        if known_set is not None and is_invented(_squash(text), known_set):
-            continue
-        kept.append(text)
-    return kept
+    return _leftover_hits_in_unit_prepared(
+        unit,
+        engine=engine,
+        target_list=target_list,
+        label_list=label_list,
+        short_codes=short_codes,
+        legend=legend,
+        known_set=known_set,
+    )
 
 
 def _squash(text: str) -> str:
@@ -289,9 +311,9 @@ def count_leftovers(
     ``known``: hit texts of the original; see ``leftover_hits_in_unit``.
     ``ignore_tagged``: PDF only, read the drawn text without hidden tagged text.
     """
-    known_list = None if known is None else list(known)
-    label_list = list(labels)
-    target_list = list(targets)
+    known_set = None if known is None else {_squash(text) for text in known}
+    label_list = sorted({label for label in labels if label}, key=len, reverse=True)
+    target_list = sorted({t for t in targets if t}, key=len, reverse=True)
     found: Counter[str] = Counter()
     units = _units(path, ignore_tagged=ignore_tagged)
     codes: frozenset[str] = frozenset()
@@ -301,14 +323,14 @@ def count_leftovers(
         codes = frozenset(m.group(1) for m in _LEGEND_CODE.finditer(_unit_text(units[-1])))
     for index, unit in enumerate(units):
         legend = bool(codes) and index == len(units) - 1
-        for text in leftover_hits_in_unit(
+        for text in _leftover_hits_in_unit_prepared(
             unit,
             engine=engine,
-            targets=target_list,
-            labels=label_list,
+            target_list=target_list,
+            label_list=label_list,
             short_codes=codes,
             legend=legend,
-            known=known_list,
+            known_set=known_set,
         ):
             found[text] += 1
     return count_not_allowed(found, kept)

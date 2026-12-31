@@ -34,6 +34,9 @@ _ID15_RE = re.compile(ID15_PATTERN)
 
 # Characters that may sit between digits of one number without starting a new run.
 _RUN_SKIP = set(" \t\n\r-_.\u3000\u2013\u2014\uff0d\uff0e")
+_RUN_CAND_RE = re.compile(
+    r"[0-9\uff10-\uff19][0-9\uff10-\uff19Xx\uff38\uff58 \t\n\r\-_.\u3000\u2013\u2014\uff0d\uff0e]{16,}[0-9\uff10-\uff19Xx\uff38\uff58]"
+)
 
 
 def _normalize_digit(ch: str) -> str | None:
@@ -106,8 +109,20 @@ def _digit_runs(text: str) -> list[list[tuple[int, str]]]:
 
 def _sliding_id18_spans(text: str) -> list[tuple[int, int]]:
     """Checksum-valid 18-digit windows inside longer digit runs."""
+    if not text or len(text) < 18:
+        return []
     spans: list[tuple[int, int]] = []
-    for run in _digit_runs(text or ""):
+    for match in _RUN_CAND_RE.finditer(text):
+        base = match.start()
+        run: list[tuple[int, str]] = []
+        for offset, raw in enumerate(match.group(0)):
+            if raw in _RUN_SKIP:
+                continue
+            digit = _normalize_digit(raw)
+            if digit is not None:
+                run.append((base + offset, digit))
+        if len(run) < 18:
+            continue
         chars = "".join(ch for _i, ch in run)
         index = 0
         while index + 18 <= len(run):
@@ -123,15 +138,17 @@ def _sliding_id18_spans(text: str) -> list[tuple[int, int]]:
 
 
 def valid_id18_spans(text: str) -> list[tuple[int, int]]:
+    if not text or len(text) < 18 or not _RUN_CAND_RE.search(text):
+        return []
     spans = []
     seen: set[tuple[int, int]] = set()
-    for match in _ID18_RE.finditer(text or ""):
+    for match in _ID18_RE.finditer(text):
         if is_valid_id18(match.group(0)):
             item = (match.start(), match.end())
             if item not in seen:
                 seen.add(item)
                 spans.append(item)
-    for start, end in _sliding_id18_spans(text or ""):
+    for start, end in _sliding_id18_spans(text):
         if any(start >= left and end <= right for left, right in spans):
             continue
         # Prefer the tighter 18-digit window when it sits inside a looser regex span
@@ -147,9 +164,14 @@ def _inside_valid_18(start: int, end: int, spans: list[tuple[int, int]]) -> bool
     return any(start >= left and end <= right for left, right in spans)
 
 
-def merge_missing_id18(hits: list[Hit], text: str) -> list[Hit]:
+def merge_missing_id18(
+    hits: list[Hit], text: str, spans: list[tuple[int, int]] | None = None
+) -> list[Hit]:
     """Add missed ID spans while keeping longer matches from other rules."""
-    spans = valid_id18_spans(text)
+    if spans is None:
+        spans = valid_id18_spans(text)
+    if not spans:
+        return sorted(hits, key=lambda item: item.start)
     kept = list(hits)
     for start, end in spans:
         overlapping = [hit for hit in kept if hit.start < end and start < hit.end]
@@ -161,9 +183,15 @@ def merge_missing_id18(hits: list[Hit], text: str) -> list[Hit]:
     return kept
 
 
-def filter_id_hits(hits: list[Hit], text: str) -> list[Hit]:
+def filter_id_hits(
+    hits: list[Hit], text: str, spans: list[tuple[int, int]] | None = None
+) -> list[Hit]:
     """Keep 18-digit hits with a valid checksum; drop 15-digit spans inside a valid 18."""
-    spans = valid_id18_spans(text)
+    if not hits:
+        return []
+    if spans is None and any(hit.category == ID15_NAME for hit in hits):
+        spans = valid_id18_spans(text)
+    valid_spans = spans or []
     kept: list[Hit] = []
     for hit in hits:
         if hit.category == ID18_NAME:
@@ -171,7 +199,7 @@ def filter_id_hits(hits: list[Hit], text: str) -> list[Hit]:
                 kept.append(hit)
             continue
         if hit.category == ID15_NAME:
-            if is_id15(hit.text) and not _inside_valid_18(hit.start, hit.end, spans):
+            if is_id15(hit.text) and not _inside_valid_18(hit.start, hit.end, valid_spans):
                 kept.append(hit)
             continue
         kept.append(hit)

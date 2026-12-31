@@ -99,30 +99,54 @@ def count_leaks(
     (``verify_output.is_invented``).
     """
     label_norm = [_norm(text) for text in labels if text]
-    known = None
-    if source is not None:
-        known = {_norm(hit.text) for text in readings(source) for hit in engine.find_hits(text)}
+    known_loaded = False
+    known: set[str] | None = None
+
+    def _get_known() -> set[str] | None:
+        nonlocal known_loaded, known
+        if not known_loaded:
+            known_loaded = True
+            if source is not None:
+                source_texts = {text for text in readings(source) if text}
+                known = {_norm(hit.text) for text in source_texts for hit in engine.find_hits(text)}
+        return known
+
     # Per hit text, take the largest count any single view leaves after the
     # allowance: the same place shows up in several views.
     most: dict[str, int] = {}
     for _name, texts, places in views(path):
         found: Counter = Counter()
-        for text in texts:
-            seen: Counter = Counter()
-            for hit in engine.find_hits(text):
-                flat = _norm(hit.text)
-                if not flat:
-                    continue
-                if any(flat in label for label in label_norm):
-                    continue
-                if known is not None and is_invented(flat, known):
-                    continue
-                seen[flat] += 1
-            if places:
-                found.update(seen)
-            else:
-                for flat, count in seen.items():
-                    found[flat] = max(found[flat], count)
+        if places:
+            for text, mult in Counter(t for t in texts if t).items():
+                seen: Counter = Counter()
+                for hit in engine.find_hits(text):
+                    flat = _norm(hit.text)
+                    if not flat:
+                        continue
+                    if any(flat in label for label in label_norm):
+                        continue
+                    k = _get_known()
+                    if k is not None and is_invented(flat, k):
+                        continue
+                    seen[flat] += 1
+                if seen:
+                    for flat, cnt in seen.items():
+                        found[flat] += cnt * mult
+        else:
+            for text in {t for t in texts if t}:
+                seen = Counter()
+                for hit in engine.find_hits(text):
+                    flat = _norm(hit.text)
+                    if not flat:
+                        continue
+                    if any(flat in label for label in label_norm):
+                        continue
+                    k = _get_known()
+                    if k is not None and is_invented(flat, k):
+                        continue
+                    seen[flat] += 1
+                for flat, cnt in seen.items():
+                    found[flat] = max(found[flat], cnt)
         left = not_allowed(found, kept if places else (), key=_norm)
         for flat, count in left.items():
             most[flat] = max(most.get(flat, 0), count)
@@ -200,27 +224,37 @@ def _xml_readings(payload: bytes) -> list[str]:
     except etree.XMLSyntaxError:
         return [payload.decode("utf-8", "replace")]
     out: list[str] = []
-    for element in root.iter():
-        if not isinstance(element.tag, str):
+    append = out.append
+    wp = _W_P
+    stack: list[tuple[object, bool]] = [(root, False)]
+    push = stack.append
+    pop = stack.pop
+    while stack:
+        element, in_p = pop()
+        tag = element.tag
+        if not isinstance(tag, str):
             continue
-        if element.tag == _W_P:
+        if tag == wp:
             # A paragraph as one string, so a word split over runs is whole.
-            out.append("".join(element.itertext()))
-        elif element.text and element.getparent() is not None and not _inside_paragraph(element):
-            out.append(element.text)
-        for value in element.attrib.values():
-            # One string per attribute (decoded when escaped), so a place counts once.
-            out.append(unquote(value) if "%" in value else value)
+            text = "".join(element.itertext())
+            if text:
+                append(text)
+            child_in_p = True
+        else:
+            if not in_p and element.text and element is not root:
+                append(element.text)
+            child_in_p = in_p
+        attrib = element.attrib
+        if attrib:
+            for value in attrib.values():
+                if not value:
+                    continue
+                # One string per attribute (decoded when escaped), so a place counts once.
+                append(unquote(value) if "%" in value else value)
+        if len(element):
+            for child in reversed(element):
+                push((child, child_in_p))
     return out
-
-
-def _inside_paragraph(element) -> bool:
-    parent = element.getparent()
-    while parent is not None:
-        if parent.tag == _W_P:
-            return True
-        parent = parent.getparent()
-    return False
 
 
 # --- PDF ----------------------------------------------------------------------
@@ -293,8 +327,13 @@ def _drop_file_id(source: str) -> str:
     return _FILE_ID.sub(keep_text, source)
 
 
+_HEX_STR_START = re.compile(r"<(?:\s*[0-9A-Fa-f])")
+
+
 def _pdf_strings(source: str) -> list[str]:
     """Literal ``(...)`` and hex ``<...>`` strings of one object's source, decoded."""
+    if "(" not in source and _HEX_STR_START.search(source) is None:
+        return []
     out: list[str] = []
     i = 0
     n = len(source)
