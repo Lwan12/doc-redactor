@@ -515,11 +515,17 @@ class MainView:
         ):
             return False
         tree = self._rule_files_tree
-        if len(tree.get_children()) != len(app.files):
+        file_count = len(app.files)
+        if len(tree.get_children()) != file_count:
             return False
-        for index in range(len(app.files)):
-            state = app.file_status[index] if index < len(app.file_status) else "pending"
-            if index < len(self._rule_files_rendered_status) and self._rule_files_rendered_status[index] == state:
+        if len(self._rule_files_rendered_status) < file_count:
+            self._rule_files_rendered_status.extend(
+                [""] * (file_count - len(self._rule_files_rendered_status))
+            )
+        statuses = app.file_status
+        for index in range(file_count):
+            state = statuses[index] if index < len(statuses) else "pending"
+            if self._rule_files_rendered_status[index] == state:
                 continue
             iid = str(index)
             if not tree.exists(iid):
@@ -528,12 +534,11 @@ class MainView:
             tag = _STATUS_TAG.get(state, "wait")
             tree.set(iid, "status", f"{icon} {text}")
             tree.item(iid, tags=(tag,))
-            if index < len(self._rule_files_rendered_status):
-                self._rule_files_rendered_status[index] = state
-        n = len(app.files) or 1
-        done = sum(1 for state in app.file_status if state in {"scanned", "fail"})
+            self._rule_files_rendered_status[index] = state
+        n = file_count or 1
+        done = sum(1 for state in statuses[:file_count] if state in {"scanned", "fail"})
         status_text = _scan_status_text(app)
-        self._scan_progress_bar.configure(maximum=n, value=done)
+        self._scan_progress_bar.configure(maximum=n, value=min(done, n))
         self._scan_status_lbl.configure(text=status_text)
         self._scan_status_lbl.logical_text = status_text
         return True
@@ -1826,18 +1831,29 @@ class MainView:
 
 def _scan_status_text(app) -> str:
     n = len(app.files) or 1
-    done = sum(1 for state in app.file_status if state in {"scanned", "fail"})
+    statuses = app.file_status[: len(app.files)]
+    done = sum(1 for state in statuses if state in {"scanned", "fail"})
     current = min(done + 1, n)
     parts = [f"正在扫描 {current} / {n} 个"]
+    running_names = [
+        app.files[index].name
+        for index, state in enumerate(statuses)
+        if state == "running" and index < len(app.files)
+    ]
     current_file = str(getattr(app, "scan_current_file", "") or "").strip()
-    if not current_file:
-        for index, state in enumerate(app.file_status):
-            if state == "running" and index < len(app.files):
-                current_file = app.files[index].name
-                break
     detail = str(getattr(app, "scan_detail", "") or "").strip()
-    if current_file:
+    if running_names:
+        if current_file not in running_names:
+            current_file = running_names[0]
+            detail = ""
+        if len(running_names) > 1:
+            parts.append(f"{current_file} 等 {len(running_names)} 个")
+        else:
+            parts.append(current_file)
+    elif done < n and current_file:
         parts.append(current_file)
+    else:
+        detail = ""
     if detail:
         parts.append(detail)
     started = getattr(app, "scan_started_at", None)
