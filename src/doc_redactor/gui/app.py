@@ -435,6 +435,9 @@ class App:
         self.cancelled = False
         self.written = False
         self.scans: list[FileScan] = []
+        self._hit_index: dict[int, LocatedHit] = {}
+        self._hit_scan_index: dict[int, int] = {}
+        self._hit_index_key: tuple | None = None
         self.selected: int | str = 0
         self.preview_mode = "orig"
         self.hide_text = False
@@ -2093,12 +2096,23 @@ class App:
                 name = item[4] if len(item) > 4 else ""
                 if 0 <= index < len(self.file_status):
                     self.file_status[index] = mapped
+                    finished_name = name or (self.files[index].name if 0 <= index < len(self.files) else "")
                     if mapped == "running":
-                        if name:
-                            self.scan_current_file = name
-                        elif 0 <= index < len(self.files):
-                            self.scan_current_file = self.files[index].name
+                        if finished_name:
+                            self.scan_current_file = finished_name
                         self.scan_detail = ""
+                    elif mapped in {"scanned", "fail"}:
+                        if not self.scan_current_file or self.scan_current_file == finished_name:
+                            next_running = next(
+                                (
+                                    self.files[i].name
+                                    for i, st in enumerate(self.file_status)
+                                    if st == "running" and i < len(self.files)
+                                ),
+                                "",
+                            )
+                            self.scan_current_file = next_running
+                            self.scan_detail = ""
                     progressed = True
             elif kind == "detail":
                 index, name, detail_text = item[2], item[3], item[4]
@@ -2236,13 +2250,39 @@ class App:
         except ValueError:
             return "①"
 
+    def _ensure_hit_index(self) -> tuple[dict[int, LocatedHit], dict[int, int]]:
+        scans = self.scans
+        key = tuple(
+            (id(s), id(s.hits), len(s.hits), s.hits[0].hit_id if s.hits else 0, s.hits[-1].hit_id if s.hits else 0)
+            for s in scans
+        )
+        if getattr(self, "_hit_index_key", None) != key:
+            hit_index: dict[int, LocatedHit] = {}
+            scan_index: dict[int, int] = {}
+            for i, scan in enumerate(scans):
+                for hit in scan.hits:
+                    hid = hit.hit_id
+                    if hid not in hit_index:
+                        hit_index[hid] = hit
+                        scan_index[hid] = i
+            self._hit_index = hit_index
+            self._hit_scan_index = scan_index
+            self._hit_index_key = key
+        return self._hit_index, self._hit_scan_index
+
     def hit_by_id(self, hit_id: int | None):
         if hit_id is None:
             return None
+        hit_index, _scan_index = self._ensure_hit_index()
+        hit = hit_index.get(hit_id)
+        if hit is not None and hit.hit_id == hit_id:
+            return hit
+        # Safe fallback if hits or hit_id were mutated in place unexpectedly.
         for scan in self.scans:
-            for hit in scan.hits:
-                if hit.hit_id == hit_id:
-                    return hit
+            for item in scan.hits:
+                if item.hit_id == hit_id:
+                    self._hit_index_key = None
+                    return item
         return None
 
     def toggle_hit(self, hit_id: int) -> None:
@@ -2272,17 +2312,37 @@ class App:
         hit.enabled = not hit.enabled
 
     def jump_to_hit(self, hit_id: int) -> None:
+        hit_index, scan_index = self._ensure_hit_index()
+        hit = hit_index.get(hit_id)
+        idx = scan_index.get(hit_id)
+        if (
+            hit is not None
+            and idx is not None
+            and hit.hit_id == hit_id
+            and 0 <= idx < len(self.scans)
+        ):
+            scan = self.scans[idx]
+            self.selected = idx
+            self.current_hit = hit_id
+            if (
+                scan.kind == KIND_PDF and isinstance(hit.page, int) and hit.page >= 0
+            ) or hit.unit.startswith("page:"):
+                self.pdf_page = int(hit.page)
+            if hit.place is not None:
+                self.sheet_tab = hit.place.sheet
+            return
         for i, scan in enumerate(self.scans):
-            for hit in scan.hits:
-                if hit.hit_id == hit_id:
+            for item in scan.hits:
+                if item.hit_id == hit_id:
+                    self._hit_index_key = None
                     self.selected = i
                     self.current_hit = hit_id
                     if (
-                        scan.kind == KIND_PDF and isinstance(hit.page, int) and hit.page >= 0
-                    ) or hit.unit.startswith("page:"):
-                        self.pdf_page = int(hit.page)
-                    if hit.place is not None:
-                        self.sheet_tab = hit.place.sheet
+                        scan.kind == KIND_PDF and isinstance(item.page, int) and item.page >= 0
+                    ) or item.unit.startswith("page:"):
+                        self.pdf_page = int(item.page)
+                    if item.place is not None:
+                        self.sheet_tab = item.place.sheet
                     return
 
 
