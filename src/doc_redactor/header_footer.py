@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import math
 import re
+import weakref
 from collections import Counter
 from dataclasses import dataclass, field, replace
 
@@ -63,6 +64,14 @@ KIND_LINE = "line"
 # A4 pages (595pt tall) have footers about 96pt from the bottom, so 15% is
 # too tight. This is a limit, not a deletion band.
 ZONE_FRACTION = 0.20
+# Safe margin past ZONE_FRACTION when clipping edge-band rawdict calls so
+# boundary-straddling lines and glyphs stay intact.
+_EDGE_MARGIN_MIN = 24.0
+_EDGE_MARGIN_FRACTION = 0.05
+# None of our text extraction paths inspect image blocks; clearing
+# TEXT_PRESERVE_IMAGES avoids copying image bytes on every dict/rawdict call.
+_TEXT_DICT_FLAGS = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+_TEXT_RAWDICT_FLAGS = pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES
 MATCH_TOL = 0.5
 LINE_INFLATE = 0.1  # redaction box around a rule, in points
 MIN_PAGES = 3
@@ -846,28 +855,102 @@ def inside_removed(plan: Plan, page: int, bbox: Box) -> bool:
     return any(_contains(box, cx, cy) for box in removed_boxes(plan, page))
 
 
+_PLAN_PAGE_CACHE: dict[
+    int,
+    tuple[weakref.ReferenceType[Plan], dict[int, tuple[tuple[Box, tuple[str, str]], ...]]],
+] = {}
+
+
+def _evict_plan(key: int, ref: weakref.ReferenceType[Plan]) -> None:
+    entry = _PLAN_PAGE_CACHE.get(key)
+    if entry is not None and entry[0] is ref:
+        _PLAN_PAGE_CACHE.pop(key, None)
+
+
+def _plan_page_index(plan: Plan) -> dict[int, tuple[tuple[Box, tuple[str, str]], ...]]:
+    """Cache per-page ``(bbox, (role, source))`` tuples keyed by Plan identity.
+
+    Uses ``id(plan)`` paired with a weakref identity check and guarded eviction
+    callback so we neither recursively hash frozen dataclass trees (as
+    ``WeakKeyDictionary`` would) nor risk stale ``id()`` reuse after GC.
+    """
+    key = id(plan)
+    cached = _PLAN_PAGE_CACHE.get(key)
+    if cached is not None and cached[0]() is plan:
+        return cached[1]
+    by_page: dict[int, list[tuple[Box, tuple[str, str]]]] = {}
+    for candidate in plan.candidates:
+        role_source = (candidate.role, candidate.source)
+        for element in candidate.elements:
+            by_page.setdefault(element.page, []).append((element.bbox, role_source))
+    index = {page: tuple(items) for page, items in by_page.items()}
+    ref = weakref.ref(plan, lambda r, k=key: _evict_plan(k, r))
+    _PLAN_PAGE_CACHE[key] = (ref, index)
+    return index
+
+
+def _block_in_entries(entries, bbox) -> tuple[str, str]:
+    cx, cy = (bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2
+    for box, role_source in entries:
+        if _contains(box, cx, cy):
+            return role_source
+    return "", ""
+
+
 def block_at(plan: Plan | None, page: int, bbox) -> tuple[str, str]:
     """(role, source) of the candidate whose block holds this box's centre."""
     if plan is None or bbox is None:
         return "", ""
-    cx, cy = (bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2
-    for candidate in plan.candidates:
-        for element in candidate.elements:
-            if element.page == page and _contains(element.bbox, cx, cy):
-                return candidate.role, candidate.source
-    return "", ""
+    entries = _plan_page_index(plan).get(page)
+    if not entries:
+        return "", ""
+    return _block_in_entries(entries, bbox)
 
 
 def role_at(plan: Plan | None, page: int, bbox) -> str:
     """Role of the candidate (confirmed or not) whose block holds this box's centre."""
-    if plan is None or bbox is None:
-        return ""
-    cx, cy = (bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2
-    for candidate in plan.candidates:
-        for element in candidate.elements:
-            if element.page == page and _contains(element.bbox, cx, cy):
-                return candidate.role
-    return ""
+    return block_at(plan, page, bbox)[0]
+
+
+def _line_block_from_chars(chars, entries) -> tuple[str, str] | None:
+    blocks = Counter()
+    for ch in chars:
+        if not ch["c"].strip():
+            continue
+        blocks[_block_in_entries(entries, ch["bbox"])] += 1
+    if not blocks:
+        return None
+    best, count = blocks.most_common(1)[0]
+    total = sum(blocks.values())
+    return best if best[0] and count * 2 > total else None
+
+
+def _find_rawdict_line_chars(rawdict: dict, line_bbox: Box, key: str):
+    best_chars = None
+    best_dist = None
+    for block in rawdict["blocks"]:
+        for rline in block.get("lines", ()):
+            chars = [ch for span in rline["spans"] for ch in span["chars"]]
+            rkey = _SPACES.sub("", "".join(ch["c"] for ch in chars))
+            if rkey != key:
+                continue
+            rb = rline["bbox"]
+            dist = sum(abs(a - b) for a, b in zip(rb, line_bbox))
+            if best_dist is None or dist < best_dist:
+                best_dist = dist
+                best_chars = chars
+    return best_chars
+
+
+def _partial_line_block(page, line_bbox: Box, key: str, entries, full_raw_cache: list) -> tuple[str, str] | None:
+    clipped = page.get_text("rawdict", clip=pymupdf.Rect(line_bbox), flags=_TEXT_RAWDICT_FLAGS)
+    chars = _find_rawdict_line_chars(clipped, line_bbox, key)
+    if chars is None:
+        # Fallback if clipping altered line grouping or trimmed an edge glyph.
+        if not full_raw_cache:
+            full_raw_cache.append(page.get_text("rawdict", flags=_TEXT_RAWDICT_FLAGS))
+        chars = _find_rawdict_line_chars(full_raw_cache[0], line_bbox, key)
+    return _line_block_from_chars(chars, entries) if chars is not None else None
 
 
 def pdf_line_blocks(page, plan: Plan | None, lines: list[str]) -> dict[int, tuple[str, str]]:
@@ -879,19 +962,32 @@ def pdf_line_blocks(page, plan: Plan | None, lines: list[str]) -> dict[int, tupl
     """
     if plan is None or not plan.candidates:
         return {}
+    entries = _plan_page_index(plan).get(page.number)
+    if not entries:
+        return {}
     raw = []
-    for block in page.get_text("rawdict")["blocks"]:
+    full_raw_cache: list[dict] = []
+    for block in page.get_text("dict", flags=_TEXT_DICT_FLAGS)["blocks"]:
         for line in block.get("lines", ()):
-            chars = [ch for span in line["spans"] for ch in span["chars"]]
-            text = "".join(ch["c"] for ch in chars)
-            blocks = Counter()
-            for ch in chars:
-                if not ch["c"].strip():
-                    continue
-                blocks[block_at(plan, page.number, ch["bbox"])] += 1
-            best, count = blocks.most_common(1)[0] if blocks else (("", ""), 0)
-            total = sum(blocks.values())
-            raw.append((_SPACES.sub("", text), best if best[0] and count * 2 > total else None))
+            text = "".join(span["text"] for span in line["spans"])
+            key = _SPACES.sub("", text)
+            if not key:
+                raw.append((key, None))
+                continue
+            lb = tuple(line["bbox"])
+            overlapping = [entry for entry in entries if _boxes_touch(lb, entry[0])]
+            if not overlapping:
+                raw.append((key, None))
+                continue
+            first_rs = overlapping[0][1]
+            if (
+                first_rs[0]
+                and all(rs == first_rs for _box, rs in overlapping[1:])
+                and any(_covers(box, lb) for box, _rs in overlapping)
+            ):
+                raw.append((key, first_rs))
+                continue
+            raw.append((key, _partial_line_block(page, lb, key, entries, full_raw_cache)))
     out: dict[int, tuple[str, str]] = {}
     j = 0
     for index, line in enumerate(lines):
@@ -929,6 +1025,10 @@ def _contains(box: Box, x: float, y: float) -> bool:
 
 def _overlaps(a: Box, b: Box) -> bool:
     return min(a[2], b[2]) > max(a[0], b[0]) and min(a[3], b[3]) > max(a[1], b[1])
+
+
+def _boxes_touch(a: Box, b: Box) -> bool:
+    return min(a[2], b[2]) >= max(a[0], b[0]) and min(a[3], b[3]) >= max(a[1], b[1])
 
 
 def _inflate(box: Box, d: float) -> Box:
@@ -1122,7 +1222,9 @@ def _glyphs_from_rawdict(rawdict) -> list:
 
 def _page_glyphs(page, rawdict=None):
     """(char, bbox) of every glyph on the page."""
-    return _glyphs_from_rawdict(page.get_text("rawdict") if rawdict is None else rawdict)
+    return _glyphs_from_rawdict(
+        page.get_text("rawdict", flags=_TEXT_RAWDICT_FLAGS) if rawdict is None else rawdict
+    )
 
 
 def _snap_chars(own, glyphs, tol: float = 2.0) -> tuple:
@@ -1402,10 +1504,66 @@ def _text_from_trace(page) -> list[Element]:
     return items
 
 
+def _edge_margin(height: float) -> float:
+    return max(_EDGE_MARGIN_MIN, height * _EDGE_MARGIN_FRACTION)
+
+
+def _edge_rawdict(page) -> dict:
+    """Extract rawdict for only the top and bottom edge bands of ``page``.
+
+    All header/footer candidates, edge-band stoppers, ``_snap_chars``, and
+    ``tight_elements`` checks sit inside ``ZONE_FRACTION`` (plus ``2.0`` pt
+    for glyph snapping), and ``drop_crowded_lines`` inspects ``KIND_LINE``
+    only. Middle-body text is never read during identification or settling, so
+    skipping it avoids parsing body glyphs entirely.
+    """
+    rect = page.rect
+    height = rect.height
+    edge = height * ZONE_FRACTION + _edge_margin(height)
+    if 2.0 * edge >= height:
+        return page.get_text("rawdict", flags=_TEXT_RAWDICT_FLAGS)
+    top_y1 = rect.y0 + edge
+    bot_y0 = rect.y1 - edge
+    top = page.get_text(
+        "rawdict",
+        clip=pymupdf.Rect(rect.x0, rect.y0, rect.x1, top_y1),
+        flags=_TEXT_RAWDICT_FLAGS,
+    )
+    bottom = page.get_text(
+        "rawdict",
+        clip=pymupdf.Rect(rect.x0, bot_y0, rect.x1, rect.y1),
+        flags=_TEXT_RAWDICT_FLAGS,
+    )
+    top_blocks = top["blocks"]
+    bot_blocks = bottom["blocks"]
+    if any(line["bbox"][3] > bot_y0 for block in top_blocks for line in block.get("lines", ())):
+        seen = {
+            (tuple(line["bbox"]), "".join(ch["c"] for span in line["spans"] for ch in span["chars"]))
+            for block in top_blocks
+            for line in block.get("lines", ())
+            if line["bbox"][3] > bot_y0
+        }
+        filtered_blocks = []
+        for block in bot_blocks:
+            lines = block.get("lines")
+            if lines is None:
+                continue
+            kept = [
+                line
+                for line in lines
+                if (tuple(line["bbox"]), "".join(ch["c"] for span in line["spans"] for ch in span["chars"]))
+                not in seen
+            ]
+            if kept:
+                filtered_blocks.append({**block, "lines": kept})
+        bot_blocks = filtered_blocks
+    return {"blocks": top_blocks + bot_blocks}
+
+
 def _text_from_dict(page, rawdict=None) -> list[Element]:
     items = []
     if rawdict is None:
-        rawdict = page.get_text("rawdict")
+        rawdict = page.get_text("rawdict", flags=_TEXT_RAWDICT_FLAGS)
     for block in rawdict["blocks"]:
         for line in block.get("lines", ()):
             chars, marks = [], []
@@ -1449,6 +1607,8 @@ def _lines(page) -> list[Element]:
 
 
 def layout_of(page, rawdict=None) -> PageLayout:
+    if rawdict is None:
+        rawdict = _edge_rawdict(page)
     items = _text_from_dict(page, rawdict=rawdict) + _images(page) + _lines(page)
     return PageLayout(index=page.number, width=page.rect.width, height=page.rect.height, items=tuple(items))
 
@@ -1503,7 +1663,7 @@ def identify_pdf(document) -> Plan:
         stream = _tagged_stream(document, page)
         if stream is not None:
             pending_tagged.append((page, stream))
-        raw = page.get_text("rawdict")
+        raw = _edge_rawdict(page)
         rawdicts[page.number] = raw
         layouts.append(layout_of(page, rawdict=raw))
     if pending_tagged:
@@ -1568,7 +1728,9 @@ def _chars_from_rawdict(rawdict) -> list:
 
 
 def _page_chars(page, rawdict=None):
-    return _chars_from_rawdict(page.get_text("rawdict") if rawdict is None else rawdict)
+    return _chars_from_rawdict(
+        page.get_text("rawdict", flags=_TEXT_RAWDICT_FLAGS) if rawdict is None else rawdict
+    )
 
 
 def _check_plan_matches(
@@ -1594,10 +1756,10 @@ def _check_plan_matches(
         if rawdict_cache is not None:
             raw = rawdict_cache.get(index)
             if raw is None:
-                raw = document[index].get_text("rawdict")
+                raw = document[index].get_text("rawdict", flags=_TEXT_RAWDICT_FLAGS)
                 rawdict_cache[index] = raw
         else:
-            raw = document[index].get_text("rawdict")
+            raw = document[index].get_text("rawdict", flags=_TEXT_RAWDICT_FLAGS)
         chars = _chars_from_rawdict(raw)
         if glyph_cache is not None and index not in glyph_cache:
             glyph_cache[index] = _glyphs_from_rawdict(raw)
