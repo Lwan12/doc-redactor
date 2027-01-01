@@ -1150,9 +1150,9 @@ def partial_image_notice(skipped_images, written: bool = False) -> str:
     return f"{prefix}：{places}。这些图片保留原样，可能仍含敏感信息"
 
 
-def write_partial_warning(dest: Path, skipped_images) -> Path | None:
+def write_partial_warning(dest: Path, skipped_images, *, hf_warning=None) -> Path | None:
     """Persist the partial status beside an exported PDF, without source text."""
-    if not skipped_images:
+    if not skipped_images and not hf_warning:
         return None
     path = dest.with_suffix(".warnings.json")
     payload = {
@@ -1160,6 +1160,9 @@ def write_partial_warning(dest: Path, skipped_images) -> Path | None:
         "message": partial_image_notice(skipped_images, written=True),
         "skipped_images": list(skipped_images),
     }
+    if hf_warning:
+        payload["header_footer"] = {"left": hf_warning.left, "by_page": hf_warning.by_page}
+        payload["message"] = "。".join(filter(None, [payload["message"], hf_warning.notice()]))
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return path
 

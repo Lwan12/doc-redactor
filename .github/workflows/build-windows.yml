@@ -138,11 +138,28 @@ jobs:
           python tools\make_windows_zip.py dist\doc-redactor dist\doc-redactor-windows.zip dist\SHA256SUMS.txt
           if ($LASTEXITCODE -ne 0) { throw "zip packaging failed" }
 
+      - name: Build per-user Windows installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $iscc = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path -LiteralPath $iscc)) {
+            choco install innosetup --version 6.4.3 -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup install failed" }
+          }
+          $version = python -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])"
+          if ($LASTEXITCODE -ne 0) { throw "missing project version" }
+          & $iscc /Qp "/DAppVersion=$version" packaging\doc-redactor.iss
+          if ($LASTEXITCODE -ne 0) { throw "installer build failed" }
+          $hash = (Get-FileHash dist\doc-redactor-setup.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          Add-Content dist\SHA256SUMS.txt "$hash  doc-redactor-setup.exe" -Encoding ascii
+
       - uses: actions/upload-artifact@v4
         with:
           name: doc-redactor-windows
           path: |
             dist/doc-redactor-windows.zip
+            dist/doc-redactor-setup.exe
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
@@ -163,6 +180,27 @@ jobs:
         with:
           name: doc-redactor-windows
           path: artifact
+
+      - name: Verify checksums, install, run and uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sums = Get-Content artifact\SHA256SUMS.txt
+          foreach ($name in @("doc-redactor-windows.zip", "doc-redactor-setup.exe")) {
+            $hash = (Get-FileHash "artifact\$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($sums -notcontains "$hash  $name") { throw "SHA256 mismatch for $name" }
+          }
+          $flags = @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART")
+          $setup = Start-Process "artifact\doc-redactor-setup.exe" -ArgumentList $flags -PassThru -Wait
+          if ($setup.ExitCode -ne 0) { throw "setup failed: $($setup.ExitCode)" }
+          $root = Join-Path $env:LOCALAPPDATA "Programs\doc-redactor"
+          foreach ($name in @("doc-redactor-gui.exe", "doc-redactor.exe", "tesseract\tesseract.exe", "unins000.exe")) {
+            if (-not (Test-Path "$root\$name")) { throw "installer missing $name" }
+          }
+          & "$root\doc-redactor.exe" --help
+          if ($LASTEXITCODE -ne 0) { throw "installed CLI failed" }
+          $remove = Start-Process "$root\unins000.exe" -ArgumentList $flags -PassThru -Wait
+          if ($remove.ExitCode -ne 0 -or (Test-Path "$root\doc-redactor-gui.exe")) { throw "uninstall failed" }
 
       - name: Unpack into the user profile and redact samples
         shell: pwsh
@@ -185,14 +223,6 @@ jobs:
           if ($null -ne $resolved) { throw "tesseract is still on PATH: $($resolved.Source)" }
           if (Test-Path Env:TESSERACT_CMD) { throw "TESSERACT_CMD is set" }
           if (Test-Path Env:PYTHONPATH) { throw "PYTHONPATH is set" }
-
-          $sums = (Get-Content -Raw artifact\SHA256SUMS.txt).Trim()
-          $parts = $sums -split "\s+", 2
-          if ($parts.Count -lt 2) { throw "SHA256SUMS.txt is empty" }
-          $expected = $parts[0].ToLowerInvariant()
-          $actual = (Get-FileHash -Algorithm SHA256 artifact\doc-redactor-windows.zip).Hash.ToLowerInvariant()
-          if ($expected -ne $actual) { throw "SHA256 mismatch: expected $expected actual $actual" }
-          if ($parts[1] -ne "doc-redactor-windows.zip") { throw "SHA256SUMS.txt does not name the zip" }
 
           $apps = Join-Path $env:USERPROFILE "apps"
           $appsFull = [System.IO.Path]::GetFullPath($apps)

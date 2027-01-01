@@ -184,6 +184,8 @@ def block_label(role: str, scan, source: str = "") -> str:
         name = EXTRA_LINE
     style = block_style(scan, source)
     if style == STYLE_DELETE:
+        if getattr(scan, "hf_warning", None):
+            return f"原计划删除：{name} · 需复核"
         return f"将删除：{name} · {SOURCES[source]}"
     if style == STYLE_PENDING:
         return f"{PENDING}：{name} · {REPEAT_SOURCE}"
@@ -198,7 +200,10 @@ def delete_pages(scans, option_on: bool) -> int:
     """PDF pages where something goes. Word is counted in files, not pages."""
     if not option_on:
         return 0
-    return sum(scan.hf_delete_pages for scan in scans if scan.status != "fail" and not _blocked(scan))
+    return sum(
+        scan.hf_delete_pages for scan in scans
+        if scan.status != "fail" and not _blocked(scan) and not getattr(scan, "hf_warning", None)
+    )
 
 
 def pending_pages(scans, option_on: bool) -> int:
@@ -237,6 +242,9 @@ def top_parts(scans, option_on: bool, written: bool) -> list[tuple[str, str]]:
         if words:
             bits.append(f"Word {words} 份整份")
         parts.append((f"▭ 页眉页脚{verb} " + "，".join(bits), TONE_INFO))
+    review = sum(1 for s in scans if getattr(s, "hf_warning", None))
+    if review:
+        parts.append((f"⚠ 页眉页脚需复核 {review} 份", TONE_WARN))
     pending = pending_pages(scans, option_on)
     if pending:
         parts.append((f"⚠ 待确认 {pending} 页（不删）", TONE_WARN))
@@ -262,7 +270,11 @@ def summary_rows(scan, option_on: bool, written: bool, scans=None) -> list[tuple
             values.append(f"{n} 页 · {verb}")
         if words:
             values.append(f"Word {words} 份 · {WORD_REMOVED if written else WORD_REMOVE}")
-        rows = [(label, "\n".join(values) if values else "— 不删", TONE_INFO if values else TONE_MUTED)]
+        review = sum(1 for s in scans if getattr(s, "hf_warning", None))
+        if review:
+            values.append(f"{review} 份 · 需复核")
+        tone = TONE_WARN if review else (TONE_INFO if values else TONE_MUTED)
+        rows = [(label, "\n".join(values) if values else "— 不删", tone)]
         pending = pending_pages(scans, True)
         if pending:
             rows.append((PENDING_LABEL, PENDING_VALUE.format(n=pending), TONE_WARN))
@@ -286,6 +298,8 @@ def summary_rows(scan, option_on: bool, written: bool, scans=None) -> list[tuple
         return []
     if scan.hf_keep:
         return [(label, "— 这个文件保留", TONE_MUTED)]
+    if getattr(scan, "hf_warning", None):
+        return [(label, f"{scan.hf_warning.left} 处 · 需复核", TONE_WARN)]
     if scan.hf_route == hf.ROUTE_NONE:
         signs = scan.hf_sign_pages
         if signs:

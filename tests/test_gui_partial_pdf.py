@@ -289,3 +289,53 @@ def test_gui_partial_zero_hit_keeps_preview_and_disables_export(gui):
     assert "这个文件未写出" in _copy(gui.root)
     button = next(n for n in _walk(gui.root) if isinstance(n, ttk.Button) and str(n.cget("text")).startswith("写出 "))
     assert str(button.cget("state")) == "disabled"
+
+
+@pytest.mark.parametrize("with_image", [False, True])
+def test_incomplete_header_export_stays_partial_and_out_of_removed_totals(tmp_path, with_image):
+    from doc_redactor.gui import hf_text
+
+    scan = _scan()
+    if not with_image:
+        scan.skipped_images.clear()
+    scan.hf_route = hf.ROUTE_TAG
+    scan.hf_plan = SimpleNamespace(candidates=[SimpleNamespace(source=hf.SOURCE_TAG, pages=(0,))])
+    app = _app([scan])
+    app.remove_hf = True
+    app.kept_outputs = []
+    item = WriteResult(
+        scan.path, tmp_path / "tagged.partial-redacted.pdf", None, {"项目号": 1},
+        hf_warning=hf.HeaderFooterWarning(28, {1: {"line": 28}}),
+    )
+    app._apply_write_results(tmp_path, [scan], [item])
+
+    assert app.written and app.written_file_count() == 1 and app.hf_written_count() == 0
+    assert _scan_status(scan, app)[::2] == ("partial", "warn")
+    assert _top_bucket(scan, app) == "partial"
+    notice = _partial_file_notice(scan, app)
+    assert "第 1 页" in notice and "28" in notice and "线条" in notice
+    assert ("第 2 页图 3" in notice) == with_image
+    batch = _partial_batch_notice([scan], app)
+    assert "页眉页脚" in batch and "部分脱敏" in batch
+    assert ("图片" in batch) == with_image
+    for summary in (hf_text.top_parts([scan], True, True),
+                    hf_text.summary_rows(None, True, True, [scan]),
+                    hf_text.summary_rows(scan, True, True)):
+        assert "需复核" in str(summary) and "已删除" not in str(summary)
+
+
+def test_gui_incomplete_header_shows_pages_without_image_or_success_message(gui):
+    scan = _scan()
+    scan.skipped_images.clear()
+    scan.hf_route = hf.ROUTE_TAG
+    scan.hf_plan = SimpleNamespace(candidates=[SimpleNamespace(source=hf.SOURCE_TAG, pages=(0, 1))])
+    scan.hf_warning = hf.HeaderFooterWarning(952, {i: {"line": 28} for i in range(1, 35)})
+    _show(gui, scan, True)
+    gui.remove_hf = True
+    gui.refresh()
+    gui.root.update()
+    copy = _copy(gui.root)
+    assert "页眉页脚需人工检查" in copy and "部分脱敏 1" in copy
+    assert "952" in copy and "第 1–34 页" in copy
+    assert "图片需人工检查" not in copy and "页眉页脚已删除" not in copy
+    assert "✓ 已写出" not in copy

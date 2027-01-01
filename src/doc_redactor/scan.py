@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event
-from typing import Literal
+from typing import Callable, Literal
 
 import pymupdf
 from PIL import Image
@@ -284,6 +284,8 @@ class FileScan:
 
     # Capture the completed scan before the reviewer edits any hits.
     screened_sensitive: bool | None = None
+    # Set from the completed write result, never from the preview plan.
+    hf_warning: hf.HeaderFooterWarning | None = None
 
     def hf_has(self, source: str) -> bool:
         return hf.has_source(self.hf_plan, source)
@@ -366,7 +368,7 @@ class FileScan:
         )
 
     def result_label(self) -> str:
-        if self.skipped_images or any(not hit.enabled for hit in self.visible_hits):
+        if self.hf_warning or self.skipped_images or any(not hit.enabled for hit in self.visible_hits):
             return REVIEW
         return SENSITIVE if self.screened_sensitive or self.hits else NO_MATCH
 
@@ -394,6 +396,7 @@ class WriteResult:
     blank_count: int = 0
     hf_removed: bool = False
     skipped_images: list[dict] = field(default_factory=list)
+    hf_warning: hf.HeaderFooterWarning | None = None
 
 
 def set_file_hf_confirmed(scan: FileScan, value: bool, *, written: bool = False) -> bool:
@@ -596,6 +599,7 @@ def _execute_write_job(
     mapping: dict[str, str],
     engine: RedactionEngine | None,
     add_watermark: bool,
+    partial_dest: Path | None,
     cancel: Event | None = None,
 ) -> tuple[WriteResult, str]:
     if _cancelled(cancel):
@@ -603,8 +607,21 @@ def _execute_write_job(
             WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True),
             "cancelled",
         )
+    hf_warning = None
+
+    def use_partial_output(warning: hf.HeaderFooterWarning) -> Path:
+        nonlocal dest, hf_warning
+        if partial_dest is None:
+            raise FileExistsError("同名的部分脱敏文件已存在，请换一个输出文件夹")
+        dest = partial_dest
+        hf_warning = warning
+        return dest
+
     try:
-        counts = write_scan(scan, dest, replacements=mapping, engine=engine, add_watermark=add_watermark)
+        counts = write_scan(
+            scan, dest, replacements=mapping, engine=engine, add_watermark=add_watermark,
+            on_hf_left=use_partial_output,
+        )
     except Exception as exc:
         # A failed write must not leave a half file that a retry would
         # mistake for "already written".
@@ -643,7 +660,7 @@ def _execute_write_job(
                 WriteResult(path=scan.path, dest=None, report=None, counts={}, skipped=True, error=str(exc)),
                 "fail",
             )
-    if dest == standard:
+    if dest == standard and not hf_warning:
         report_path = report_for(
             scan.path, destination, partial=bool(scan.skipped_images), prefix=file_prefix
         )
@@ -651,7 +668,7 @@ def _execute_write_job(
         report_path = dest.with_name(f"{dest.stem}.report.json")
     try:
         write_report(report_path, counts)
-        write_partial_warning(dest, scan.skipped_images)
+        write_partial_warning(dest, scan.skipped_images, hf_warning=hf_warning)
     except OSError as exc:
         dest.unlink(missing_ok=True)
         report_path.unlink(missing_ok=True)
@@ -674,7 +691,8 @@ def _execute_write_job(
             counts=counts,
             short_count=int(getattr(counts, "short_count", 0) or 0),
             blank_count=int(getattr(counts, "blank_count", 0) or 0),
-            hf_removed=scan.hf_active,
+            hf_removed=scan.hf_active and not hf_warning,
+            hf_warning=hf_warning,
             skipped_images=list(scan.skipped_images),
         ),
         "done",
@@ -762,6 +780,24 @@ def write_scans(
         writable_dests.append(dest)
         planned.append((index, scan, None, "", (dest, standard, file_prefix)))
 
+    # Reserve possible partial names after all regular jobs, before workers
+    # start. A PDF must never appear under a clean name, even temporarily.
+    partial_dests: dict[int, Path] = {}
+    for index, scan, _, _, job in planned:
+        if job is None or scan.kind != KIND_PDF or not scan.hf_active:
+            continue
+        if scan.skipped_images:
+            partial_dests[index] = job[0]
+            continue
+        review_prefix = classified_prefix(REVIEW, cleaned_prefix) if classify else cleaned_prefix
+        partial = destination_for(scan.path, destination, partial=True, prefix=review_prefix)
+        if partial in reserved or (partial.exists() and not overwrite):
+            if not sequence:
+                continue
+            partial = sequenced_path(partial, reserved)
+        reserved.add(partial)
+        partial_dests[index] = partial
+
     use_parallel = len(writable_dests) >= 2 and len(set(writable_dests)) == len(writable_dests) and not _cancelled(cancel)
     written: list[WriteResult] = []
     if not use_parallel:
@@ -777,7 +813,8 @@ def write_scans(
             if progress is not None:
                 progress(index, scan.path, "writing")
             result, state = _execute_write_job(
-                scan, dest, standard, file_prefix, destination, mapping, engine, add_watermark, cancel=cancel
+                scan, dest, standard, file_prefix, destination, mapping, engine, add_watermark,
+                partial_dests.get(index), cancel=cancel,
             )
             written.append(result)
             if progress is not None:
@@ -801,6 +838,7 @@ def write_scans(
                 mapping,
                 engine,
                 add_watermark,
+                partial_dests.get(index),
                 cancel,
             )
         for index, scan, immediate, state, _job in planned:
@@ -842,7 +880,9 @@ def _leftovers_after_write(
     return count_leftovers(
         dest,
         engine=engine,
-        targets=[hit.text for hit in scan.enabled_hits],
+        # Header hits hidden by the removal plan also have to be gone,
+        # including when the caller did not supply a rule engine.
+        targets=[hit.text for hit in scan.hits if hit.enabled],
         kept=[hit.text for hit in scan.hits if not hit.enabled],
         labels=labels,
         short_codes=int(getattr(counts, "short_count", 0) or 0) > 0,
@@ -865,6 +905,7 @@ def write_scan(
     replacements: dict[str, str] | None = None,
     engine: RedactionEngine | None = None,
     add_watermark: bool = False,
+    on_hf_left: Callable[[hf.HeaderFooterWarning], Path] | None = None,
 ) -> dict[str, int]:
     if scan.unlocated_count > 0:
         raise UnlocatedText(scan.unlocated_count)
@@ -881,7 +922,7 @@ def write_scan(
     if scan.kind == KIND_WORD:
         return _write_docx(scan, dest, label, engine)
     if scan.kind == KIND_PDF:
-        return _write_pdf(scan, dest, label, engine, add_watermark=add_watermark)
+        return _write_pdf(scan, dest, label, engine, add_watermark=add_watermark, on_hf_left=on_hf_left)
     if scan.kind == KIND_IMAGE:
         return _write_image(scan, dest, add_watermark=add_watermark)
     if scan.kind == KIND_SHEET:
@@ -1883,17 +1924,29 @@ def _write_docx_media(dest: Path, by_unit: dict[str, list[LocatedHit]]) -> dict[
 
 
 def _write_pdf(
-    scan: FileScan, dest: Path, label, engine: RedactionEngine | None, *, add_watermark: bool = False
+    scan: FileScan, dest: Path, label, engine: RedactionEngine | None, *, add_watermark: bool = False,
+    on_hf_left: Callable[[hf.HeaderFooterWarning], Path] | None = None,
 ) -> RedactionCounts:
     document = pymupdf.open(scan.path)
     try:
         if document.is_encrypted:
             raise ValueError(MSG_ENCRYPTED_PDF)
+        review = False
         if scan.hf_active:
             # Tags and the signing line always; blocks found by repetition
             # only after the user confirmed this file (产品 10-19, 选 b).
             # Before prepare_pdf, which drops the /Pagination artifact tags.
-            hf.apply_pdf(document, scan.hf_write_plan())
+            try:
+                hf.apply_pdf(document, scan.hf_write_plan())
+            except hf.HeaderFooterLeft as exc:
+                # Keep successful deletions. Only the batch writer has the
+                # partial filename, warning sidecar and final leak checks.
+                if exc.lost or not exc.left or on_hf_left is None:
+                    raise
+                dest = on_hf_left(exc.warning)
+                if dest.resolve() == scan.path.resolve():
+                    raise ValueError("输出路径与原文件相同，已拒绝覆盖原文件")
+                review = True
         prepare_pdf(document)
         order = list(getattr(engine, "category_order", []) or [])
         items = []
@@ -1945,7 +1998,7 @@ def _write_pdf(
         if add_watermark:
             from doc_redactor.watermark import apply_pdf_watermark
 
-            apply_pdf_watermark(document, scan.result_label())
+            apply_pdf_watermark(document, REVIEW if review else scan.result_label())
         mkdir_output(dest.parent)
         document.save(dest, garbage=4, clean=True)
     finally:

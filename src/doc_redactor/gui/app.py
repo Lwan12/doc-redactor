@@ -2591,7 +2591,7 @@ class App:
         return sum(
             1
             for scan in self.scans
-            if scan.hf_active and scan.status != "fail" and str(scan.path) not in self.write_errors
+            if scan.hf_active and not scan.hf_warning and scan.status != "fail" and str(scan.path) not in self.write_errors
         )
 
     def write_failure_rows(self) -> list[tuple[str, str]]:
@@ -2636,6 +2636,7 @@ class App:
         new_paths = []
         for scan, item in zip(targets, results):
             key = str(scan.path)
+            scan.hf_warning = getattr(item, "hf_warning", None)
             # Writing can discover another image that cannot be OCR-checked.
             # Keep that warning on the scan as well as the write result, so
             # the preview and every subsequent refresh retain partial status.

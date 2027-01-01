@@ -35,6 +35,7 @@ import re
 import weakref
 from collections import Counter
 from dataclasses import dataclass, field, replace
+from itertools import groupby
 
 import pymupdf
 
@@ -154,12 +155,36 @@ class RotatedPages(ValueError):
         super().__init__(UI_TEXT["rotated"].format(n=self.count))
 
 
+@dataclass(frozen=True)
+class HeaderFooterWarning:
+    """Only counts, grouped by one-based PDF page and element type."""
+
+    left: int
+    by_page: dict[int, dict[str, int]] = field(default_factory=dict)
+
+    def notice(self) -> str:
+        totals = Counter()
+        for counts in self.by_page.values():
+            totals.update(counts)
+        names = {KIND_TEXT: "字符", KIND_IMAGE: "图片", KIND_LINE: "线条或图形"}
+        kinds = "、".join(f"{names[k]} {n}" for k, n in totals.items())
+        detail = f"（{kinds}）" if kinds else ""
+        ranges = []
+        for _, group in groupby(enumerate(sorted(self.by_page)), key=lambda item: item[1] - item[0]):
+            numbers = [number for _, number in group]
+            ranges.append(str(numbers[0]) if len(numbers) == 1 else f"{numbers[0]}–{numbers[-1]}")
+        pages = "、".join(ranges)
+        where = f"请检查第 {pages} 页。" if pages else "请检查导出的 PDF。"
+        return f"页眉页脚有 {self.left} 处未通过删除核对{detail}，可能仍含敏感信息。{where}"
+
+
 class HeaderFooterLeft(RuntimeError):
     """After deletion something is still visible, or body content was lost."""
 
-    def __init__(self, left: int, lost: int) -> None:
+    def __init__(self, left: int, lost: int, by_page: dict[int, dict[str, int]] | None = None) -> None:
         self.left = int(left)
         self.lost = int(lost)
+        self.warning = HeaderFooterWarning(self.left, by_page or {})
         super().__init__(f"页眉页脚删除后核对未通过：仍可见 {self.left} 处，正文少了 {self.lost} 处")
 
 
@@ -1381,16 +1406,31 @@ def tight_elements(plan: Plan, document, glyph_cache: dict[int, list] | None = N
     return tight
 
 
-def _same_box(a: Box, b: Box, tol: float = MATCH_TOL) -> bool:
-    return all(abs(p - q) <= tol for p, q in zip(a, b))
-
-
 def check_boxes(before: list[Box], after: list[Box], removed: list[Box]) -> tuple[int, int]:
-    """Images or line art. An item is the removed one only if its box is the
-    same box (within ``MATCH_TOL``); anything else on the page must survive."""
-    left = sum(1 for b in after if any(_same_box(b, r) for r in removed))
-    keep = [("", (b[0] + b[2]) / 2, (b[1] + b[3]) / 2) for b in before if not any(_same_box(b, r) for r in removed)]
-    lost = _match_points(keep, [("", (b[0] + b[2]) / 2, (b[1] + b[3]) / 2) for b in after])
+    """An unchanged neighbour is not a residual, even within MATCH_TOL.
+
+    Prefer exact original boxes. Use tolerance for plans with rounding
+    differences and for geometry that moved during the rewrite.
+    """
+    originals = set(before)
+    targets = set(removed)
+    rounded = targets - originals
+    keep = [b for b in before if b not in targets and not any(_same_box(b, r) for r in rounded)]
+    unchanged = Counter(keep)
+    survivors = []
+    left = 0
+    for box in after:
+        if unchanged[box]:
+            unchanged[box] -= 1
+        elif any(_same_box(box, r) for r in targets):
+            left += 1
+            continue
+        survivors.append(box)
+
+    def centres(boxes):
+        return [("", (b[0] + b[2]) / 2, (b[1] + b[3]) / 2) for b in boxes]
+
+    lost = _match_points(centres(keep), centres(survivors))
     return left, lost
 
 
@@ -1882,9 +1922,10 @@ def apply_pdf(document, plan: Plan) -> ApplyResult:
                 text=pymupdf.PDF_REDACT_TEXT_NONE,
             )
         removed.update({KIND_TEXT: len(texts), KIND_IMAGE: len(images), KIND_LINE: len(lines)})
-    left, lost = _verify(document, plan, by_page, before)
+    remaining = {}
+    left, lost = _verify(document, by_page, before, remaining)
     if left or lost:
-        raise HeaderFooterLeft(left, lost)
+        raise HeaderFooterLeft(left, lost, remaining)
     return ApplyResult(pages=len(by_page), removed=dict(removed), left=0, body_lost=0)
 
 
@@ -1896,7 +1937,7 @@ def _snapshot(page, rawdict=None):
     }
 
 
-def _verify(document, plan: Plan, by_page, before) -> tuple[int, int]:
+def _verify(document, by_page, before, remaining: dict[int, dict[str, int]]) -> tuple[int, int]:
     """Re-open the saved bytes and compare with the snapshot before removal."""
     # No garbage collection here: it would renumber objects of the live document.
     reopened = pymupdf.open("pdf", document.tobytes(deflate=False))
@@ -1911,6 +1952,8 @@ def _verify(document, plan: Plan, by_page, before) -> tuple[int, int]:
                     l, m = check_text(before[index][kind], after[kind], own)
                 else:
                     l, m = check_boxes(before[index][kind], after[kind], boxes)
+                if l:
+                    remaining.setdefault(index + 1, {})[kind] = l
                 left += l
                 lost += m
         return left, lost

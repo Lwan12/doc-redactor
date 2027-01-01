@@ -37,6 +37,10 @@ PYTHONPATH=src python -m doc_redactor --help
 
 识别引擎用的是 Presidio 的 `AnalyzerEngine`，NLP 部分是 `NoOpNlpEngine`。它不加载 spaCy 语言模型，也不会下载 `en_core_web_lg`。默认的 `AnalyzerEngine()` 会去找 spaCy 模型，这里没有走那条路径。
 
+## Windows 安装版
+
+从 [GitHub Releases](https://github.com/Lwan12/doc-redactor/releases/latest) 下载 `doc-redactor-setup.exe`。安装程序默认使用 `%LOCALAPPDATA%\Programs\doc-redactor`，只为当前用户安装，无需管理员权限。在开始菜单打开 `doc-redactor` 即可。可以在 Windows 的「已安装的应用」中卸载，个人规则和偏好保留在 `%APPDATA%\doc-redactor`。安装程序未签名，请核对发布页的 `SHA256SUMS.txt`。
+
 ## Windows 免安装包
 
 Actions 产物里有 `doc-redactor-windows.zip` 和 `SHA256SUMS.txt`。zip 解压就能用：不用安装，不用管理员权限，也不写注册表。两个 exe 的 manifest 里，`requestedExecutionLevel` 是 `asInvoker`，权限跟启动它的用户一样，不会弹出 UAC 要求提权。`doc-redactor.spec` 里 PyInstaller 的 `uac_admin` 保持关闭。
@@ -177,7 +181,8 @@ python tools/make_samples.py
 **去掉页眉页脚。** 第 2 步规则下面有「去掉页眉页脚」，默认勾上，会记在会话里。先删页眉页脚，再按规则替换。
 - Word：每个 section 的页眉页脚整块清空，里面的图片、水印一起删。
 - PDF：先按文件自带的页眉页脚标记（`/Artifact /Pagination`）删，标记里的隐形文字一起删。没有标记时，找每页同一位置重复的内容：从页面最外一行往里看，行与行之间最多隔一个空行左右；超过 2 行时，第 3 行起只收每页文字完全一样的行或单独的页码行；和正文之间要有空隙；全文件过半且至少 3 页，不够时奇数页、偶数页、同一种页面尺寸（如横向页）各自过半且至少 3 页；数字只在页码里忽略；表格边框不删。这样找到的块默认不删，预览里标「⚠ 待确认，不删」，每个文件点「确认删除」后才删，可以「撤销确认」。第 3 行起收进来的固定文字行（不含单独的页码行）会在确认条上提示「含 N 行固定文字」，N 是页眉块、页脚块各自在单页上最多的固定文字行数之和（两者可能来自不同页，所以 N 可能比任何一页实际的固定文字行数多）；这类行可能是每页重复的表头或声明，确认前请在预览里看一眼。两样都没有就一处不删，不按固定边距硬切。电子签署的信封号一行按固定文字「DocuSign Envelope ID」识别，不用确认，没认出页眉页脚时也删，标「签署信息」。
-- 删除是真删（文字、图片、线条从内容流里去掉），删完重新抽取核对：还看得见或正文少了，这个文件就写出失败，不会留下半成品。页眉横线里如果压着正文表格的边框，这一页的横线就不删。
+- PDF 会从内容流中删除文字、图片和线条，再重新读取核对。页眉横线如果压着正文表格的边框，这一页的横线就保留。
+- 如果核对发现页眉页脚可能还有残留，但正文完整，窗口会继续替换并复检。复检通过后，文件名会带「需复核」和 `.partial-redacted.pdf`，结果页和同目录的 `.warnings.json` 会列出相关页码及字符、图片、线条或图形的数量。请检查这些页面后再分享。若删除导致正文缺失，或最终脱敏复检未通过，仍不导出该文件。
 - 结果页每个文件下面可以取消「去掉页眉页脚」，取消后页眉页脚里的命中照常按规则替换。
 
 **独立图片。** 使用 Presidio 的 `ImageAnalyzerEngine` 和 `ImageRedactorEngine`，注入上面的 `AnalyzerEngine`，OCR 用 `pytesseract`，语言 `chi_sim+eng`。命中处用白色覆盖原始像素。身份证号较浅时，会连同左侧字段名按行补读。检测到包围人脸的完整相框时，优先沿相框遮盖照片。这一路不会调用会去下载 spaCy 大模型的默认分析器。

@@ -457,7 +457,7 @@ class ResultView:
             child.destroy()
         fonts = app.fonts
         writing = bool(getattr(app, "writing", False))
-        partial_scans = [s for s in scans if _has_skipped_images(s)]
+        partial_scans = [s for s in scans if _is_partial_pdf(s)]
         all_fail = bool(scans) and all(s.status == "fail" for s in scans)
         nohit_all = bool(scans) and all(s.status != "fail" and not _has_findings(s) for s in scans) and not any(
             s.status == "fail" for s in scans
@@ -479,7 +479,7 @@ class ResultView:
         else:
             title = "已写出" if app.written else "结果预览，写出前可以逐处取消"
             if partial_scans:
-                title = ("已写出 · " if app.written else "") + MSG_PARTIAL_IMAGES
+                title = ("已写出 · " if app.written else "") + _partial_title(partial_scans)
         tk.Label(row, text=title, bg=BG_SURFACE, fg=INK2, font=fonts["small"]).pack(side="right")
         StepBar(row, app).frame.pack(side="left", fill="x", expand=True)
 
@@ -723,7 +723,7 @@ class ResultView:
         n_partial = buckets.count("partial")
         n_hit = buckets.count("hit")
         n_no = buckets.count("no")
-        n_hf_only = sum(1 for s in scans if _hf_only_write(s, self.app) and not _has_skipped_images(s))
+        n_hf_only = sum(1 for s in scans if _hf_only_write(s, self.app) and not _is_partial_pdf(s))
         self._summary_inner = inner
         self._hf_only_flags = [_hf_only_write(s, self.app) for s in scans]
         # n_fail equals failed_file_count (bottom bar): scan failures plus files not written.
@@ -848,7 +848,7 @@ class ResultView:
         tree.tag_configure("no", foreground="#6c6c6c")
         tree.tag_configure("warn", foreground="#c04700")
         total = writable_hit_total(scans, written=self.app.written, write_errors=self.app.write_errors)
-        all_tag = "warn" if any(_has_skipped_images(s) for s in scans) else "ok"
+        all_tag = "warn" if any(_is_partial_pdf(s) for s in scans) else "ok"
         all_id = tree.insert("", "end", values=("▤ 全部文件", total), tags=(all_tag,))
         ids = [all_id]
         hf_rows: dict[str, int] = {}
@@ -1150,7 +1150,7 @@ class ResultView:
         has_prev = (
             scan.status != "fail"
             and not blocked
-            and bool(scan.hits or _has_skipped_images(scan) or _can_show_canvas(scan))
+            and bool(scan.hits or _is_partial_pdf(scan) or _can_show_canvas(scan))
         )
         # Keep the detailed image list scrollable, so a long PDF cannot push
         # the document preview and export controls out of the window.
@@ -1371,7 +1371,7 @@ class ResultView:
             )
             return
         if not scan.hits and (
-            not _has_skipped_images(scan) or int(getattr(scan, "unlocated_count", 0) or 0) > 0
+            not _is_partial_pdf(scan) or int(getattr(scan, "unlocated_count", 0) or 0) > 0
         ):
             unlocated = int(getattr(scan, "unlocated_count", 0) or 0)
             in_canvas_for_unlocated = (
@@ -3768,7 +3768,7 @@ class ResultView:
             self.loc_tree.after_idle(lambda t=self.loc_tree, y=loc_y: t.winfo_exists() and t.yview_moveto(y))
 
         n_files = app.written_file_count()
-        has_partial = any(_has_skipped_images(s) for s in scans)
+        has_partial = any(_is_partial_pdf(s) for s in scans)
         all_fail = bool(scans) and all(s.status == "fail" for s in scans)
         can_write = (
             (not writing)
@@ -3931,7 +3931,7 @@ class ResultView:
         failures = app.write_failure_rows()
         n_failed = failed_file_count(scans, app.write_errors)
         path = app.output_label()
-        has_partial = any(_has_skipped_images(s) for s in scans)
+        has_partial = any(_is_partial_pdf(s) for s in scans)
         if has_partial and not writing:
             _wrap_label(
                 left,
@@ -4360,8 +4360,15 @@ def _blocked_reason(scan) -> str:
     return str(getattr(scan, "blocked_reason", None) or "")
 
 
-def _has_skipped_images(scan) -> bool:
-    return scan.kind == KIND_PDF and bool(getattr(scan, "skipped_images", None))
+def _is_partial_pdf(scan) -> bool:
+    return scan.kind == KIND_PDF and bool(getattr(scan, "skipped_images", None) or getattr(scan, "hf_warning", None))
+
+
+def _partial_title(scans) -> str:
+    if not any(s.hf_warning for s in scans):
+        return MSG_PARTIAL_IMAGES
+    items = "页眉页脚和图片" if any(s.skipped_images for s in scans) else "页眉页脚"
+    return f"部分脱敏，{items}需人工检查"
 
 
 def _partial_written(scan, app) -> bool:
@@ -4374,27 +4381,34 @@ def _partial_written(scan, app) -> bool:
 
 
 def _partial_file_notice(scan: FileScan, app) -> str:
-    if not _has_skipped_images(scan) or scan.status == "fail":
+    if not _is_partial_pdf(scan) or scan.status == "fail":
         return ""
     written = _partial_written(scan, app)
     notice = partial_image_notice(scan.skipped_images, written=written)
+    if scan.hf_warning:
+        notice = "。".join(filter(None, [notice, scan.hf_warning.notice()]))
     if not written and (app.written or not scan.will_write()):
         notice += " 这个文件未写出，原件不能当成脱敏件交出去。"
     return notice
 
 
 def _partial_batch_notice(scans, app) -> str:
-    partial = [s for s in scans if _has_skipped_images(s)]
+    partial = [s for s in scans if _is_partial_pdf(s)]
     written = sum(1 for s in partial if _partial_written(s, app))
     text = f"⚠ 已写出 {app.written_file_count()} 个文件"
+    title = _partial_title(partial)
     if written:
-        text += f"，其中 {written} 个{MSG_PARTIAL_IMAGES}。"
+        text += f"，其中 {written} 个{title}。"
     else:
-        text += f"。{MSG_PARTIAL_IMAGES}。"
+        text += f"。{title}。"
     unwritten = len(partial) - written
     if unwritten:
         text += f"另有 {unwritten} 个图片未检查的文件未写出。"
-    return text + "未检查的图片保留原样，具体位置见文件预览。"
+    if any(s.skipped_images for s in partial):
+        text += "未检查的图片保留原样，具体位置见文件预览。"
+    if any(s.hf_warning for s in partial):
+        text += "页眉页脚可能有残留，页码见文件预览和 .warnings.json。"
+    return text
 
 
 def _comment_notice(scan: FileScan, app) -> str:
@@ -4423,7 +4437,7 @@ def _file_notice(scan: FileScan, app) -> str:
 
 
 def _has_findings(scan: FileScan) -> bool:
-    if scan.hits or _blocked_reason(scan) or _has_skipped_images(scan):
+    if scan.hits or _blocked_reason(scan) or _is_partial_pdf(scan):
         return True
     return int(getattr(scan, "unlocated_count", 0) or 0) > 0
 
@@ -4433,7 +4447,7 @@ def _top_bucket(scan: FileScan, app) -> str:
         return "fail"
     if _blocked_reason(scan):
         return "unchecked"
-    if _has_skipped_images(scan):
+    if _is_partial_pdf(scan):
         return "partial"
     return "hit" if _has_rule_hits(scan) else "no"
 
@@ -4492,7 +4506,7 @@ def _hf_only_write(scan: FileScan, app) -> bool:
     key = str(scan.path)
     return key not in app.write_errors and (
         key not in app.write_notes
-        or (_has_skipped_images(scan) and app.write_notes[key] != MSG_NO_HITS)
+        or (_is_partial_pdf(scan) and app.write_notes[key] != MSG_NO_HITS)
     )
 
 
@@ -4537,13 +4551,13 @@ def _scan_status(scan: FileScan, app) -> tuple[str, str, str]:
         return "fail", "失败", "bad"
     if str(scan.path) in app.write_errors:
         return "nowrite", "没写出", "bad"
-    if _has_skipped_images(scan):
+    if _is_partial_pdf(scan):
         if _blocked_reason(scan):
             return "blocked", "没法检查", "warn"
         unlocated = int(getattr(scan, "unlocated_count", 0) or 0)
         if unlocated > 0:
             return "unlocated", f"{unlocated} 处无法定位", "warn"
-        text = MSG_PARTIAL_IMAGES
+        text = _partial_title([scan])
         if not scan.will_write() or (app.written and not _partial_written(scan, app)):
             text += "，未写出"
         return "partial", text, "warn"
